@@ -843,6 +843,10 @@ pub struct RequestExternalCompletionParticipantGrantV1 {
     pub eligibility_envelope_digest: String,
     pub recipe: CompletionCapacityRecipeV1,
     pub policy_class: CompletionPolicyClassV1,
+    /// Unique among the book's live participants (held, prepared, or
+    /// consumed): reusing a live participant's id under another acquisition
+    /// is refused as a recorded [`ResourceError::IdempotencyConflict`]. An
+    /// ended participant's id may be reused.
     pub grant_id: CompletionCapacityGrantId,
     pub target_versions: Vec<CompletionLockedTargetV1>,
     pub current_boundary: u64,
@@ -911,6 +915,12 @@ impl ExternalCompletionParticipantBookV1 {
     /// Grants the external participant `request` names, taking its capacity
     /// from the partition of its holder and operation namespace in `budget`,
     /// which must hold every partition (a whole budget).
+    ///
+    /// A grant id is unique among the book's live participants (held,
+    /// prepared, or consumed). A request that reuses a live participant's
+    /// grant id under another acquisition is refused as a recorded
+    /// [`ResourceError::IdempotencyConflict`]; an ended (released, expired,
+    /// rejected, or completed) participant's grant id may be reused.
     pub fn grant(
         &mut self,
         budget: &RunBudgetRevisionV1,
@@ -996,6 +1006,16 @@ impl ExternalCompletionParticipantBookV1 {
         if self.terminal_grants.contains_key(&request.acquisition) {
             return Err(ResourceError::IdempotencyConflict(
                 "external completion acquisition is already terminal".to_owned(),
+            ));
+        }
+        // A grant id names one live participant of the book: a target lock
+        // names its owner by grant id (E-69). An ended participant's id may
+        // be reused.
+        if self.grants.values().any(|value| {
+            value.grant.id == request.grant_id && is_live_external_participant(value.grant.state)
+        }) {
+            return Err(ResourceError::IdempotencyConflict(
+                "external completion grant id is already used by a live participant".to_owned(),
             ));
         }
         if self.grants.len() >= MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL
@@ -1236,9 +1256,11 @@ impl ExternalCompletionParticipantBookV1 {
             .ok_or(ResourceError::Conservation(
                 "external participant reserved completion units underflowed".to_owned(),
             ))?;
-        for target in &participant.grant.target_versions {
-            self.target_locks.remove(target);
-        }
+        remove_owned_target_locks(
+            &mut self.target_locks,
+            &participant.grant.id,
+            &participant.grant.target_versions,
+        );
         let completed = participant.clone();
         self.grants.remove(&request.acquisition);
         self.terminal_grants
@@ -1253,6 +1275,8 @@ impl ExternalCompletionParticipantBookV1 {
         let participant = self.grants.get_mut(&request.acquisition).ok_or_else(|| {
             ResourceError::NotFound("external participant grant is unavailable".to_owned())
         })?;
+        // Only a prepared grant took locks; any other frees none (E-69).
+        let took_locks = participant.grant.state == CompletionGrantStateV1::Prepared;
         if participant.grant.revision != request.expected_grant_revision {
             return Err(ResourceError::VersionConflict(
                 "external participant release expected another grant revision".to_owned(),
@@ -1285,8 +1309,12 @@ impl ExternalCompletionParticipantBookV1 {
             .ok_or(ResourceError::Conservation(
                 "external participant reserved completion units underflowed".to_owned(),
             ))?;
-        for target in &participant.grant.target_versions {
-            self.target_locks.remove(target);
+        if took_locks {
+            remove_owned_target_locks(
+                &mut self.target_locks,
+                &participant.grant.id,
+                &participant.grant.target_versions,
+            );
         }
         for acquisitions in self.expiry_due.values_mut() {
             acquisitions.remove(&request.acquisition);
@@ -1335,6 +1363,8 @@ impl ExternalCompletionParticipantBookV1 {
             ) {
                 continue;
             }
+            // A held grant never took locks, so it frees none (E-69).
+            let took_locks = participant.grant.state == CompletionGrantStateV1::Prepared;
             participant.grant.state = CompletionGrantStateV1::Expired;
             participant.grant.revision = participant.grant.revision.next()?;
             self.reserved_units = self
@@ -1343,8 +1373,12 @@ impl ExternalCompletionParticipantBookV1 {
                 .ok_or(ResourceError::Conservation(
                     "external participant reserved completion units underflowed".to_owned(),
                 ))?;
-            for target in &participant.grant.target_versions {
-                self.target_locks.remove(target);
+            if took_locks {
+                remove_owned_target_locks(
+                    &mut self.target_locks,
+                    &participant.grant.id,
+                    &participant.grant.target_versions,
+                );
             }
             expired.push(acquisition);
         }
@@ -1424,24 +1458,60 @@ impl ExternalCompletionParticipantBookV1 {
                 "external participant completion reserve does not reconcile".to_owned(),
             ));
         }
+        // `grant_in` keeps a grant id unique among the live participants;
+        // an ended participant may share the id of a later one.
+        let mut live_ids = BTreeSet::new();
+        if self
+            .grants
+            .values()
+            .filter(|value| is_live_external_participant(value.grant.state))
+            .any(|value| !live_ids.insert(&value.grant.id))
+        {
+            return Err(ResourceError::InvalidDefinition(
+                "two live external participants share a grant id".to_owned(),
+            ));
+        }
+        let holds_locks = |state: CompletionGrantStateV1| {
+            matches!(
+                state,
+                CompletionGrantStateV1::Prepared | CompletionGrantStateV1::Consumed
+            )
+        };
         for (target, grant_id) in &self.target_locks {
             let participant = self
                 .grants
                 .values()
-                .find(|value| &value.grant.id == grant_id)
+                .find(|value| &value.grant.id == grant_id && holds_locks(value.grant.state))
                 .ok_or_else(|| {
                     ResourceError::InvalidDefinition(
                         "external participant target lock is orphaned".to_owned(),
                     )
                 })?;
-            if !participant.grant.target_versions.contains(target)
-                || !matches!(
-                    participant.grant.state,
-                    CompletionGrantStateV1::Prepared | CompletionGrantStateV1::Consumed
-                )
-            {
+            if !participant.grant.target_versions.contains(target) {
                 return Err(ResourceError::InvalidDefinition(
                     "external participant target lock is invalid".to_owned(),
+                ));
+            }
+        }
+        // A prepared grant took an exact lock on every target. Its grant id
+        // is unique among the live participants, and a grant frees locks
+        // only when it prepared and only those it owns, so only its own
+        // completion, release, or expiry gives them up. Consumption requires
+        // every lock, and nothing frees one before completion.
+        for participant in self
+            .grants
+            .values()
+            .filter(|value| holds_locks(value.grant.state))
+        {
+            if participant
+                .grant
+                .target_versions
+                .iter()
+                .any(|target| self.target_locks.get(target) != Some(&participant.grant.id))
+            {
+                return Err(ResourceError::InvalidDefinition(
+                    "prepared or consumed external participant grant is missing an exact target lock"
+                        .to_owned(),
                 ));
             }
         }
@@ -2339,9 +2409,11 @@ impl CompletionLeaseBookV1 {
                 .ok_or_else(|| {
                     ResourceError::Conservation("completion reserved units underflowed".to_owned())
                 })?;
-            for target in &participant.target_versions {
-                self.target_locks.remove(target);
-            }
+            remove_owned_target_locks(
+                &mut self.target_locks,
+                &participant.id,
+                &participant.target_versions,
+            );
         }
         let acquisition = self.acquisitions.get_mut(acquisition_id).ok_or_else(|| {
             ResourceError::InvalidDefinition("completion grant is orphaned".to_owned())
@@ -2559,8 +2631,9 @@ impl CompletionLeaseBookV1 {
                             "completion reserved units underflowed".to_owned(),
                         )
                     })?;
-            for target in &targets {
-                self.target_locks.remove(target);
+            // A held grant never took locks, so it frees none (E-69).
+            if state == CompletionGrantStateV1::Prepared {
+                remove_owned_target_locks(&mut self.target_locks, grant_id, &targets);
             }
             let acquisition = self
                 .acquisitions
@@ -2721,6 +2794,34 @@ impl CompletionLeaseBookV1 {
             }
         }
         Ok(())
+    }
+}
+
+/// A held, prepared, or consumed external participant: one that may still
+/// take or hold target locks under its grant id.
+const fn is_live_external_participant(state: CompletionGrantStateV1) -> bool {
+    matches!(
+        state,
+        CompletionGrantStateV1::Held
+            | CompletionGrantStateV1::Prepared
+            | CompletionGrantStateV1::Consumed
+    )
+}
+
+/// Removes each lock on `targets` that `grant` owns and leaves every other
+/// lock alone. Callers pass only a grant that prepared or consumed: one that
+/// never prepared took no lock, and a target it names may be locked by
+/// another grant that prepared it, so ending the first must not free the
+/// second one's target (E-69).
+fn remove_owned_target_locks(
+    target_locks: &mut BTreeMap<CompletionLockedTargetV1, CompletionCapacityGrantId>,
+    grant: &CompletionCapacityGrantId,
+    targets: &[CompletionLockedTargetV1],
+) {
+    for target in targets {
+        if target_locks.get(target) == Some(grant) {
+            target_locks.remove(target);
+        }
     }
 }
 

@@ -1052,6 +1052,11 @@ impl EconomyReferenceStateV1 {
         }))
     }
 
+    /// Grants the economy's completion participant `request` names. A grant
+    /// id is unique among the live participants (held, prepared, or
+    /// consumed): a request that reuses a live participant's grant id under
+    /// another acquisition is refused; an ended (released, expired,
+    /// rejected, or completed) participant's grant id may be reused.
     pub fn grant_completion_participant(
         &mut self,
         request: RequestExternalCompletionParticipantGrantV1,
@@ -1095,6 +1100,16 @@ impl EconomyReferenceStateV1 {
             }
             return Err(invalid(
                 "economy completion participant acquisition is already bound differently",
+            ));
+        }
+        // A grant id names one live participant: a target lock names its
+        // owner by grant id (E-69). An ended participant's id may be reused.
+        if self.completion_participants.values().any(|participant| {
+            participant.grant.id == request.grant_id
+                && is_live_completion_participant(participant.grant.state)
+        }) {
+            return Err(invalid(
+                "economy completion grant id is already used by a live participant",
             ));
         }
         let target_revisions = self.runtime_target_revisions(&request.target_versions)?;
@@ -1271,7 +1286,9 @@ impl EconomyReferenceStateV1 {
             .checked_sub(participant.grant.reserved_units)
             .ok_or_else(|| invalid("economy completion reserve underflowed"))?;
         for target in &participant.grant.target_versions {
-            self.completion_target_locks.remove(target);
+            if self.completion_target_locks.get(target) == Some(&participant.grant.id) {
+                self.completion_target_locks.remove(target);
+            }
         }
         self.completion_target_revisions
             .remove(&request.acquisition);
@@ -1293,14 +1310,19 @@ impl EconomyReferenceStateV1 {
                 "economy completion release is stale or already activated",
             ));
         }
+        // A terminal grant holds no units or locks, so releasing it changes
+        // nothing; a rejected one keeps the rejection it recorded.
         if matches!(
             participant.grant.state,
             CompletionGrantStateV1::Released
                 | CompletionGrantStateV1::Expired
                 | CompletionGrantStateV1::Completed
+                | CompletionGrantStateV1::Rejected
         ) {
             return Ok(());
         }
+        // Only a prepared participant took locks; a held one frees none.
+        let took_locks = participant.grant.state == CompletionGrantStateV1::Prepared;
         participant.coordinator_source = request.coordinator_source;
         participant.grant.state = CompletionGrantStateV1::Released;
         participant.grant.rejection = Some(request.reason);
@@ -1310,7 +1332,10 @@ impl EconomyReferenceStateV1 {
             .checked_sub(participant.grant.reserved_units)
             .ok_or_else(|| invalid("economy completion reserve underflowed"))?;
         for target in &participant.grant.target_versions {
-            self.completion_target_locks.remove(target);
+            if took_locks && self.completion_target_locks.get(target) == Some(&participant.grant.id)
+            {
+                self.completion_target_locks.remove(target);
+            }
         }
         self.completion_target_revisions
             .remove(&request.acquisition);
@@ -1354,6 +1379,8 @@ impl EconomyReferenceStateV1 {
                 participant.grant.state,
                 CompletionGrantStateV1::Held | CompletionGrantStateV1::Prepared
             ) {
+                // A held participant never took locks, so it frees none.
+                let took_locks = participant.grant.state == CompletionGrantStateV1::Prepared;
                 participant.grant.state = CompletionGrantStateV1::Expired;
                 participant.grant.revision =
                     participant.grant.revision.next().map_err(resource_error)?;
@@ -1362,7 +1389,11 @@ impl EconomyReferenceStateV1 {
                     .checked_sub(participant.grant.reserved_units)
                     .ok_or_else(|| invalid("economy completion reserve underflowed"))?;
                 for target in &participant.grant.target_versions {
-                    self.completion_target_locks.remove(target);
+                    if took_locks
+                        && self.completion_target_locks.get(target) == Some(&participant.grant.id)
+                    {
+                        self.completion_target_locks.remove(target);
+                    }
                 }
                 self.completion_target_revisions.remove(acquisition);
             }
@@ -1591,20 +1622,48 @@ impl EconomyReferenceStateV1 {
                 "economy completion participant closure or reserve is invalid",
             ));
         }
+        // A grant id is unique among the live participants; an ended or
+        // completed participant may share the id of a later one.
+        let mut live_ids = BTreeSet::new();
+        if self
+            .completion_participants
+            .values()
+            .filter(|participant| is_live_completion_participant(participant.grant.state))
+            .any(|participant| !live_ids.insert(&participant.grant.id))
+        {
+            return Err(invalid(
+                "two live economy completion participants share a grant id",
+            ));
+        }
         for (target, grant) in &self.completion_target_locks {
             let participant = self
                 .completion_participants
                 .values()
-                .find(|participant| &participant.grant.id == grant)
+                .find(|participant| {
+                    &participant.grant.id == grant
+                        && matches!(
+                            participant.grant.state,
+                            CompletionGrantStateV1::Prepared | CompletionGrantStateV1::Consumed
+                        )
+                })
                 .ok_or_else(|| invalid("economy completion target lock is orphaned"))?;
-            if !participant.grant.target_versions.contains(target)
-                || !matches!(
-                    participant.grant.state,
-                    CompletionGrantStateV1::Prepared | CompletionGrantStateV1::Consumed
-                )
-            {
+            if !participant.grant.target_versions.contains(target) {
                 return Err(invalid("economy completion target lock is invalid"));
             }
+        }
+        // Every prepared or consumed participant holds an exact lock on each
+        // of its targets until its own completion, release, or expiry.
+        if self.completion_participants.values().any(|participant| {
+            matches!(
+                participant.grant.state,
+                CompletionGrantStateV1::Prepared | CompletionGrantStateV1::Consumed
+            ) && participant.grant.target_versions.iter().any(|target| {
+                self.completion_target_locks.get(target) != Some(&participant.grant.id)
+            })
+        }) {
+            return Err(invalid(
+                "economy completion participant is missing an exact target lock",
+            ));
         }
         self.validate_completion_target_revisions()?;
         let indexed_expiry = self
@@ -2356,6 +2415,17 @@ impl EconomyReferenceStateV1 {
 
 fn archive_sequence(at: SimTime) -> u64 {
     u64::try_from(at.as_minutes()).unwrap_or_default()
+}
+
+/// A held, prepared, or consumed completion participant: one that may still
+/// take or hold target locks under its grant id.
+const fn is_live_completion_participant(state: CompletionGrantStateV1) -> bool {
+    matches!(
+        state,
+        CompletionGrantStateV1::Held
+            | CompletionGrantStateV1::Prepared
+            | CompletionGrantStateV1::Consumed
+    )
 }
 
 #[cfg(test)]

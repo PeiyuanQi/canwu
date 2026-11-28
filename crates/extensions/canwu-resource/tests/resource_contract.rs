@@ -3524,6 +3524,575 @@ fn completed_external_participants_reuse_pending_admission_capacity() {
         .expect("terminal participant history remains valid outside the pending cap");
 }
 
+/// One external participant of the shared-lock scenarios: every one of them
+/// names the same exact target under its own coordinator.
+struct SharedLockParticipant {
+    acquisition: CompletionLeaseAcquisitionId,
+    operation_key: ResourceOperationKey,
+    coordinator_source: DomainRecordVersionRef,
+    grant: CompletionCapacityGrantId,
+}
+
+fn shared_lock_target() -> CompletionLockedTargetV1 {
+    CompletionLockedTargetV1::ExternalRecord {
+        version: external_version("shared-lock-target"),
+    }
+}
+
+fn shared_lock_recipe() -> CompletionCapacityRecipeV1 {
+    CompletionCapacityRecipeV1 {
+        receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
+        mutations: 1,
+        reports_per_holder: 0,
+        holders: 0,
+        bytes: 1_024,
+    }
+}
+
+fn shared_lock_participant(suffix: &str) -> SharedLockParticipant {
+    SharedLockParticipant {
+        acquisition: CompletionLeaseAcquisitionId::new(format!("test:shared-lock:{suffix}"))
+            .expect("acquisition"),
+        operation_key: ResourceOperationKey::new(format!("test:shared-lock-operation:{suffix}"))
+            .expect("operation key"),
+        coordinator_source: external_version(&format!("shared-lock-coordinator-{suffix}")),
+        grant: CompletionCapacityGrantId::new(format!("test:shared-lock-grant:{suffix}"))
+            .expect("grant"),
+    }
+}
+
+fn grant_shared_lock_participant(
+    state: &mut ResourceState,
+    suffix: &str,
+    current_boundary: u64,
+) -> SharedLockParticipant {
+    let participant = shared_lock_participant(suffix);
+    let outcome = request_shared_lock_grant(state, &participant, current_boundary);
+    assert_eq!(outcome.status, ResourceOperationStatus::Applied);
+    participant
+}
+
+fn request_shared_lock_grant(
+    state: &mut ResourceState,
+    participant: &SharedLockParticipant,
+    current_boundary: u64,
+) -> ResourceOperationOutcome {
+    state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::GrantExternalParticipant(
+                RequestExternalCompletionParticipantGrantV1 {
+                    coordinator_plugin: "test.provider".to_owned(),
+                    coordinator_source: participant.coordinator_source.clone(),
+                    coordinator_acquisition_revision: ResourceRevision::INITIAL,
+                    acquisition: participant.acquisition.clone(),
+                    operation_key: participant.operation_key.clone(),
+                    holder: holder(1),
+                    operation_namespace: "test.resource".to_owned(),
+                    eligibility_time: SimTime::EPOCH,
+                    eligibility_envelope_digest: digest('s'),
+                    recipe: shared_lock_recipe(),
+                    policy_class: CompletionPolicyClassV1::Guaranteed,
+                    grant_id: participant.grant.clone(),
+                    target_versions: vec![shared_lock_target()],
+                    current_boundary,
+                },
+            ),
+        ))
+        .expect("grant outcome")
+}
+
+fn prepare_shared_lock_participant(
+    state: &mut ResourceState,
+    participant: &SharedLockParticipant,
+    current_boundary: u64,
+) -> ResourceOperationOutcome {
+    let expected_grant_revision = state.external_completion_participants.grants
+        [&participant.acquisition]
+        .grant
+        .revision;
+    state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::PrepareExternalParticipant(
+                PrepareExternalCompletionParticipantGrantV1 {
+                    coordinator_source: participant.coordinator_source.clone(),
+                    acquisition: participant.acquisition.clone(),
+                    expected_grant_revision,
+                    current_boundary,
+                    eligibility_envelope_digest: digest('s'),
+                },
+            ),
+        ))
+        .expect("prepare outcome")
+}
+
+fn consume_shared_lock_participant(
+    state: &mut ResourceState,
+    participant: &SharedLockParticipant,
+) -> ResourceOperationOutcome {
+    let prepared = state.external_completion_participants.grants[&participant.acquisition]
+        .grant
+        .clone();
+    let mut certificate = CompletionLeaseActivationCertificateV1 {
+        acquisition: participant.acquisition.clone(),
+        acquisition_revision: ResourceRevision::INITIAL,
+        operation_key: participant.operation_key.clone(),
+        prepared_grants: vec![(prepared.id, prepared.revision)],
+        locked_target_versions: vec![shared_lock_target()],
+        recipe_digest: shared_lock_recipe().digest().expect("recipe digest"),
+        eligibility_time: SimTime::EPOCH,
+        eligibility_envelope_digest: digest('s'),
+        activation_boundary: 4,
+        semantic_digest: String::new(),
+    };
+    certificate.semantic_digest = canonical_digest(
+        "canwu.resource.completion-activation-certificate.v1",
+        &certificate,
+    )
+    .expect("certificate digest");
+    state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::ConsumeExternalParticipant(
+                ConsumeExternalCompletionParticipantGrantV1 {
+                    coordinator_source: participant.coordinator_source.clone(),
+                    certificate,
+                    at: SimTime::EPOCH,
+                },
+            ),
+        ))
+        .expect("consume outcome")
+}
+
+fn release_shared_lock_participant(
+    state: &mut ResourceState,
+    participant: &SharedLockParticipant,
+) -> ResourceOperationOutcome {
+    let expected_grant_revision = state.external_completion_participants.grants
+        [&participant.acquisition]
+        .grant
+        .revision;
+    state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::ReleaseExternalParticipant(
+                ReleaseExternalCompletionParticipantGrantV1 {
+                    coordinator_source: participant.coordinator_source.clone(),
+                    acquisition: participant.acquisition.clone(),
+                    expected_grant_revision,
+                    reason: "coordinator_abandoned".to_owned(),
+                },
+            ),
+        ))
+        .expect("release outcome")
+}
+
+/// `first` prepares and takes the shared target's lock; `second`, granted
+/// on the same target, is refused at prepare and stays held.
+fn shared_lock_with_refused_second(
+    state: &mut ResourceState,
+    first: &SharedLockParticipant,
+    second: &SharedLockParticipant,
+) {
+    let prepared = prepare_shared_lock_participant(state, first, 3);
+    assert_eq!(prepared.status, ResourceOperationStatus::Applied);
+    let refused = prepare_shared_lock_participant(state, second, 3);
+    assert_eq!(refused.status, ResourceOperationStatus::Rejected);
+    assert!(
+        refused
+            .rejection_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("already completion-locked"))
+    );
+    assert_eq!(
+        state.external_completion_participants.grants[&second.acquisition]
+            .grant
+            .state,
+        CompletionGrantStateV1::Held
+    );
+    assert_eq!(
+        state
+            .external_completion_participants
+            .target_locks
+            .get(&shared_lock_target()),
+        Some(&first.grant)
+    );
+}
+
+/// Releasing a held participant that never took a lock leaves the lock
+/// another participant holds on the same target (E-69): that participant
+/// still consumes, and a third one still cannot prepare the target.
+#[test]
+fn releasing_a_held_external_participant_keeps_another_participants_lock() {
+    let mut value = fixture(10, 0);
+    let first = grant_shared_lock_participant(&mut value.state, "release-first", 1);
+    let second = grant_shared_lock_participant(&mut value.state, "release-second", 1);
+    let third = grant_shared_lock_participant(&mut value.state, "release-third", 1);
+    shared_lock_with_refused_second(&mut value.state, &first, &second);
+
+    let released = release_shared_lock_participant(&mut value.state, &second);
+    assert_eq!(released.status, ResourceOperationStatus::Applied);
+    assert_eq!(
+        value.state.external_completion_participants.grants[&second.acquisition]
+            .grant
+            .state,
+        CompletionGrantStateV1::Released
+    );
+    assert_eq!(
+        value
+            .state
+            .external_completion_participants
+            .target_locks
+            .get(&shared_lock_target()),
+        Some(&first.grant)
+    );
+    value.state.validate().expect("released participant state");
+
+    let locked_out = prepare_shared_lock_participant(&mut value.state, &third, 3);
+    assert_eq!(locked_out.status, ResourceOperationStatus::Rejected);
+    assert!(
+        locked_out
+            .rejection_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("already completion-locked"))
+    );
+    let consumed = consume_shared_lock_participant(&mut value.state, &first);
+    assert_eq!(consumed.status, ResourceOperationStatus::Applied);
+    value.state.validate().expect("consumed participant state");
+}
+
+/// A held participant that expires beside a prepared one on the same
+/// target leaves the prepared one's lock (E-69).
+#[test]
+fn expiring_a_held_external_participant_keeps_another_participants_lock() {
+    let mut value = fixture(10, 0);
+    // The second participant falls due at boundary 9, the first at 11.
+    let second = grant_shared_lock_participant(&mut value.state, "expiry-second", 1);
+    let first = grant_shared_lock_participant(&mut value.state, "expiry-first", 3);
+    shared_lock_with_refused_second(&mut value.state, &first, &second);
+
+    let expired = value
+        .state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::ExpireExternalParticipants(
+                ExpireExternalCompletionParticipantGrantsV1 {
+                    at: SimTime::EPOCH,
+                    current_boundary: 1 + PREACTIVATION_LEASE_TTL_BOUNDARIES,
+                    candidate_limit: 16,
+                },
+            ),
+        ))
+        .expect("expiry outcome");
+    assert_eq!(expired.status, ResourceOperationStatus::Applied);
+    assert_eq!(expired.quantity, 1);
+    assert_eq!(
+        value.state.external_completion_participants.grants[&second.acquisition]
+            .grant
+            .state,
+        CompletionGrantStateV1::Expired
+    );
+    assert_eq!(
+        value
+            .state
+            .external_completion_participants
+            .target_locks
+            .get(&shared_lock_target()),
+        Some(&first.grant)
+    );
+    value.state.validate().expect("expired participant state");
+    let consumed = consume_shared_lock_participant(&mut value.state, &first);
+    assert_eq!(consumed.status, ResourceOperationStatus::Applied);
+}
+
+/// A grant id names one external participant: a second acquisition that
+/// reuses a prepared participant's grant id is a recorded rejection, and
+/// the prepared participant keeps its state and lock (E-69).
+#[test]
+fn an_external_participant_grant_id_reused_by_another_acquisition_is_refused() {
+    let mut value = fixture(10, 0);
+    let first = grant_shared_lock_participant(&mut value.state, "reused-id-first", 1);
+    let prepared = prepare_shared_lock_participant(&mut value.state, &first, 3);
+    assert_eq!(prepared.status, ResourceOperationStatus::Applied);
+    let before = value.state.external_completion_participants.grants[&first.acquisition].clone();
+
+    let reused = SharedLockParticipant {
+        grant: first.grant.clone(),
+        ..shared_lock_participant("reused-id-second")
+    };
+    let refused = request_shared_lock_grant(&mut value.state, &reused, 3);
+    assert_eq!(refused.status, ResourceOperationStatus::Rejected);
+    assert!(
+        refused
+            .rejection_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("grant id is already used"))
+    );
+    assert!(
+        !value
+            .state
+            .external_completion_participants
+            .grants
+            .contains_key(&reused.acquisition)
+    );
+    assert_eq!(
+        value.state.external_completion_participants.grants[&first.acquisition],
+        before
+    );
+    assert_eq!(
+        value
+            .state
+            .external_completion_participants
+            .target_locks
+            .get(&shared_lock_target()),
+        Some(&first.grant)
+    );
+    value.state.validate().expect("refused reuse state");
+    let consumed = consume_shared_lock_participant(&mut value.state, &first);
+    assert_eq!(consumed.status, ResourceOperationStatus::Applied);
+}
+
+/// An ended participant's grant id may be reused: after a prepared
+/// participant is released, a new acquisition granted with its id is
+/// applied and prepares on the freed target. The released record stays as
+/// it was, and validation resolves the lock's grant id to the live
+/// participant, not the released one that shares it (E-69).
+#[test]
+fn a_released_external_participants_grant_id_may_be_reused() {
+    let mut value = fixture(10, 0);
+    // The released participant's acquisition sorts first, so a lookup by
+    // grant id alone would find it before the live one.
+    let ended = grant_shared_lock_participant(&mut value.state, "reuse-a-ended", 1);
+    let prepared = prepare_shared_lock_participant(&mut value.state, &ended, 3);
+    assert_eq!(prepared.status, ResourceOperationStatus::Applied);
+    let released = release_shared_lock_participant(&mut value.state, &ended);
+    assert_eq!(released.status, ResourceOperationStatus::Applied);
+    let ended_record =
+        value.state.external_completion_participants.grants[&ended.acquisition].clone();
+    assert_eq!(ended_record.grant.state, CompletionGrantStateV1::Released);
+    assert!(
+        value
+            .state
+            .external_completion_participants
+            .target_locks
+            .is_empty()
+    );
+
+    let reused = SharedLockParticipant {
+        grant: ended.grant.clone(),
+        ..shared_lock_participant("reuse-b-live")
+    };
+    let granted = request_shared_lock_grant(&mut value.state, &reused, 3);
+    assert_eq!(granted.status, ResourceOperationStatus::Applied);
+    let prepared = prepare_shared_lock_participant(&mut value.state, &reused, 3);
+    assert_eq!(prepared.status, ResourceOperationStatus::Applied);
+    assert_eq!(
+        value.state.external_completion_participants.grants[&ended.acquisition],
+        ended_record
+    );
+    assert_eq!(
+        value.state.external_completion_participants.grants[&reused.acquisition]
+            .grant
+            .state,
+        CompletionGrantStateV1::Prepared
+    );
+    assert_eq!(
+        value
+            .state
+            .external_completion_participants
+            .target_locks
+            .get(&shared_lock_target()),
+        Some(&reused.grant)
+    );
+    value.state.validate().expect("reused grant id state");
+    let consumed = consume_shared_lock_participant(&mut value.state, &reused);
+    assert_eq!(consumed.status, ResourceOperationStatus::Applied);
+    value
+        .state
+        .validate()
+        .expect("consumed reused grant id state");
+}
+
+/// A prepared or consumed external participant whose exact target lock is
+/// gone fails validation instead of restoring as a book that would let
+/// another participant prepare its target.
+#[test]
+fn external_participant_book_refuses_a_prepared_or_consumed_grant_without_its_lock() {
+    let budget = budget();
+    let target = shared_lock_target();
+    let acquisition =
+        CompletionLeaseAcquisitionId::new("test:shared-lock:tamper").expect("acquisition");
+    let operation_key =
+        ResourceOperationKey::new("test:shared-lock-operation:tamper").expect("operation key");
+    let coordinator_source = external_version("shared-lock-coordinator-tamper");
+    let mut book = ExternalCompletionParticipantBookV1::default();
+    let held = book
+        .grant(
+            &budget,
+            RequestExternalCompletionParticipantGrantV1 {
+                coordinator_plugin: "test.provider".to_owned(),
+                coordinator_source: coordinator_source.clone(),
+                coordinator_acquisition_revision: ResourceRevision::INITIAL,
+                acquisition: acquisition.clone(),
+                operation_key: operation_key.clone(),
+                holder: holder(1),
+                operation_namespace: "test.resource".to_owned(),
+                eligibility_time: SimTime::EPOCH,
+                eligibility_envelope_digest: digest('s'),
+                recipe: shared_lock_recipe(),
+                policy_class: CompletionPolicyClassV1::Guaranteed,
+                grant_id: CompletionCapacityGrantId::new("test:shared-lock-grant:tamper")
+                    .expect("grant"),
+                target_versions: vec![target.clone()],
+                current_boundary: 1,
+            },
+        )
+        .expect("grant participant");
+    let prepared = book
+        .prepare(PrepareExternalCompletionParticipantGrantV1 {
+            coordinator_source: coordinator_source.clone(),
+            acquisition: acquisition.clone(),
+            expected_grant_revision: held.grant.revision,
+            current_boundary: 2,
+            eligibility_envelope_digest: digest('s'),
+        })
+        .expect("prepare participant");
+    book.validate(&budget).expect("prepared book");
+    let mut unlocked = book.clone();
+    unlocked.target_locks.clear();
+    assert!(matches!(
+        unlocked.validate(&budget),
+        Err(ResourceError::InvalidDefinition(_))
+    ));
+
+    let mut certificate = CompletionLeaseActivationCertificateV1 {
+        acquisition,
+        acquisition_revision: ResourceRevision::INITIAL,
+        operation_key,
+        prepared_grants: vec![(prepared.grant.id.clone(), prepared.grant.revision)],
+        locked_target_versions: vec![target],
+        recipe_digest: shared_lock_recipe().digest().expect("recipe digest"),
+        eligibility_time: SimTime::EPOCH,
+        eligibility_envelope_digest: digest('s'),
+        activation_boundary: 3,
+        semantic_digest: String::new(),
+    };
+    certificate.semantic_digest = canonical_digest(
+        "canwu.resource.completion-activation-certificate.v1",
+        &certificate,
+    )
+    .expect("certificate digest");
+    book.consume(ConsumeExternalCompletionParticipantGrantV1 {
+        coordinator_source,
+        certificate,
+        at: SimTime::EPOCH,
+    })
+    .expect("consume participant");
+    book.validate(&budget).expect("consumed book");
+    book.target_locks.clear();
+    assert!(matches!(
+        book.validate(&budget),
+        Err(ResourceError::InvalidDefinition(_))
+    ));
+}
+
+/// The internal lease book keeps the same rule: releasing a held grant on
+/// a target another acquisition's prepared grant locks leaves that lock, so
+/// the prepared acquisition still activates, consumes, and completes.
+#[test]
+fn releasing_a_held_lease_grant_keeps_another_acquisitions_lock() {
+    let budget = budget();
+    let target = CompletionLockedTargetV1::ExternalRecord {
+        version: external_version("internal-shared-lock-target"),
+    };
+    let mut book = CompletionLeaseBookV1::default();
+    let first = book
+        .request_acquisition(
+            &budget,
+            lease_request(
+                1,
+                "test:lease:internal-shared-first",
+                SimTime::EPOCH,
+                CompletionPolicyClassV1::Guaranteed,
+            ),
+        )
+        .expect("first acquisition");
+    let first_grant = book
+        .grant_capacity(
+            &budget,
+            GrantCompletionCapacityV1 {
+                grant_id: CompletionCapacityGrantId::new("test:grant:internal-shared-first")
+                    .expect("grant"),
+                acquisition: first.id.clone(),
+                expected_acquisition_revision: first.revision,
+                owner_plugin: PLUGIN_NAME.to_owned(),
+                target_versions: vec![target.clone()],
+                current_boundary: 1,
+            },
+        )
+        .expect("first grant");
+    let prepared = book
+        .prepare_capacity(PrepareCompletionCapacityV1 {
+            acquisition: first.id.clone(),
+            expected_acquisition_revision: book.acquisitions[&first.id].revision,
+            grant: first_grant.id.clone(),
+            expected_grant_revision: first_grant.revision,
+            current_boundary: 2,
+            eligibility_envelope_digest: book.acquisitions[&first.id]
+                .eligibility_envelope
+                .digest
+                .clone(),
+        })
+        .expect("first prepare");
+    let second = book
+        .request_acquisition(
+            &budget,
+            lease_request(
+                2,
+                "test:lease:internal-shared-second",
+                SimTime::EPOCH,
+                CompletionPolicyClassV1::Guaranteed,
+            ),
+        )
+        .expect("second acquisition");
+    let second_grant = book
+        .grant_capacity(
+            &budget,
+            GrantCompletionCapacityV1 {
+                grant_id: CompletionCapacityGrantId::new("test:grant:internal-shared-second")
+                    .expect("grant"),
+                acquisition: second.id.clone(),
+                expected_acquisition_revision: second.revision,
+                owner_plugin: PLUGIN_NAME.to_owned(),
+                target_versions: vec![target.clone()],
+                current_boundary: 1,
+            },
+        )
+        .expect("second grant");
+    assert_eq!(second_grant.state, CompletionGrantStateV1::Held);
+
+    book.release_capacity(&ReleaseCompletionCapacityV1 {
+        acquisition: second.id.clone(),
+        expected_acquisition_revision: book.acquisitions[&second.id].revision,
+        grant: second_grant.id.clone(),
+        expected_grant_revision: second_grant.revision,
+        reason: "holder_abandoned".to_owned(),
+    })
+    .expect("release held grant");
+    assert_eq!(
+        book.grants[&second_grant.id].state,
+        CompletionGrantStateV1::Released
+    );
+    assert_eq!(book.target_locks.get(&target), Some(&first_grant.id));
+    book.validate(&budget).expect("released lease book");
+
+    let certificate = book
+        .activate_single_owner(&first.id, &prepared.id, 3)
+        .expect("activate");
+    book.consume_authoritative_grant(&certificate, &first_grant.id, SimTime::EPOCH, &[target])
+        .expect("consume");
+    book.complete_grant(&first.id, &first_grant.id)
+        .expect("complete");
+    assert!(book.target_locks.is_empty());
+    book.validate(&budget).expect("completed lease book");
+}
+
 #[test]
 fn completed_external_participant_archives_and_restores_authoritatively() {
     let mut value = fixture(10, 0);
