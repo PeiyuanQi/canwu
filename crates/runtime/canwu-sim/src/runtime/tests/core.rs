@@ -1442,9 +1442,11 @@ fn boundary_hash_commits_to_both_versions_of_each_record_change() {
             at: SimTime::EPOCH,
             successor: None,
         };
-    std::sync::Arc::make_mut(&mut change.current).lifecycle = DomainRecordLifecycle::Deleted {
+    let tombstone = std::sync::Arc::make_mut(&mut change.current);
+    tombstone.lifecycle = DomainRecordLifecycle::Deleted {
         at: SimTime::from_minutes(60),
     };
+    tombstone.payload = serde_json::Value::Null;
     let deleted_hash = hash(&deleted);
     assert_ne!(deleted_hash, committed);
     std::sync::Arc::make_mut(

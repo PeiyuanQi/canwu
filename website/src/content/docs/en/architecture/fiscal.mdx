@@ -231,7 +231,7 @@ Receipts come in packets of up to `MAX_FISCAL_RECEIPTS_PER_PACKET` (4,096) throu
 | `state_budget_exhausted`, `boundary_limit` | the ledger or the request's settled bucket would exceed its byte budget; the boundary already wrote 65,536 ledgers (send it again) |
 | `context_outside_pack`, `invalid_packet` | a context year outside the pack; anything else that leaves the state invalid |
 
-A refused receipt consumes nothing, so a corrected one can settle later; if a cited record changed, cite its new version. Cite create-only evidence kinds so that a pending receipt stays current. Use each request ID once per scope for the life of a run: a request ID used again in a later book, at the same simulated time as the evidence of an archived request of that ID, could take that evidence again.
+A refused receipt consumes nothing, so a corrected one can settle later; if a cited record changed, cite its new version. Cite create-only evidence kinds so that a pending receipt stays current. Your game may still retire and delete create-only evidence under its own retention rule, but only after every receipt that cites it has settled: the retirement makes a new version, so the cited version is no longer current, and a pending receipt that cites it is refused with `evidence_not_current`. Use each request ID once per scope for the life of a run: a request ID used again in a later book, at the same simulated time as the evidence of an archived request of that ID, could take that evidence again.
 
 ### Actions, batches, and revisions
 

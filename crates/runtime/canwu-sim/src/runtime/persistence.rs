@@ -6383,4 +6383,214 @@ mod tests {
             BTreeSet::from([prepared.token.segment_id.clone()])
         );
     }
+
+    /// A create-only evidence kind and a versioned record whose payload
+    /// declares the evidence's first version as payload-required.
+    struct RetainedEvidencePlugin;
+
+    fn retained_evidence_ref() -> DomainRecordRef {
+        DomainRecordRef::new("fixture.retention", "evidence", "primary")
+    }
+
+    fn evidence_holder_ref() -> DomainRecordRef {
+        DomainRecordRef::new("fixture.retention", "holder", "primary")
+    }
+
+    fn carry_evidence_through_retention(
+        view: &SimulationView<'_>,
+        context: &BoundaryContext,
+    ) -> Result<BoundaryProposal, CanwuError> {
+        let mutation = match context.boundary_id.get() {
+            1 => Some(DomainRecordMutation::Create {
+                record: DomainRecordDraft::new(retained_evidence_ref(), json!({ "quantity": 3 })),
+            }),
+            2 => {
+                let cited = view
+                    .current_domain_record_version(&retained_evidence_ref())?
+                    .expect("the evidence exists");
+                Some(DomainRecordMutation::Create {
+                    record: DomainRecordDraft::new(
+                        evidence_holder_ref(),
+                        continuation_payload(PayloadRequiredEvidenceContinuationV1::active(vec![
+                            EvidenceRef::DomainRecordVersion(cited),
+                        ])),
+                    ),
+                })
+            }
+            4 => Some(DomainRecordMutation::Retire {
+                record: retained_evidence_ref(),
+                expected_version: 1,
+                successor: None,
+            }),
+            5 => Some(DomainRecordMutation::Delete {
+                record: retained_evidence_ref(),
+                expected_version: 2,
+            }),
+            _ => None,
+        };
+        Ok(BoundaryProposal {
+            directives: mutation
+                .into_iter()
+                .map(|mutation| BoundaryDirective::MutateRecord {
+                    mutation,
+                    summary: "Carry the evidence through its retention".to_owned(),
+                })
+                .collect(),
+            ..BoundaryProposal::default()
+        })
+    }
+
+    impl SimulationPlugin for RetainedEvidencePlugin {
+        fn name(&self) -> &str {
+            "fixture-retained-evidence"
+        }
+
+        fn version(&self) -> &str {
+            "test-v1"
+        }
+
+        fn semantic_hash(&self) -> &str {
+            "7100000000000000000000000000000000000000000000000000000000000000"
+        }
+
+        fn register(&self, registrar: &mut PluginRegistrar<'_>) -> Result<(), CanwuError> {
+            let mut evidence =
+                DomainRecordSchema::new(retained_evidence_ref().kind, DomainRecordClass::Record);
+            evidence.mutation_policy = super::super::DomainRecordMutationPolicy::CreateOnly;
+            let mut properties = BTreeMap::new();
+            properties.insert(
+                PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD.to_owned(),
+                payload_required_evidence_continuation_property_v1(),
+            );
+            let mut holder =
+                DomainRecordSchema::new(evidence_holder_ref().kind, DomainRecordClass::Record);
+            holder.payload_schema = PayloadSchema::Object {
+                properties,
+                allow_additional: false,
+            };
+            let mut states = vec![evidence.state_key(), holder.state_key()];
+            states.sort();
+            registrar.register_record_schema(evidence)?;
+            registrar.register_record_schema(holder)?;
+            let mut contract = BoundarySystemContract::new(
+                "retained-evidence",
+                BoundaryPhase::DomainDeltaProposal,
+                SystemCadence::Daily,
+            );
+            contract.reads.clone_from(&states);
+            contract.writes = states;
+            registrar.register_boundary_system(contract, carry_evidence_through_retention)
+        }
+    }
+
+    #[test]
+    fn retired_create_only_evidence_stays_declared_through_delete_seal_and_restore() {
+        let plugin = RetainedEvidencePlugin;
+        let (scenario, _) = demo_scenario();
+        let mut simulation = Simulation::new(703, scenario).expect("fixture scenario should load");
+        simulation
+            .register_plugin(&plugin)
+            .expect("retained-evidence plugin should register");
+        let daily = BoundaryRequest::at(SimTime::EPOCH).with_cadence(SystemCadence::Daily);
+        let quiet = BoundaryRequest::at(SimTime::EPOCH);
+        simulation
+            .settle_boundary(daily.clone())
+            .expect("the create-only evidence should be created");
+        let cited = simulation
+            .current_domain_record_version(&retained_evidence_ref())
+            .expect("provenance is indexed")
+            .expect("the evidence exists");
+        simulation
+            .settle_boundary(daily.clone())
+            .expect("the holder should declare the evidence");
+        simulation
+            .settle_boundary(quiet.clone())
+            .expect("a later boundary should admit the record-change events");
+
+        // The evidence is sealed, or released, while it is still current, so
+        // only the pin of the version a retirement replaces keeps its body.
+        let mut compact = simulation
+            .into_compacted()
+            .expect("the fixture should enter compact mode");
+        let mut released = compact.fork();
+        compact
+            .seal_evidence()
+            .expect("the current evidence should seal")
+            .expect("the settled tail should seal");
+        released
+            .release_evidence()
+            .expect("the current evidence should release")
+            .expect("the settled tail should release");
+
+        let mut retired = None;
+        for run in [&mut compact, &mut released] {
+            run.settle_boundary(daily.clone())
+                .expect("the owner should retire create-only evidence at its one version");
+            let record = run
+                .domain_record(&retained_evidence_ref())
+                .expect("the retired evidence stays addressable");
+            assert_eq!(record.version, 2);
+            assert!(!record.is_active());
+            assert_eq!(record.payload, json!({ "quantity": 3 }));
+            // A reader that requires the cited version to be current refuses it.
+            assert!(run.replay_stable_domain_record_version(&cited).is_none());
+            retired = run
+                .current_domain_record_version(&retained_evidence_ref())
+                .expect("provenance is indexed");
+            run.settle_boundary(daily.clone())
+                .expect("the owner should delete the retired create-only evidence");
+            run.settle_boundary(quiet.clone())
+                .expect("a later boundary should admit the record-change events");
+        }
+        let retired = retired.expect("the retired version is indexed");
+        let before_second_seal = compact.fork();
+        compact
+            .seal_evidence()
+            .expect("the declared version should seal")
+            .expect("the settled tail should seal");
+        released
+            .release_evidence()
+            .expect("the declared version should release")
+            .expect("the settled tail should release");
+        let (checkpoint, continuation_hash) = compact
+            .continuation_checkpoint()
+            .expect("the continuation checkpoint should build");
+        let restored = CompactedSimulation::from_continuation_checkpoint_verified(
+            checkpoint,
+            &continuation_hash,
+            &[&plugin],
+        )
+        .expect("the tombstone and the declared version should restore");
+
+        let kept = |run: &CompactedSimulation| {
+            (
+                run.domain_record_version(&cited)
+                    .map(|record| (record.version, record.payload)),
+                run.evidence_time(&EvidenceRef::DomainRecordVersion(cited.clone())),
+            )
+        };
+        let expected = kept(&before_second_seal);
+        assert_eq!(expected.0, Some((1, json!({ "quantity": 3 }))));
+        assert!(expected.1.is_some());
+        let tombstone = before_second_seal
+            .domain_record(&retained_evidence_ref())
+            .expect("the tombstone stays addressable");
+        assert_eq!(tombstone.version, 3);
+        assert!(tombstone.is_deleted());
+        assert_eq!(tombstone.payload, Value::Null);
+        for (label, run) in [
+            ("sealed", &compact),
+            ("released", &released),
+            ("restored", &restored),
+        ] {
+            assert_eq!(kept(run), expected, "{label}: the declared version is kept");
+            assert_eq!(
+                run.domain_record(&retained_evidence_ref()),
+                Some(tombstone),
+                "{label}"
+            );
+            // Nothing declares the retired version, so its payload is gone.
+            assert!(run.domain_record_version(&retired).is_none(), "{label}");
+        }
+    }
 }

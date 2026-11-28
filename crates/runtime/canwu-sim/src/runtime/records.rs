@@ -2097,11 +2097,31 @@ pub struct DomainReferenceSchema {
     pub allow_retired: bool,
 }
 
+/// Which mutations a record kind admits after a record is created.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DomainRecordMutationPolicy {
+    /// Every mutation: create, update at the expected version, retire, and
+    /// delete after retirement.
     #[default]
     Versioned,
+    /// A record's payload is written once and never updated. The owning
+    /// plugin may still retire the record at the version it was created at,
+    /// without a successor, and delete it after retirement, so a host can
+    /// carry out its own retention rule; Canwu does not judge retention. The
+    /// retired version keeps the same payload, and the deletion's tombstone
+    /// drops it. `Update`, and a retirement that names a successor, are
+    /// refused with `InvalidDomainRecord`.
+    ///
+    /// A retirement makes a new current version, so a reader that requires
+    /// the cited version to be current, such as
+    /// `replay_stable_domain_record_version`, stops resolving the version a
+    /// citation names. A host retires cited evidence only after every
+    /// consumer has settled. A consumer that keeps reading the cited version
+    /// afterwards declares it, from an active record and while it is still
+    /// current or retained, as a payload-required dependency; it then
+    /// resolves through `domain_record_version` and the host read
+    /// `kept_domain_record_version`, not through the current-version reads.
     CreateOnly,
 }
 
@@ -2282,14 +2302,23 @@ fn canonical_references(references: &[DomainReference]) -> Vec<DomainReference> 
     references
 }
 
+/// The payload a deleted record's tombstone holds: JSON `null`, in place of
+/// the payload its retired version held.
+pub(crate) const DELETED_DOMAIN_RECORD_PAYLOAD: Value = Value::Null;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum DomainRecordLifecycle {
     Active,
+    /// The record keeps its payload and references.
     Retired {
         at: SimTime,
         successor: Option<DomainRecordRef>,
     },
+    /// A tombstone: the record keeps its reference, owner, class, version,
+    /// and this lifecycle, so its identity cannot be reused, but its payload
+    /// is JSON `null` and it holds no references. The deleted payload stays
+    /// in the retired version, which resolves while evidence keeps it.
     Deleted {
         at: SimTime,
     },
@@ -2322,6 +2351,9 @@ impl DomainRecord {
         TypedDomainRecordRef::from_untyped(self.reference.clone()).ok()
     }
 
+    /// Decodes the payload as `T`'s payload type. A deleted record's
+    /// tombstone has no payload, so decoding one fails with
+    /// `InvalidDomainRecord` whatever `T` accepts.
     pub fn decode_payload<T: DomainRecordType>(&self) -> Result<T::Payload, CanwuError>
     where
         T::Payload: DeserializeOwned,
@@ -2333,6 +2365,15 @@ impl DomainRecord {
                     "domain record {} cannot be decoded as kind {}",
                     self.reference,
                     DomainRecordKind::for_type::<T>()
+                ),
+            ));
+        }
+        if self.is_deleted() {
+            return Err(CanwuError::new(
+                ErrorCode::InvalidDomainRecord,
+                format!(
+                    "domain record {} is deleted and has no payload to decode",
+                    self.reference
                 ),
             ));
         }
@@ -2358,11 +2399,17 @@ pub enum DomainRecordMutation {
         record: DomainRecordDraft,
         expected_version: u64,
     },
+    /// Retires an active record at its current version. A create-only
+    /// kind's record retires without a successor.
     Retire {
         record: DomainRecordRef,
         expected_version: u64,
         successor: Option<DomainRecordRef>,
     },
+    /// Deletes a retired record that nothing references, at its current
+    /// version. The tombstone it leaves keeps the record's identity but drops
+    /// its payload for JSON `null` and its references; see
+    /// [`DomainRecordLifecycle::Deleted`].
     Delete {
         record: DomainRecordRef,
         expected_version: u64,
@@ -2640,7 +2687,7 @@ pub(crate) fn validate_record_store(
                 record.reference
             ));
         }
-        schema.payload_schema.validate(&record.payload)?;
+        validate_record_payload(record, schema)?;
         validate_record_references(record, schema, records, core_exists)?;
         validate_successor(record, records)?;
     }
@@ -2669,7 +2716,7 @@ pub(crate) fn validate_records_for_owner(
                 record.reference
             ));
         }
-        schema.payload_schema.validate(&record.payload)?;
+        validate_record_payload(record, schema)?;
         validate_record_references(record, schema, records, core_exists)?;
         validate_successor(record, records)?;
     }
@@ -2803,10 +2850,28 @@ where
                 ),
             ));
         }
-        if schema.mutation_policy == DomainRecordMutationPolicy::CreateOnly
-            && !matches!(request.mutation, DomainRecordMutation::Create { .. })
-        {
-            return invalid_record(format!("domain record kind {} is create-only", target.kind));
+        if schema.mutation_policy == DomainRecordMutationPolicy::CreateOnly {
+            match request.mutation {
+                DomainRecordMutation::Create { .. }
+                | DomainRecordMutation::Retire {
+                    successor: None, ..
+                }
+                | DomainRecordMutation::Delete { .. } => {}
+                DomainRecordMutation::Retire {
+                    successor: Some(_), ..
+                } => {
+                    return invalid_record(format!(
+                        "create-only domain record kind {} cannot name a successor",
+                        target.kind
+                    ));
+                }
+                DomainRecordMutation::Update { .. } => {
+                    return invalid_record(format!(
+                        "domain record kind {} is create-only",
+                        target.kind
+                    ));
+                }
+            }
         }
 
         let (operation, previous, current, encodings) = match request.mutation {
@@ -2908,6 +2973,7 @@ where
                 let mut current = previous.as_ref().clone();
                 current.version = next_record_version(previous.version)?;
                 current.lifecycle = DomainRecordLifecycle::Deleted { at: now };
+                current.payload = DELETED_DOMAIN_RECORD_PAYLOAD;
                 current.references.clear();
                 let current = Arc::new(current);
                 let encodings = next.insert(record.clone(), Arc::clone(&current));
@@ -2992,7 +3058,7 @@ fn validate_affected_record_store(
                 record.reference
             ));
         }
-        schema.payload_schema.validate(&record.payload)?;
+        validate_record_payload(record, schema)?;
         validate_record_references(record, schema, records, core_exists)?;
         validate_successor(record, records)?;
     }
@@ -3093,14 +3159,31 @@ fn validate_record_shape(record: &DomainRecord, now: SimTime) -> Result<(), Canw
             }
         }
         DomainRecordLifecycle::Deleted { at } => {
-            if *at > now || !record.references.is_empty() {
+            if *at > now
+                || !record.references.is_empty()
+                || record.payload != DELETED_DOMAIN_RECORD_PAYLOAD
+            {
                 return invalid_record(
-                    "deleted domain-record tombstones cannot be future-dated or retain references",
+                    "deleted domain-record tombstones cannot be future-dated or retain a payload or references",
                 );
             }
         }
     }
     Ok(())
+}
+
+/// Checks a record's payload against its schema. A tombstone holds
+/// [`DELETED_DOMAIN_RECORD_PAYLOAD`] in place of its payload, which
+/// [`validate_record_shape`] checks instead, so only a record that is not
+/// deleted meets its payload schema.
+fn validate_record_payload(
+    record: &DomainRecord,
+    schema: &DomainRecordSchema,
+) -> Result<(), CanwuError> {
+    if record.is_deleted() {
+        return Ok(());
+    }
+    schema.payload_schema.validate(&record.payload)
 }
 
 fn validate_record_references(
@@ -3434,55 +3517,118 @@ mod tests {
         }
     }
 
+    /// A request from a plugin that owns no fixture kind.
+    fn intruder(mutation: &DomainRecordMutation) -> DomainMutationRequest<'_> {
+        DomainMutationRequest {
+            plugin: "intruder",
+            ..mutation_request(mutation)
+        }
+    }
+
     #[test]
-    fn create_only_policy_rejects_raw_mutations_and_preserves_create() {
+    fn create_only_policy_admits_owner_retention_but_never_updates() {
         let kind = fixture_kind("immutable");
         let existing_ref = DomainRecordRef::new(&kind.namespace, &kind.name, "existing");
-        let existing = fixture_record(existing_ref.clone(), DomainRecordClass::Record);
-        let records = BTreeMap::from([(existing_ref.clone(), existing.clone())]);
+        let other_ref = DomainRecordRef::new(&kind.namespace, &kind.name, "other");
+        let mut existing = fixture_record(existing_ref.clone(), DomainRecordClass::Record);
+        existing.payload = json!({ "quantity": 3 });
+        let records = BTreeMap::from([
+            (existing_ref.clone(), existing.clone()),
+            (
+                other_ref.clone(),
+                fixture_record(other_ref.clone(), DomainRecordClass::Record),
+            ),
+        ]);
         let mut schema = DomainRecordSchema::new(kind.clone(), DomainRecordClass::Record);
         schema.mutation_policy = DomainRecordMutationPolicy::CreateOnly;
         let schemas = BTreeMap::from([(kind.clone(), ("fixture".to_owned(), schema))]);
         let core_exists = |_: &EntityRef| true;
+        let apply = |records: &BTreeMap<DomainRecordRef, DomainRecord>,
+                     request: DomainMutationRequest<'_>| {
+            apply_mutation_bundle(
+                records,
+                &schemas,
+                SimTime::EPOCH,
+                &core_exists,
+                vec![request],
+            )
+        };
 
+        // The payload is never updated, and a create-only retirement names no
+        // successor. Ownership is checked first: another plugin's update is
+        // refused as an undeclared write, not as a create-only update.
         let update = DomainRecordMutation::Update {
             record: DomainRecordDraft::new(existing_ref.clone(), json!("changed")),
             expected_version: 1,
+        };
+        let succeeded = DomainRecordMutation::Retire {
+            record: existing_ref.clone(),
+            expected_version: 1,
+            successor: Some(other_ref),
         };
         let retire = DomainRecordMutation::Retire {
             record: existing_ref.clone(),
             expected_version: 1,
             successor: None,
         };
+        for (request, code) in [
+            (mutation_request(&update), ErrorCode::InvalidDomainRecord),
+            (mutation_request(&succeeded), ErrorCode::InvalidDomainRecord),
+            (intruder(&update), ErrorCode::UndeclaredStateWrite),
+            (intruder(&retire), ErrorCode::UndeclaredStateWrite),
+        ] {
+            let error = apply(&records, request).expect_err("the mutation must be refused");
+            assert_eq!(error.code, code);
+        }
+
+        // The owner retires the record at its one version; it keeps its
+        // payload but is no longer active.
+        let (retired_store, changes) = apply(&records, mutation_request(&retire))
+            .expect("the owner may retire a create-only record");
+        assert_eq!(changes[0].operation, DomainRecordOperation::Retired);
+        let retired = &retired_store[&existing_ref];
+        assert_eq!(retired.version, 2);
+        assert!(!retired.is_active());
+        assert_eq!(retired.payload, existing.payload);
+
+        // Deletion follows the retirement and leaves a payload-free tombstone.
         let delete = DomainRecordMutation::Delete {
             record: existing_ref.clone(),
-            expected_version: 1,
+            expected_version: 2,
         };
-        for mutation in [&update, &retire, &delete] {
-            let error = apply_mutation_bundle(
-                &records,
-                &schemas,
-                SimTime::EPOCH,
-                &core_exists,
-                vec![mutation_request(mutation)],
-            )
-            .expect_err("create-only kinds must reject non-create raw mutations");
-            assert_eq!(error.code, ErrorCode::InvalidDomainRecord);
-            assert_eq!(records.get(&existing_ref), Some(&existing));
-        }
+        assert_eq!(
+            apply(&retired_store, intruder(&delete))
+                .expect_err("another plugin cannot delete the owner's record")
+                .code,
+            ErrorCode::UndeclaredStateWrite
+        );
+        let (deleted_store, changes) = apply(&retired_store, mutation_request(&delete))
+            .expect("the owner may delete a retired create-only record");
+        assert_eq!(changes[0].operation, DomainRecordOperation::Deleted);
+        assert_eq!(
+            changes[0].previous.as_deref().map(|record| &record.payload),
+            Some(&existing.payload)
+        );
+        let tombstone = &deleted_store[&existing_ref];
+        assert_eq!(tombstone.version, 3);
+        assert!(tombstone.is_deleted());
+        assert_eq!(tombstone.payload, DELETED_DOMAIN_RECORD_PAYLOAD);
+        assert!(tombstone.references.is_empty());
+        let mut forged = tombstone.clone();
+        forged.payload = existing.payload.clone();
+        assert_eq!(
+            validate_record_shape(&forged, SimTime::EPOCH)
+                .expect_err("a tombstone cannot keep its payload")
+                .code,
+            ErrorCode::InvalidDomainRecord
+        );
 
         let new_ref = DomainRecordRef::new(&kind.namespace, &kind.name, "new");
         let create = DomainRecordMutation::Create {
             record: DomainRecordDraft::new(new_ref.clone(), json!(null)),
         };
-        let (next, changes) = apply_mutation_bundle(
-            &records,
-            &schemas,
-            SimTime::EPOCH,
-            &core_exists,
-            vec![mutation_request(&create)],
-        )
-        .expect("create-only kinds must still accept creates");
+        let (next, changes) = apply(&records, mutation_request(&create))
+            .expect("create-only kinds must still accept creates");
         assert!(next.contains_key(&new_ref));
         assert_eq!(changes[0].operation, DomainRecordOperation::Created);
     }

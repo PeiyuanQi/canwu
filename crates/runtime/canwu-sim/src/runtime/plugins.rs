@@ -382,6 +382,8 @@ pub trait SimulationPlugin {
     /// This hook runs after record-schema validation during both initial
     /// registration and snapshot rehydration. The kernel supplies only records
     /// owned by this plugin; implementations must not mutate external state.
+    /// Deleted records' tombstones are included, and their payload is JSON
+    /// `null`.
     fn validate_activation(&self, _records: &[DomainRecord]) -> Result<(), CanwuError> {
         Ok(())
     }

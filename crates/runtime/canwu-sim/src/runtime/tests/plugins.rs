@@ -431,6 +431,26 @@ fn domain_record_lifecycle_is_atomic_replayable_and_tamper_evident() {
         .expect("deleted office tombstone should remain addressable");
     assert!(original.is_deleted());
     assert_eq!(original.version, 3);
+    // The tombstone drops the payload, which its schema would refuse, and
+    // its references; the deletion's previous version keeps both. The
+    // snapshot restore and the exact replay below validate the store with it.
+    assert_eq!(original.payload, Value::Null);
+    assert!(original.references.is_empty());
+    let deletion = simulation
+        .boundaries()
+        .iter()
+        .flat_map(|boundary| &boundary.record_changes)
+        .find(|change| {
+            change.operation == DomainRecordOperation::Deleted
+                && change.current.reference == office_reference("office-a")
+        })
+        .expect("the deletion is recorded");
+    let retired_office = deletion.previous.as_ref().expect("the retired version");
+    assert_eq!(
+        retired_office.payload,
+        serde_json::json!({ "name": "Primary Office" })
+    );
+    assert!(!retired_office.references.is_empty());
     let obligation = simulation
         .domain_record(&obligation_reference())
         .expect("transferred obligation should remain present");
@@ -495,6 +515,34 @@ fn domain_record_lifecycle_is_atomic_replayable_and_tamper_evident() {
     )
     .expect("domain-record boundary evidence should replay exactly");
     assert_eq!(simulation.snapshot(), replayed.snapshot());
+
+    // A save that puts the payload back on the tombstone is refused at load,
+    // by the record-shape check that runs on the save's records before the
+    // snapshot is validated, as for any malformed record.
+    let mut payload_tombstone = simulation.snapshot();
+    payload_tombstone
+        .domain_records
+        .iter_mut()
+        .find(|record| record.reference == office_reference("office-a"))
+        .expect("the tombstone is saved")
+        .payload = serde_json::json!({ "name": "Primary Office" });
+    let final_state_hash = snapshot_state_hash(&payload_tombstone)
+        .expect("the payload-tombstone forgery should have coherent final state");
+    payload_tombstone
+        .boundaries
+        .last_mut()
+        .expect("the fixture should have a boundary head")
+        .state_hash = Some(final_state_hash);
+    rehash_tampered_snapshot(&mut payload_tombstone);
+    let error = Simulation::from_snapshot_with_plugins(payload_tombstone, plugins)
+        .err()
+        .expect("a tombstone cannot keep a payload");
+    assert_eq!(error.code, ErrorCode::InvalidDomainRecord);
+    assert!(
+        error.message.contains("retain a payload"),
+        "{}",
+        error.message
+    );
 
     let mut cross_system_creation = simulation.snapshot();
     let observer_event = cross_system_creation.boundaries[0]

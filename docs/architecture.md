@@ -2527,8 +2527,18 @@ are entity identities or non-entity records, validates payload fields, and
 defines typed reference roles with cardinality and retired-target rules.
 Instances use stable string `DomainRecordRef` identities and can be created,
 updated with an expected version, retired with an optional same-kind successor,
-or deleted only after retirement. Deletion retains a versioned tombstone so an
-identity cannot be silently reused. The kernel validates the complete mutation
+or deleted only after retirement. Deletion leaves a versioned tombstone that
+keeps the record's reference, owner, class, version, and lifecycle, so an
+identity cannot be silently reused, but not its payload, which becomes JSON
+`null`, or its references; the deleted payload stays in the retired version,
+which resolves while evidence keeps it. A `CreateOnly` kind never updates a
+payload: its owning plugin may still retire a record at its one version, with
+no successor, and delete it afterwards, so a host can carry out its own
+retention rule, which Canwu does not judge. A retirement makes a new current
+version, so readers that need the current version stop resolving the cited
+version as current; `canwu-fiscal`, for example, refuses a receipt that cites
+it with `evidence_not_current`. A host retires cited evidence only after every
+consumer has settled. The kernel validates the complete mutation
 bundle, including cross-record references, schema ownership, successor state,
 and external live dependencies, before commit. A successor must be active when
 the retirement is admitted; later retirement of that successor can extend a
@@ -2777,8 +2787,12 @@ full history (`snapshot`, `replay_journal`, the checkpoint journal) stay on
 contract that extension host helpers take. Besides the current-state reads it
 holds the trusted host reads of the knowledge index (`knowledge_heads`,
 `knowledge_current_records`), the records of one kind in reference order
-(`domain_records_of_kind`), and the run's own shared copy of a record
-(`domain_record_shared`): the very allocation `domain_record` reads, replaced
+(`domain_records_of_kind`), the body and time of a version the run still
+holds (`kept_domain_record_version`), which is seal-stable for a version an
+active record declares `PayloadRequired` while the version is still current,
+retained, or pinned by an earlier declaration (a later declaration commits with
+its boundary, but the next seal, release, or continuation checkpoint then fails
+with `ArchiveNotReady`), and the run's own shared copy of a record (`domain_record_shared`): the very allocation `domain_record` reads, replaced
 by every write and shared by forks, so a host that keeps it tells an
 unchanged record from a changed one by `Arc::ptr_eq`, never by a version
 number, which a diverged fork reuses. An implementation that returns another

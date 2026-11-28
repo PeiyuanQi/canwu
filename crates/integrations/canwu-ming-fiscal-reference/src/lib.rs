@@ -274,15 +274,20 @@ pub fn replay_ming_fiscal_reference(
 /// ([`canwu_api::CanwuRun::domain_record`],
 /// [`canwu_api::CanwuRun::current_domain_record_version`]), replay-stable
 /// versions ([`canwu_api::CanwuRun::replay_stable_domain_record_version`]),
-/// and the journal counters ([`canwu_api::CanwuRun::evidence_cursor`]);
-/// never [`canwu_api::CanwuRun::domain_record_version_evidence_exists`]. So
-/// a sealed run, an unsealed fork of it, a restore from its sealed
-/// segments, and its exact replay all give the same answer:
+/// versions the fiscal state declares as payload-required dependencies
+/// ([`canwu_api::CanwuRun::kept_domain_record_version`]), and the journal
+/// counters ([`canwu_api::CanwuRun::evidence_cursor`]); never
+/// [`canwu_api::CanwuRun::domain_record_version_evidence_exists`]. So a
+/// sealed run, an unsealed fork of it, a restore from its sealed segments,
+/// and its exact replay all give the same answer:
 ///
 /// - each execution receipt is checked against the typed adapter evidence it
-///   cites, which must still be the current version of its record (adapter
-///   evidence records are create-only), with that version's establishment
-///   time;
+///   cites, with that version's establishment time. Once a receipt has
+///   settled, the host may retire and delete that evidence (adapter evidence
+///   records are create-only, and their owner may still retire and delete
+///   them), so the cited version resolves as the version the receipt's ledger
+///   or settled bucket declares payload-required, which every seal and
+///   restore keep;
 /// - a commutation quote or an audit's domain-record evidence must be a
 ///   version the run established: the current or initial-scenario version of
 ///   its record, or a superseded version established by a settled boundary.
@@ -761,15 +766,14 @@ fn validate_reference_receipt<R: canwu_api::CanwuRun + ?Sized>(
     let mut evidenced_quantity = 0_u64;
     let mut external_operations = BTreeSet::new();
     for version in &receipt.external_evidence {
-        // Adapter evidence is create-only, so the version a receipt cites
-        // stays its record's current version, whose body and time no seal
-        // removes.
-        let (record, established_at) = canwu
-            .replay_stable_domain_record_version(version)
-            .ok_or_else(|| {
-                invalid_reference(
-                    "Ming fiscal execution evidence is not the current version of its record",
-                )
+        // The receipt's ledger (while its request is in a hot book) or its
+        // settled bucket declares every boundary-established version it
+        // cites as payload-required, so the version keeps its body and time
+        // through every seal and restore even after the host retires or
+        // deletes the evidence.
+        let (record, established_at) =
+            canwu.kept_domain_record_version(version).ok_or_else(|| {
+                invalid_reference("Ming fiscal execution evidence of a receipt is not kept")
             })?;
         let evidence = record.decode_payload::<ReferenceFiscalExecutionEvidenceRecord>()?;
         let operation = FiscalExternalOperationRef {

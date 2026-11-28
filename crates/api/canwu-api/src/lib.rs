@@ -277,7 +277,8 @@ pub trait CanwuRun {
     fn entity_exists(&self, entity: &EntityRef) -> bool;
     /// The current version of one domain record.
     fn domain_record(&self, reference: &DomainRecordRef) -> Option<&DomainRecord>;
-    /// Every current domain record.
+    /// Every current domain record. Deleted records' tombstones are included,
+    /// and their payload is JSON `null`.
     fn domain_records(&self) -> Box<dyn Iterator<Item = &DomainRecord> + '_>;
     /// The exact identity of a record's current version.
     fn current_domain_record_version(
@@ -297,6 +298,12 @@ pub trait CanwuRun {
     /// version or of an initial-scenario version; `None` for any other
     /// version, even a retained one, so a seal cannot change the answer.
     fn replay_stable_domain_record_version(
+        &self,
+        reference: &DomainRecordVersionRef,
+    ) -> Option<(DomainRecord, SimTime)>;
+    /// The body and establishment time of an exact domain-record version the
+    /// run still holds; see [`Canwu::kept_domain_record_version`].
+    fn kept_domain_record_version(
         &self,
         reference: &DomainRecordVersionRef,
     ) -> Option<(DomainRecord, SimTime)>;
@@ -375,7 +382,8 @@ pub trait CanwuRun {
     /// and a re-attach would take decodes of content the run no longer holds.
     fn domain_record_shared(&self, reference: &DomainRecordRef) -> Option<Arc<DomainRecord>>;
     /// The current records of one kind, in reference order; see
-    /// [`Canwu::domain_records_of_kind`].
+    /// [`Canwu::domain_records_of_kind`]. Deleted records' tombstones are
+    /// included, and their payload is JSON `null`.
     fn domain_records_of_kind(
         &self,
         kind: &DomainRecordKind,
@@ -420,6 +428,12 @@ macro_rules! impl_canwu_run {
                 reference: &DomainRecordVersionRef,
             ) -> Option<(DomainRecord, SimTime)> {
                 Self::replay_stable_domain_record_version(self, reference)
+            }
+            fn kept_domain_record_version(
+                &self,
+                reference: &DomainRecordVersionRef,
+            ) -> Option<(DomainRecord, SimTime)> {
+                Self::kept_domain_record_version(self, reference)
             }
             fn evidence_cursor(&self) -> Result<EvidenceCursor, CanwuError> {
                 Self::evidence_cursor(self)
@@ -899,6 +913,30 @@ impl Canwu {
         reference: &DomainRecordVersionRef,
     ) -> Option<DomainRecord> {
         self.simulation.domain_record_version(reference)
+    }
+
+    /// The body and establishment time of an exact domain-record version the
+    /// run still holds: its record's current version, an initial-scenario
+    /// version, or a superseded version that is retained or that a seal kept.
+    ///
+    /// A seal keeps a superseded version that an active record declares as a
+    /// payload-required dependency, if the version was declared while it was
+    /// still current, retained, or pinned by an earlier declaration. A later
+    /// declaration still commits with its boundary, but the next seal,
+    /// release, or continuation checkpoint then fails with `ArchiveNotReady`.
+    /// For such a version the answer is the same on a
+    /// sealed run, an unsealed one, a restore, and an exact replay. For any
+    /// other superseded version it depends on what the run has sealed. A host
+    /// check of history that its active records still declare, such as the
+    /// evidence a receipt cited before the host retired it, reads it through
+    /// this.
+    #[must_use]
+    pub fn kept_domain_record_version(
+        &self,
+        reference: &DomainRecordVersionRef,
+    ) -> Option<(DomainRecord, SimTime)> {
+        self.domain_record_version(reference)
+            .zip(self.evidence_time(&EvidenceRef::DomainRecordVersion(reference.clone())))
     }
 
     /// Resolves an exact domain-record version whose body and establishment
@@ -2233,6 +2271,30 @@ impl CompactedCanwu {
         reference: &DomainRecordVersionRef,
     ) -> Option<DomainRecord> {
         self.simulation.domain_record_version(reference)
+    }
+
+    /// The body and establishment time of an exact domain-record version the
+    /// run still holds: its record's current version, an initial-scenario
+    /// version, or a superseded version that is retained or that a seal kept.
+    ///
+    /// A seal keeps a superseded version that an active record declares as a
+    /// payload-required dependency, if the version was declared while it was
+    /// still current, retained, or pinned by an earlier declaration. A later
+    /// declaration still commits with its boundary, but the next seal,
+    /// release, or continuation checkpoint then fails with `ArchiveNotReady`.
+    /// For such a version the answer is the same on a
+    /// sealed run, an unsealed one, a restore, and an exact replay. For any
+    /// other superseded version it depends on what the run has sealed. A host
+    /// check of history that its active records still declare, such as the
+    /// evidence a receipt cited before the host retired it, reads it through
+    /// this.
+    #[must_use]
+    pub fn kept_domain_record_version(
+        &self,
+        reference: &DomainRecordVersionRef,
+    ) -> Option<(DomainRecord, SimTime)> {
+        self.domain_record_version(reference)
+            .zip(self.evidence_time(&EvidenceRef::DomainRecordVersion(reference.clone())))
     }
 
     /// Whether an exact domain-record version exists in current, retained,

@@ -947,6 +947,12 @@ impl CanwuRun for Altered<'_> {
     ) -> Option<(DomainRecord, SimTime)> {
         self.run.replay_stable_domain_record_version(reference)
     }
+    fn kept_domain_record_version(
+        &self,
+        reference: &DomainRecordVersionRef,
+    ) -> Option<(DomainRecord, SimTime)> {
+        self.run.kept_domain_record_version(reference)
+    }
     fn evidence_cursor(&self) -> Result<EvidenceCursor, CanwuError> {
         self.run.evidence_cursor()
     }
