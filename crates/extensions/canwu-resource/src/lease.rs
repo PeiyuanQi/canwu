@@ -1263,11 +1263,15 @@ impl ExternalCompletionParticipantBookV1 {
                 "an activated external participant grant cannot be released".to_owned(),
             ));
         }
+        // A terminal grant no longer holds units or locks, so releasing it
+        // changes nothing. A rejected grant gave its units back when it was
+        // rejected and keeps the rejection it recorded.
         if matches!(
             participant.grant.state,
             CompletionGrantStateV1::Released
                 | CompletionGrantStateV1::Expired
                 | CompletionGrantStateV1::Completed
+                | CompletionGrantStateV1::Rejected
         ) {
             return Ok(participant.clone());
         }

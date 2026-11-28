@@ -3285,6 +3285,148 @@ fn external_participant_prepare_revalidates_resource_owned_targets_as_stable_rej
     );
 }
 
+/// A participant whose prepare was rejected gave its units back then, so
+/// releasing it gives back nothing more: with no other units in the book
+/// the release is not a conservation rejection, and beside another held
+/// participant it neither under-counts the book nor fails validation.
+#[test]
+fn releasing_a_rejected_external_participant_returns_its_units_only_once() {
+    let recipe = CompletionCapacityRecipeV1 {
+        receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
+        mutations: 1,
+        reports_per_holder: 0,
+        holders: 0,
+        bytes: 1_024,
+    };
+    for another_participant_held in [false, true] {
+        let mut value = fixture(10, 0);
+        let coordinator_source = external_version("external-rejected-release");
+        let envelope = EligibilityEnvelopeV1::new(
+            vec![coordinator_source.clone()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("envelope");
+        let grant = |state: &mut ResourceState,
+                     name: &str,
+                     custodian: u64,
+                     account: &ResourceAccountId|
+         -> CompletionLeaseAcquisitionId {
+            let acquisition = CompletionLeaseAcquisitionId::new(format!("test:lease:{name}"))
+                .expect("acquisition");
+            let outcome = state
+                .apply_operation(&ResourceOperationRequestV1::Completion(
+                    ResourceCompletionOperationV1::GrantExternalParticipant(
+                        RequestExternalCompletionParticipantGrantV1 {
+                            coordinator_plugin: "test.provider".to_owned(),
+                            coordinator_source: coordinator_source.clone(),
+                            coordinator_acquisition_revision: ResourceRevision::INITIAL,
+                            acquisition: acquisition.clone(),
+                            operation_key: ResourceOperationKey::new(format!(
+                                "test:operation:{name}"
+                            ))
+                            .expect("operation"),
+                            holder: holder(custodian),
+                            operation_namespace: "test.resource".to_owned(),
+                            eligibility_time: SimTime::EPOCH,
+                            eligibility_envelope_digest: envelope.digest.clone(),
+                            recipe: recipe.clone(),
+                            policy_class: CompletionPolicyClassV1::Guaranteed,
+                            grant_id: CompletionCapacityGrantId::new(format!("test:grant:{name}"))
+                                .expect("grant"),
+                            target_versions: vec![CompletionLockedTargetV1::Account {
+                                id: account.clone(),
+                                revision: ResourceRevision::INITIAL,
+                            }],
+                            current_boundary: 1,
+                        },
+                    ),
+                ))
+                .expect("grant external participant");
+            assert_eq!(
+                outcome.status,
+                ResourceOperationStatus::Applied,
+                "{:?}",
+                outcome.rejection_reason
+            );
+            acquisition
+        };
+        let rejected = grant(&mut value.state, "external-rejected", 1, &value.account);
+        if another_participant_held {
+            grant(
+                &mut value.state,
+                "external-still-held",
+                2,
+                &value.destination,
+            );
+        }
+        // The rejected participant's target moves on, so its prepare is a
+        // durable rejection that gives its units back.
+        value
+            .state
+            .accounts
+            .get_mut(&value.account)
+            .expect("account")
+            .revision = ResourceRevision::new(2).expect("revision");
+        let expected_grant_revision = value.state.external_completion_participants.grants
+            [&rejected]
+            .grant
+            .revision;
+        let prepared = value
+            .state
+            .apply_operation(&ResourceOperationRequestV1::Completion(
+                ResourceCompletionOperationV1::PrepareExternalParticipant(
+                    PrepareExternalCompletionParticipantGrantV1 {
+                        coordinator_source: coordinator_source.clone(),
+                        acquisition: rejected.clone(),
+                        expected_grant_revision,
+                        current_boundary: 2,
+                        eligibility_envelope_digest: envelope.digest.clone(),
+                    },
+                ),
+            ))
+            .expect("stale target is a durable participant rejection");
+        assert_eq!(prepared.status, ResourceOperationStatus::Applied);
+        let book = &value.state.external_completion_participants;
+        let participant = book.grants[&rejected].clone();
+        assert_eq!(participant.grant.state, CompletionGrantStateV1::Rejected);
+        let reserved = book.reserved_units;
+        assert!(participant.grant.reserved_units > 0);
+        // Without the other participant the book holds fewer units than
+        // the rejected grant; with it, enough for a second subtraction.
+        assert_eq!(
+            reserved >= participant.grant.reserved_units,
+            another_participant_held
+        );
+
+        let released = value
+            .state
+            .apply_operation(&ResourceOperationRequestV1::Completion(
+                ResourceCompletionOperationV1::ReleaseExternalParticipant(
+                    ReleaseExternalCompletionParticipantGrantV1 {
+                        coordinator_source,
+                        acquisition: rejected.clone(),
+                        expected_grant_revision: participant.grant.revision,
+                        reason: "fixture: the coordinated work was given up".to_owned(),
+                    },
+                ),
+            ))
+            .expect("releasing a rejected participant never fails the operation");
+        assert_eq!(
+            released.status,
+            ResourceOperationStatus::Applied,
+            "{:?}",
+            released.rejection_reason
+        );
+        let book = &value.state.external_completion_participants;
+        assert_eq!(book.reserved_units, reserved);
+        assert_eq!(book.grants[&rejected], participant);
+        value.state.validate().expect("root after the release");
+    }
+}
+
 #[test]
 fn completed_external_participants_reuse_pending_admission_capacity() {
     let budget = budget();
