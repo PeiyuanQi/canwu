@@ -28,7 +28,7 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 | crate | 负责什么 | 发布情况 |
 | --- | --- | --- |
 | `canwu-technology` | `canwu.technology` 命名空间：17 种记录、带请求标识的命令 `apply_technology_operation_v1`、结果输入 `technology_result_v1`、三个边界系统、五种持有人知识、参考评估器和恢复校验 | 已发布到 crates.io |
-| `canwu-history-research` | 三个可选插件，各自拥有独立的命名空间和一种只能创建的 `assessment` 记录；另有一个供可信上层应用使用的查询和恢复校验 | 已发布到 crates.io |
+| `canwu-history-research` | 三个可选插件，各自拥有独立的命名空间和一种只可创建的 `assessment` 记录；另有一个供可信上层应用使用的查询和恢复校验 | 已发布到 crates.io |
 
 <MermaidDiagram
   label="crate 依赖：canwu-technology 依赖 canwu-api；canwu-history-research 和 canwu-production 依赖 canwu-technology；上层应用向两个扩展提供输入"
@@ -55,25 +55,25 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 
 ## 核心模型
 
-技术插件从不改动它只能创建的记录。带版本的记录每接受一次更新就产生一个新版本，而且更新不能把记录转给另一个持有人。
+技术插件从不改动它那些只可创建的记录。带版本的记录每接受一次更新就产生一个新版本，而且更新不能把记录转给另一个持有人。
 
 | 类型 | 变更方式 | 表示什么 |
 | --- | --- | --- |
-| `MetricSchema` | 只能创建 | 一个可度量的量：名称、单位、整数尺度和取值范围 |
-| `TechniqueSpec` | 只能创建 | 一项技术的功能：它的条件组，以及每种操作的 `QualificationRule` |
-| `TechniqueRevision` | 只能创建 | 某项技术的一份确定配方或设计，带参数、前序修订和评估器 ID |
-| `ApplicationSpec` | 只能创建 | 技术的一种用途，带判断该用途是否可行的条件组 |
+| `MetricSchema` | 只可创建 | 一个可度量的量：名称、单位、整数尺度和取值范围 |
+| `TechniqueSpec` | 只可创建 | 一项技术的功能：它的条件组，以及每种操作的 `QualificationRule` |
+| `TechniqueRevision` | 只可创建 | 某项技术的一份确定配方或设计，带参数、前序修订和评估器 ID |
+| `ApplicationSpec` | 只可创建 | 技术的一种用途，带判断该用途是否可行的条件组 |
 | `TechnicalProgram` | 带版本 | 某个持有人在一处地点开展的研究、改良、培训、修理、逆向工程或故障排查 |
 | `TechnologyExecutionIntent` | 带版本 | 授权某个指定提供方在一段时间内为某个项目返回一次试验、生产或发明结果 |
-| `ExperimentAttempt`、`ProductionRun` | 只能创建 | 提供方在给定输入、环境和资产下得到的一次结果，附 `EvaluationResult` |
-| `AttemptObservation` | 只能创建 | 某个持有人对一次试验的测量，带方法和不确定度 |
-| `TechnicalClaim`、`ClaimAssessment` | 只能创建 | 某个持有人提出的技术主张，以及某个持有人对一条主张的置信度 |
+| `ExperimentAttempt`、`ProductionRun` | 只可创建 | 提供方在给定输入、环境和资产下得到的一次结果，附 `EvaluationResult` |
+| `AttemptObservation` | 只可创建 | 某个持有人对一次试验的测量，带方法和不确定度 |
+| `TechnicalClaim`、`ClaimAssessment` | 只可创建 | 某个持有人提出的技术主张，以及某个持有人对一条主张的置信度 |
 | `CapabilityQualification` | 带版本 | 某个持有人能在某地执行某个修订的一种操作，以试验为依据，自指定时间起生效 |
 | `AssetBinding` | 带版本 | 某个持有人在某地的设备，引用提供方的资产证据，带能力标签和状况 |
 | `ImplementationRecord` | 带版本 | 某地的一次安装：修订、资格、资产、产能和可靠度 |
 | `AdoptionRecord` | 带版本 | 某地对一种用途的采用：状态（`Trial`、`Committed`、`Suspended`、`Abandoned`）、规模、安装记录和可行性证据 |
 | `TransmissionOpportunity` | 带版本 | 以某种 `TransmissionMode` 从来源传到目的地持有人和地点的学习机会 |
-| `TechnologyOperation` | 只能创建 | 一次已准入操作的最终结果：`Applied` 并指向结果记录，或 `Rejected` 并带拒绝代码 |
+| `TechnologyOperation` | 只可创建 | 一次已准入操作的最终结果：`Applied` 并指向结果记录，或 `Rejected` 并带拒绝代码 |
 
 上层应用用 `TechnologyCatalogRecord::into_initial_record` 把目录，也就是前四种类型，作为初始场景记录载入，并用 `initial_record_version` 引用它们。此后的每次变化都是一个 `TechnologyRecordChange`：`Create`，或带 `expected_version` 的 `Update`，其中包着一个 `TechnologyRecordPayload`。
 

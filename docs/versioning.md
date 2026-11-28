@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.26.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.27.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,337 @@ The workspace version is `0.26.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.27.0 is a pre-1.0 minor release. Its changes come from three
+packages, each described below under its own lead: retiring and deleting
+create-only records, with payload-free tombstones for every record kind
+(`canwu-sim`, `canwu-api`, `canwu-ming-fiscal-reference`: downstream gap
+G-117); releasing a rejected external completion participant
+(`canwu-resource`: engine finding E-67); and ending a completion grant so
+that it frees only the locks it owns, with new validation rules and the
+refusal of a grant id that a live participant already uses
+(`canwu-resource`, `canwu-economy-reference`: engine finding E-69). No
+persisted format number changes and no plugin semantic hash changes. The
+release is source-incompatible all the same: `CanwuRun` gains the required
+method `kept_domain_record_version`, and the payload of a deleted record's
+tombstone reads JSON `null`. So pin `=0.27.0` and write fresh saves; nothing
+written by 0.26.0 loads.
+
+**Retire and delete of create-only records, and payload-free tombstones
+(`canwu-sim`, `canwu-api`, `canwu-ming-fiscal-reference`: downstream gap
+G-117).** It has no proposal of its own: this entry, the rustdoc of
+`DomainRecordMutationPolicy`, `DomainRecordLifecycle`,
+`DomainRecordMutation`, `DomainRecord::decode_payload`, and
+`Canwu::kept_domain_record_version`, and the domain record paragraph of
+`docs/architecture.md` are the contract.
+
+What changed:
+
+- **The owner retires and deletes a create-only record.** The plugin that
+  owns a `DomainRecordMutationPolicy::CreateOnly` kind may now `Retire` one
+  of its records without a successor, at the record's current version (1
+  for a record a boundary created, the authored version for an
+  initial-scenario record), and `Delete` it after the retirement, at the
+  version the retirement made, as for a versioned kind. Before 0.27.0 a
+  create-only kind refused every mutation but `Create`, so a host could not
+  carry out a retention rule of its own over such records. Canwu does not
+  judge retention: when a record may go is the host's rule. `Update` is
+  still refused (`InvalidDomainRecord`, "is create-only"), and so is a
+  `Retire` that names a successor (`InvalidDomainRecord`, "cannot name a
+  successor"). The owner check runs first, so another plugin's mutation is
+  still refused with `UndeclaredStateWrite`. A boundary's `MutateRecord`
+  directive, owner-authorized maintenance, and history replay all pass
+  through the same check.
+- **A refused successor is a boundary error.** Like the create-only `Update`
+  refusal, it is an error that rolls the boundary back, not a recorded
+  rejection: `MutateRecord` is the plugin's own directive, not external
+  input, and has no recorded-rejection path. A plugin that wants a recorded
+  refusal checks before it proposes the mutation.
+- **Every tombstone is payload-free.** `Delete` now leaves a tombstone whose
+  payload is JSON `null`, for every record kind, versioned kinds included.
+  The tombstone is a new version of the record, one past the retired
+  version. It keeps the record's reference, owner, and class, with the
+  `Deleted { at }` lifecycle, so the identity still cannot be reused, and
+  holds no references, as before. Before 0.27.0 it also kept the payload
+  of the retired version, so deleting a record freed nothing. Record
+  validation skips the payload schema for a deleted record only, and
+  refuses a tombstone that holds anything but `null`. `Retire` still keeps
+  the payload: the deleted payload stays in the retired version, which
+  resolves while evidence keeps it.
+- **Reading a version the run still holds.**
+  `Canwu::kept_domain_record_version` and
+  `CompactedCanwu::kept_domain_record_version` return the body and
+  establishment time of an exact record version the run still holds: its
+  record's current version, an initial-scenario version, or a superseded
+  version that is retained or that a seal kept. `CanwuRun` gains the method
+  as a required one. A seal keeps a superseded version that an active record
+  declares as a payload-required dependency, if the version was declared
+  while it was still current, retained, or pinned by an earlier declaration;
+  for such a version the answer is the same on a sealed run, an unsealed
+  one, a restore, and an exact replay. For any other superseded version it
+  depends on what the run has sealed. A later declaration still commits with
+  its boundary, but the next seal, release, or continuation checkpoint then
+  fails with `ArchiveNotReady`. A consumer keeps reading evidence that its
+  owner has since retired and deleted through this read.
+- **Readers of the current version refuse the retired one.** A retirement
+  makes a new current version, so after a retire a reader that requires the
+  cited version to be current stops resolving the version a citation names:
+  `replay_stable_domain_record_version` returns `None` for it, and
+  `canwu-fiscal` refuses a pending receipt that cites it with
+  `evidence_not_current`. A host retires cited evidence only after every
+  consumer has settled.
+- **The Ming fiscal reference validator.** `validate_ming_fiscal_reference`,
+  which `restore_ming_fiscal_reference` and `replay_ming_fiscal_reference`
+  also run, now resolves the evidence of every execution receipt through
+  `kept_domain_record_version`, not `replay_stable_domain_record_version`.
+  The receipt's ledger, while its request is in a hot book, or its settled
+  bucket declares each cited version payload-required, so the version keeps
+  its body and time through every seal and restore. The validator therefore
+  accepts a settled receipt whose evidence the host has since retired or
+  deleted; before 0.27.0 it required the cited version to be its record's
+  current version. Evidence the run no longer holds fails with "Ming fiscal
+  execution evidence of a receipt is not kept".
+
+Formats and hashes: no persisted format number changes. The snapshot (9),
+commitment (9), checkpoint and evidence-journal (6), paged-checkpoint (7),
+continuation checkpoint (4), state revision, admission cursor, and replay
+revision formats, every hash domain, and every plugin semantic hash are
+unchanged, and so is the Ming reference adapter's version. What changes is
+the value of a tombstone, so hashes change only in a run that deletes a
+record: the deleted record's value bytes change, and with them its
+record-page value and leaf, the domain-record commitment root, the state
+and checkpoint hashes, and the hash of the deleting boundary. A run that
+deletes no record is byte-identical apart from the engine version. Replay
+rebuilds the same tombstone, because a recorded `Deleted` change replays as
+a `Delete`.
+
+What a load refuses:
+
+- Every save written by 0.26.0 is refused by the version check
+  (`UnsupportedSnapshotVersion`) before any record is checked, as at every
+  release.
+- A 0.27.0 save that holds a tombstone with a payload is refused with
+  `InvalidDomainRecord`: the record-shape check runs on the save's records
+  before the snapshot is validated, as for any malformed record.
+- An initial scenario that holds a tombstone with a payload is refused with
+  `InvalidDomainRecord`.
+
+Source-incompatible changes: `CanwuRun::kept_domain_record_version` is a
+new required method, so every type outside `canwu-api` that implements
+`CanwuRun` must add it. In behaviour, the tombstones that `domain_record`,
+`domain_records`, `domain_records_of_kind`, and `domain_record_page` return
+and that `SimulationPlugin::validate_activation` receives now hold `null`,
+and `DomainRecord::decode_payload` on a tombstone fails with
+`InvalidDomainRecord` ("is deleted and has no payload to decode"), whatever
+the payload type accepts; the owner's `Retire` and `Delete` of a create-only
+record are admitted where they were refused; and after a retire the
+current-version readers refuse the version a citation names.
+
+Upgrading from 0.26.0, for hosts and plugin authors:
+
+- **Pin `=0.27.0`** for `canwu-api` and every extension, and write fresh
+  saves. There is no migration: nothing written by 0.26.0 loads.
+- **Implement the new read.** A type of your own that implements `CanwuRun`
+  adds `kept_domain_record_version`: `domain_record_version` for the
+  reference, with `evidence_time` of that version, as both handles do.
+- **Skip tombstones.** A `validate_activation` hook, and any code that
+  decodes every record it reads, must skip the records whose
+  `DomainRecord::is_deleted()` is true before it decodes a payload. The hook
+  received tombstones before 0.27.0 too; their payload then still decoded.
+- **Authored tombstones.** An initial scenario that seeds a deleted record
+  gives it the payload `null`.
+- **Retention.** To drop a create-only record, the owning plugin retires it
+  with no successor and deletes it afterwards, and only after every consumer
+  that cites its version has settled. A consumer that must keep reading the
+  cited version declares it as a payload-required dependency from an active
+  record while the version is still current or retained; a boundary then
+  reads it through `domain_record_version` and a host through
+  `kept_domain_record_version`, not through the current-version reads.
+- **Successors.** Check before proposing a `Retire` with a successor on a
+  create-only kind: the refusal fails the boundary.
+
+Known limits:
+
+- The memory and save gain covers records a boundary created. A retired
+  and deleted initial-scenario record keeps its seeded payload in memory and
+  in every save, because the continuation state carries the bound initial
+  scenario.
+- A version that an active record declares payload-required stays in
+  memory while the declaration stands. That is by design: it is what the
+  kept read answers from.
+- The retired version holds the deleted payload until a seal or release
+  drops it, as for any superseded version, and the deleting boundary's
+  evidence holds it as the change's previous version.
+- No first-party plugin retires or deletes a record of its own kinds, so
+  inside Canwu the Ming validator's kept-evidence path is not exercised and
+  has no test.
+
+**Releasing a rejected external completion participant (`canwu-resource`:
+engine finding E-67).** The defect predates 0.27.0; the 0.26.0 review of
+G-120 found it.
+
+What changed:
+
+- **The release changes nothing.**
+  `ExternalCompletionParticipantBookV1::release` now returns early for a
+  `Rejected` grant, as it does for a `Released`, `Expired`, or `Completed`
+  one. It returns the grant unchanged: the state stays `Rejected`, the
+  revision does not move, the recorded rejection is kept, and the book's
+  reserved units are not touched. Nothing leaks: rejecting the prepare
+  already gave the units back and took the grant out of the expiry index,
+  and a rejected grant holds no target lock, since only a prepare takes
+  locks and a prepare is rejected only while the grant is `Held`.
+- **The outcome is `Applied`.** A
+  `ResourceCompletionOperationV1::ReleaseExternalParticipant` of a rejected
+  participant now settles `Applied`, with the grant's reserved units as its
+  quantity, as the release of an already released or expired participant
+  does. Before 0.27.0 the release subtracted the units a second time. If the
+  book held fewer reserved units than the grant, the operation was recorded
+  as a `conservation_violation` rejection. Otherwise post-operation
+  validation caught the under-count and the error left the settlement, so
+  the boundary failed, against the rule that an expected refusal is never a
+  failed boundary. The under-count was never committed.
+- **The grant stays `Rejected`.** It does not move to `Released`: every
+  reader already treats `Rejected` as terminal, and a move would overwrite
+  the recorded rejection.
+
+Formats and hashes: none changes, and no public item changes. The visible
+change is the outcome of that one operation.
+
+Upgrading: nothing to change. A coordinator may release a participant whose
+prepare was rejected; it no longer needs to avoid that release.
+
+Known limits:
+
+- `canwu-production` still cannot record the end of a resource participant
+  whose prepare was rejected: its terminal acknowledgement accepts
+  `Completed`, `Released`, and `Expired` grants only. This predates 0.27.0
+  and belongs with engine finding E-50; it is not fixed here.
+
+**Ending a completion grant frees only the locks it owns
+(`canwu-resource`, `canwu-economy-reference`: engine finding E-69).** The
+defect predates 0.27.0; the review of E-67 found it.
+
+What changed:
+
+- **A grant frees only the locks it took.** A grant takes its target locks
+  when it prepares. In `canwu-resource`, a release or an expiry now frees
+  locks only when the ending grant was `Prepared`, and then only the locks
+  it owns: the external participant book's `release` and `expire`, and the
+  lease book's grant release, which serves `abort`, `cleanup_aborting`,
+  `release_capacity`, and `expire_capacity`. A grant that never prepared
+  frees none, whatever its id. A completion (the external participant book's
+  `complete` and the lease book's `complete_grant`) still frees the consumed
+  grant's locks, and now only the ones it owns. Before 0.27.0 each of these
+  removed every lock on the ending grant's targets, whoever held it. A
+  `Held` grant has taken no lock, but another grant that prepared may hold
+  the lock on a target it names.
+- **The outcome change.** Take two external participants granted on the same
+  target. The first prepares and takes the lock. The second's prepare is
+  refused (`version_conflict`, "already completion-locked"), so it stays
+  `Held`. Before 0.27.0, a `ReleaseExternalParticipant` of the second, or
+  its expiry by `ExpireExternalParticipants`, deleted the first one's lock:
+  the first participant's `ConsumeExternalParticipant` was then refused
+  (`version_conflict`), a third participant could prepare the same target,
+  and the book still validated. Now the release and the expiry are `Applied`
+  and leave the lock, the first participant's consume is `Applied`, and a
+  third participant's prepare is refused as already locked.
+- **A grant id names one live external participant.** A lock records the id
+  of the grant that holds it, so a grant id must be unique among the
+  participants that can still take or hold a lock: the live ones, `Held`,
+  `Prepared`, or `Consumed`. A `GrantExternalParticipant` whose grant id a
+  live participant of another acquisition already uses is now refused as a
+  recorded rejection: `idempotency_conflict`, "external completion grant id
+  is already used by a live participant". The refused request leaves no
+  participant, and the live participant keeps its state and locks. This is
+  the only request newly refused. The id of a participant that has ended
+  (`Released`, `Expired`, `Rejected`, or `Completed`) may be reused, as in
+  0.26.0: an ended participant has freed its own locks and cannot act
+  again. A resend of the same request for the same acquisition still returns
+  its grant. Before 0.27.0 the book accepted a second live participant under
+  the same id, which could corrupt the first one's locks. The lease book
+  already keyed its grants by id.
+- **New validation rules.** `ExternalCompletionParticipantBookV1::validate`
+  now requires every `Prepared` or `Consumed` grant to hold an exact lock on
+  each of its targets, as the lease book's validation already did, and
+  fails with `InvalidDefinition` ("prepared or consumed external participant
+  grant is missing an exact target lock") otherwise. Before 0.27.0 it
+  checked only that each lock named a prepared or consumed grant. A consumed
+  grant is covered because it keeps its locks until it completes: consuming
+  requires every lock to be the grant's own, and afterwards a release
+  refuses the grant, an expiry skips it, and a prepare refuses a locked
+  target. Validation also refuses a book in which two live participants
+  share a grant id (`InvalidDefinition`, "two live external participants
+  share a grant id"), and it resolves each target lock to the prepared or
+  consumed participant with the lock's grant id, so an ended participant
+  that shares the id is not taken for the lock's owner.
+- **The lease book.** Releasing, aborting, cleaning up after an abort, or
+  expiring a `Held` grant no longer removes the lock that another
+  acquisition's prepared grant holds on the same target. The lease book's
+  validation already refused a prepared grant without its lock, so before
+  0.27.0 such a release left a book that failed its own validation instead
+  of one that passed corrupted.
+- **The economy reference.** `canwu-economy-reference` applies the same
+  checks to its completion participants: a release or an expiry frees locks
+  only when the participant was `Prepared`, and a completion, a release, and
+  an expiry free only locks the participant owns. Its validation adds the
+  same rules: every prepared or consumed participant holds its exact locks,
+  no two live participants share a grant id, and a lock resolves to the
+  prepared or consumed participant with its id. A restored state passes,
+  because the crate rebuilds its locks from exactly the prepared and
+  consumed participants.
+  `EconomyReferenceStateV1::grant_completion_participant` refuses a grant id
+  that a live participant of another acquisition uses, as a recorded
+  `invalid_domain_record` rejection ("economy completion grant id is already
+  used by a live participant"); an ended participant's id may be reused
+  there too.
+  `EconomyReferenceStateV1::release_completion_participant` also returns
+  early for a `Rejected` participant, as E-67 does in `canwu-resource`;
+  nothing in the crate sets a participant to `Rejected` today.
+
+Formats and hashes: none changes. The persisted shapes of the external
+participant book, the lease book, and the economy reference state are
+unchanged, and no plugin semantic hash changes. The new rules refuse only
+states the fixed code cannot produce. No public item changes. The visible
+changes are in a run that releases or expires a held grant beside a prepared
+one on the same target, where the prepared grant keeps its lock, so the
+root and the later outcomes differ from those 0.26.0 recorded, and in a run
+that requests an external participant grant under the grant id of a live
+participant of another acquisition, which is now refused.
+
+Upgrading, for hosts and plugin authors:
+
+- **Grant ids.** A coordinating plugin, or the host that queues the request
+  for it, must not reuse the grant id of a participant that is still live
+  (held, prepared, or consumed). The id of a participant that has ended may
+  be reused, as before. The first-party callers already keep ids apart: the
+  production contract fixtures mint one per execution or project, and the
+  economy reference's grain loop one per acquisition label and month.
+- **Hand-built states.** A fixture or tool that builds an
+  `ExternalCompletionParticipantBookV1` or an economy reference state by
+  hand gives every prepared or consumed grant its exact target locks and
+  every live participant its own grant id, or validation refuses the state.
+
+Known limits:
+
+- External participants that ended `Released`, `Expired`, or `Rejected`
+  still stay in the book's `grants` for the run and count toward its bound
+  of 1,024 grants (`MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL`), so a long run
+  eventually refuses every new external participant with `limit_exceeded`.
+  Reusing an ended participant's grant id does not remove that participant.
+  This is the known limit filed as engine finding E-50 (see the 0.20.0
+  known limits below); it predates 0.27.0 and is not changed here.
+- Found in the review of this package, not yet confirmed, and filed for
+  later: in a lease with several participants, one grant's expiry may retire
+  its sibling grants without returning their reserved units.
+  `expire_capacity` marks the whole acquisition `Expired` when one of its
+  grants expires, and `retire_finished_leases` then removes every grant of
+  an expired acquisition, including a sibling that is still `Held` or
+  `Prepared` because it falls due at a later boundary, without subtracting
+  that sibling's reserved units. The lease book's reserved total would then
+  no longer reconcile at the next validation. It needs an acquisition whose
+  participants' grants fall due at different boundaries. It predates 0.27.0,
+  and this package does not change it.
 
 Version 0.26.0 is a pre-1.0 minor release. Its changes come from two
 packages, each described below under its own lead: the evidence release

@@ -270,8 +270,9 @@ E01 now has a public generic storage contract: plugins register namespaced
 entity or record kinds with payload and typed-reference schemas; boundary
 systems atomically create, expected-version update, retire, successor-link, and
 delete versioned records (a create-only kind's owner may retire, without a
-successor, and delete, but never update); deleted identities remain tombstones
-that keep their version and lifecycle but drop their payload and references; live references
+successor, and delete, but never update); deleted identities remain tombstones,
+each a new version under the `Deleted` lifecycle that keeps the reference,
+owner, and class but drops the payload and references; live references
 and external dependencies block unsafe deletion; and current/proposed records
 are available through declared immutable reads. Boundary evidence records every
 lifecycle transition and its causal event. A representative office/obligation fixture

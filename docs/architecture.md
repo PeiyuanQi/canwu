@@ -2527,9 +2527,10 @@ are entity identities or non-entity records, validates payload fields, and
 defines typed reference roles with cardinality and retired-target rules.
 Instances use stable string `DomainRecordRef` identities and can be created,
 updated with an expected version, retired with an optional same-kind successor,
-or deleted only after retirement. Deletion leaves a versioned tombstone that
-keeps the record's reference, owner, class, version, and lifecycle, so an
-identity cannot be silently reused, but not its payload, which becomes JSON
+or deleted only after retirement. Deletion leaves a tombstone, a new version
+one past the retired version, that keeps the record's reference, owner, and
+class under the `Deleted` lifecycle, so an identity cannot be silently
+reused, but not its payload, which becomes JSON
 `null`, or its references; the deleted payload stays in the retired version,
 which resolves while evidence keeps it. A `CreateOnly` kind never updates a
 payload: its owning plugin may still retire a record at its one version, with

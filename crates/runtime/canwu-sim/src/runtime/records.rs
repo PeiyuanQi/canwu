@@ -2315,10 +2315,11 @@ pub enum DomainRecordLifecycle {
         at: SimTime,
         successor: Option<DomainRecordRef>,
     },
-    /// A tombstone: the record keeps its reference, owner, class, version,
-    /// and this lifecycle, so its identity cannot be reused, but its payload
-    /// is JSON `null` and it holds no references. The deleted payload stays
-    /// in the retired version, which resolves while evidence keeps it.
+    /// A tombstone: a new version of the record, one past the retired
+    /// version, that keeps its reference, owner, and class under this
+    /// lifecycle, so its identity cannot be reused, but its payload is JSON
+    /// `null` and it holds no references. The deleted payload stays in the
+    /// retired version, which resolves while evidence keeps it.
     Deleted {
         at: SimTime,
     },

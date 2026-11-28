@@ -62,6 +62,7 @@ sidebar:
 | [已退役请求结果](/developer/persistence/#版本与存档兼容) | retired request outcome | `ErrorCode::RequestOutcomeRetired`、`RetiredRequestRange`、`RequestIndex::retired_commands` | 带请求标识的命令请求超过保留期之后的状态：结果不再保留，请求 ID 在整个运行期内仍算已使用（记在规范化的已退役 ID 区间里），之后再用这个 ID 提交任何请求，不论是否完全相同的重试，都以 `RequestOutcomeRetired` 被拒绝，不留下尝试、修订号或事件。把 `IdempotencyConflict` 当作“换一个 ID”的上层应用，对它也应如此处理。不是退休目标（文化术语），也不是已清退条目（知识术语）。 |
 
 {/* Owner to confirm: the 0.26.0 terms 运行预算 (run budget), 运行预算修订 (run budget revision), and 运行预算分区 (run budget partition). */}
+{/* Owner to confirm: the 0.27.0 terms 只可创建 (create-only), 退役 (retire, of a domain record), and 墓碑 (tombstone). */}
 
 ## 插件与扩展
 
@@ -75,7 +76,7 @@ sidebar:
 | [法律制度化](/architecture/culture-law/) | legal institutionalization | `canwu-law` | 位于文化等社会证据下游的实验性扩展：推进法律程序，经控制者决策记录待处理法律意图，并在插件边界内原子写入法律渊源、规则和不可变版本；文化不能直接写入法律状态。 |
 | [法律渊源版本](/architecture/culture-law/) | legal source version | `LegalSourceVersion` | 不可变的法律渊源记录，可表示制定文书、判决、协议、习惯认可结论、法律承受表或其他由内容配置的法律主张依据。 |
 | [法律规则](/architecture/culture-law/) | legal rule | `LegalRule` | 一项有界规范规则的稳定身份与可变 head；其不可变变更保存在 `LawVersion` 记录中。 |
-| [法律版本](/architecture/culture-law/) | law version | `LawVersion` | 绑定稳定 `LegalRule` 的仅创建、不可变规范变更记录，保存确切渊源与前序引用、规范关系、适用范围、生效与效力状态以及证据；执行情况另行建模。 |
+| [法律版本](/architecture/culture-law/) | law version | `LawVersion` | 绑定稳定 `LegalRule` 的只可创建、不可变的规范变更记录，保存确切渊源与前序引用、规范关系、适用范围、生效与效力状态以及证据；执行情况另行建模。 |
 | [法律记录引用](/architecture/culture-law/) | legal record reference | `LegalRecordRef` | 分片法律运行时中法律对象的精确 kind 与身份；法律插件拥有自己的对象/版本语义，并分别持久化 plan、directory、shard 与 archive-head 记录，因此它不是内核 `DomainRecordVersionRef`。 |
 | [案件量配置](/architecture/culture-law/#汇总案件量) | caseload profile | `CaseloadProfileDefinition`、`LegalDefinition::caseload`、`CompiledLawPlan::caseload` | 法律定义中声明计划按汇总方式结算哪些案件的部分：案件类别（最多 64 个）、复审层级（最多 16 个）、每个辖区保留的期数（1 到 120）和每个边界检查的报告数。只有当记录的最宽编码能放进 `MAX_CASELOAD_STATE_BYTES`（256 MiB）时才能编译；没有案件量配置的计划，编码和哈希都不变。 |
 | [汇总案件量](/architecture/culture-law/#汇总案件量) | aggregate caseload | `AggregateCaseloadRecord`、`LegalCaseloadHead`、`caseload_intake_v1`、`enqueue_caseload_intake`、`load_legal_caseload` | 只计数、不逐案跟踪的日常司法：上层应用报告一个辖区在一个期间（从最新已结算期间的终点开始）内各案件类别的收案与结案数，以及各复审层级的进入与结束数，由法律准入系统结算成每个保留期间一条记录（一个头记录加固定数量的槽位环），待决存量逐期结转并守恒。重复报告最新期间视为已结算；每份被拒绝的报告什么也不改变，只记一条带稳定原因码的 `canwu.law.caseload_rejected.v1` 事件。这些记录不声明证据，不加载法律运行时，也不计入法律状态预算。上层应用要单独跟踪的案件仍然是 `LegalCase`，并计入其类别的收案数。 |
@@ -106,6 +107,9 @@ sidebar:
 | [边界系统](/architecture/settlement/) | boundary system | `BoundarySystemContract` | 在结算阶段运行，并声明读取、写入、资源与随机范围的系统。 |
 | [领域 schema](/developer/extensions/) | domain schema | `DomainRecordType` | 插件所拥有领域数据的版本化结构契约；代码相邻的中文正文保留 `schema`。 |
 | [领域记录](/developer/extensions/) | domain record | `DomainRecord` | 由插件拥有并持久化，而非属于通用世界模型的类型化领域状态。 |
+| 只可创建 | create-only | `DomainRecordMutationPolicy::CreateOnly` | 载荷只写入一次、之后不再更新的领域记录种类。拥有它的插件仍可让记录退役（不指定后继记录），之后再删除，所以上层应用可以执行自己的保留规则。更新，或指定后继记录的退役，会以 `InvalidDomainRecord` 让所在边界失败。 |
+| 退役（领域记录） | retire (a domain record) | `DomainRecordMutation::Retire`、`DomainRecordLifecycle::Retired` | 结束一条领域记录的活跃状态。退役会产生一个新的当前版本，保留载荷和引用，并可指定一条同种类的后继记录（只可创建的种类不可指定）；只有已退役的记录才能删除。要求被引用版本必须是当前版本的读取方，从此读不到退役之前的那个版本。领域记录用**退役**；文化系统的**退休目标**（retired target）仍用**退休**，**已清退条目**（cleared entry）和**已退役请求结果**（retired request outcome）则是另外两回事。 |
+| 墓碑 | tombstone | `DomainRecordLifecycle::Deleted`、`DomainRecordMutation::Delete`、`DomainRecord::is_deleted` | 删除一条已退役的领域记录后留下的记录：它是一个新版本，版本号比退役时的版本大 1，保留记录的引用、所有者、类别和删除时间，所以这个身份不能被重用。自 0.27.0 起，它的载荷为 JSON `null`，也不带任何引用。上层应用的读取和 `validate_activation` 仍会拿到它，对它调用 `decode_payload` 会失败。 |
 | 插件组件 | plugin component | `PluginComponentRecord` | 通过声明的键与可见性附加的插件自有组件状态。 |
 | [插件语义环境](/developer/persistence/) | plugin semantic environment | `PluginDescriptor` | 加载或精确重放时必须匹配的插件身份、版本和语义哈希集合。 |
 | 参考内容包 | reference content pack | — | 由第一方或下游提供的版本化、带命名空间、可序列化领域定义、场景数据、本地化和来源信息包；它向领域扩展提供内容，不是内核子系统或求解器。 |
