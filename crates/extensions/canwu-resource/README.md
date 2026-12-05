@@ -607,7 +607,10 @@ miss) still fails the boundary.
 A lease leaves the root as soon as it finishes: once its operation completes
 it, or a `Release`, an expiry, or an abort ends it, and any report it reserved
 has published or been given up, the acquisition, its grants, and its
-certificate are removed. A reserved report waits for an observation head at or
+certificate are removed. An expiry ends the whole lease: when one grant of a
+lease with several participants falls due, every other grant the lease still
+holds or has prepared expires with it and gives its reserved units back, so a
+lease's deadline is its earliest grant's. A reserved report waits for an observation head at or
 after the completion's revision; every lease of one holder that reserved the
 same grant is served by the one report. When its grant has no observation head
 at all, or its holder is one the engine would refuse knowledge

@@ -2468,6 +2468,16 @@ impl CompletionLeaseBookV1 {
         Ok(())
     }
 
+    /// Expires every held or prepared grant that falls due at or before
+    /// `request.current_boundary`, and with each one its whole lease.
+    ///
+    /// A lease expires whole: every other grant it still holds or has
+    /// prepared expires at the same time, gives its reserved units back
+    /// (counted in the acquisition's `refunded_units`), and frees only the
+    /// target locks it took itself. The result names every grant that
+    /// expired: first the grants that fell due, in due order (boundary, then
+    /// grant id), then the other grants of their leases, lease by lease in
+    /// acquisition id order and, within a lease, in participant order.
     pub fn expire_capacity(
         &mut self,
         request: &ExpireCompletionCapacityV1,
@@ -2530,6 +2540,57 @@ impl CompletionLeaseBookV1 {
             acquisition.blocker = Some("preactivation_expired".to_owned());
             acquisition.revision = acquisition.revision.next()?;
             expired.push(grant_id);
+        }
+        // A lease expires whole. Every other grant it still holds or has
+        // prepared expires with it and gives its reserved units back, since
+        // an expired lease leaves the root with all its grants (E-70). The
+        // grants that fell due came first, in due order; the rest follow
+        // lease by lease, in participant order.
+        let expired_leases: BTreeSet<_> = expired
+            .iter()
+            .filter_map(|grant_id| self.grants.get(grant_id))
+            .map(|grant| grant.acquisition.clone())
+            .collect();
+        for acquisition_id in expired_leases {
+            let siblings: Vec<_> = self
+                .acquisitions
+                .get(&acquisition_id)
+                .ok_or_else(|| {
+                    ResourceError::InvalidDefinition(
+                        "completion acquisition disappeared during expiry".to_owned(),
+                    )
+                })?
+                .grants
+                .values()
+                .cloned()
+                .collect();
+            for grant_id in siblings {
+                let Some(grant) = self.grants.get(&grant_id) else {
+                    return Err(ResourceError::InvalidDefinition(
+                        "completion acquisition names an unavailable grant".to_owned(),
+                    ));
+                };
+                if !matches!(
+                    grant.state,
+                    CompletionGrantStateV1::Held | CompletionGrantStateV1::Prepared
+                ) {
+                    continue;
+                }
+                self.release_grant(&grant_id)?;
+                let grant = self.grants.get_mut(&grant_id).ok_or_else(|| {
+                    ResourceError::InvalidDefinition(
+                        "completion grant disappeared during expiry".to_owned(),
+                    )
+                })?;
+                grant.state = CompletionGrantStateV1::Expired;
+                let acquisition = self.acquisitions.get_mut(&acquisition_id).ok_or_else(|| {
+                    ResourceError::InvalidDefinition(
+                        "completion acquisition disappeared during expiry".to_owned(),
+                    )
+                })?;
+                acquisition.revision = acquisition.revision.next()?;
+                expired.push(grant_id);
+            }
         }
         for grants in self.expiry_due.values_mut() {
             grants.retain(|grant_id| {
