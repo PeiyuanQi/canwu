@@ -47,15 +47,8 @@ pub const MOVEMENT_REPORT_WAKE_INGRESS: &str = "movement_report_wake_v1";
 /// present point until the hold ends and delays its arrival by the minutes
 /// held, on every leg` (one line, one space after each comma, colon and
 /// semicolon).
-///
-/// TODO-HASH: the value below still hashes the 0.21.0 line and is recomputed
-/// when the release is assembled (registration refuses a value that is not
-/// 64 lowercase hex digits, so it cannot hold a placeholder). 0.21.0 hashed
-/// `canwu-movement plugin semantic hash 0.21.0: closed and replaced bookings
-/// leave their execution; 64 kept bookings per execution, 16384 per
-/// runtime`.
 pub const MOVEMENT_SEMANTIC_HASH: &str =
-    "e01d702be298b1ec989796b7d9c41fb5998cf57aeb4ba621a3092ce991d5826f";
+    "e9a010dbb723fd69e5ed15ffefacd84924b3e108d485193da3d4204bd4bf18b8";
 
 /// BLAKE3 of `canwu-movement movement_report knowledge schema 0.29.0:
 /// MovementReportV1 origin and last_known_endpoint and
@@ -64,14 +57,7 @@ pub const MOVEMENT_SEMANTIC_HASH: &str =
 /// schema id stays at version 1, and a report whose places are all nodes and
 /// whose hold, if any, is a departure hold keeps its bytes; the hash names
 /// the new payload shape.
-///
-/// TODO-HASH: the value below still hashes the 0.20.0 line and is recomputed
-/// when the release is assembled (knowledge schema registration refuses a
-/// value that is not 64 lowercase hex digits). 0.20.0 hashed
-/// `canwu-movement movement_report knowledge schema 0.20.0:
-/// MovementLegHoldV1 kind, scheduled_at, retime_later_legs;
-/// MovementReportDetailV1::schedule_shift; CapacityBooking::revocation`.
-const REPORT_SCHEMA_HASH: &str = "33d6f3ab1237ad337eafefd8e15d989a0ccf7c0ab87085aa482011f22e79ed28";
+const REPORT_SCHEMA_HASH: &str = "6b8c8a038640b5d9bb927e6348c02c5ea17d56cebcd4c8c3b5968dcc49b2088a";
 const APPLY_SYSTEM: &str = "movement_lifecycle_apply_v1";
 const VALIDATE_SYSTEM: &str = "movement_lifecycle_validate_v1";
 const REPORT_SYSTEM: &str = "movement_report_publish_v1";

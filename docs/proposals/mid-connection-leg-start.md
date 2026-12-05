@@ -1,9 +1,8 @@
 # A Movement Whose First Leg Starts Mid-Connection
 
-Status: implemented on branch `fix/g133` for the 0.29.0 candidate. It is
-uncommitted and untested: the tests are written and compile, and the
-orchestrator runs them. It answers downstream gap G-133 under these rulings
-from the downstream's design lead:
+Status: built for 0.29.0 (branch `fix/g133`, merged into the release), after
+two independent reviews and their fix rounds. It answers downstream gap
+G-133 under these rulings from the downstream's design lead:
 
 - the contract (2026-12-05);
 - the review fix round, which ruled that a hold under way freezes the leg
@@ -314,13 +313,13 @@ Moves:
   last_known_endpoint and MovementLegObservationV1 from are RoutePlace, a node
   id or a point on a connection; MovementLegHoldV1 frozen_bp and remaining`.
 
-Both hash values are `TODO-HASH`. The constants still hold the old values,
-because plugin registration and knowledge schema registration refuse anything
-that is not 64 lowercase hex digits; a literal placeholder would fail every
-run. The rustdoc of each constant carries the new line and the `TODO-HASH`
-note.
+The 0.29.0 release commit recomputed both values from these lines:
+`MOVEMENT_SEMANTIC_HASH` is
+`e9a010dbb723fd69e5ed15ffefacd84924b3e108d485193da3d4204bd4bf18b8` and the
+report schema hash is
+`6b8c8a038640b5d9bb927e6348c02c5ea17d56cebcd4c8c3b5968dcc49b2088a`.
 
-When the hashes are recomputed, every run that registers `MovementPlugin` gets
+Every run that registers `MovementPlugin` gets
 a new checkpoint hash, as with any semantic hash change. Records without
 points, holds under way or stopped points keep their bytes.
 

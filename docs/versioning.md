@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.28.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.29.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -26,23 +26,19 @@ Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
 
-Version 0.29.0 is a pre-1.0 minor release. Its changes come from two
-packages, each described below under its own lead: a movement whose first leg
-starts part-way along its connection, with places typed as a node or a point
-on a connection, and a hold that now stops a leg under way where it stands
-(`canwu-routing`, `canwu-transport`, `canwu-movement`, `canwu-api`: downstream
-gap G-133); and `imbl` in place of `im` as the engine's persistent
-collections, behind a private seam (`canwu-core`, `canwu-decision`,
-`canwu-knowledge`, `canwu-sim`: the owner's ruling to replace `im`). No
-persisted format number changes. One behaviour changes for every movement,
-with or without a start point: a `DelayLeg` hold of a leg under way now delays
+Version 0.29.0 is a pre-1.0 minor release with one package: a movement whose
+first leg starts part-way along its connection, with places typed as a node
+or a point on a connection, and a hold that now stops a leg under way where
+it stands (`canwu-routing`, `canwu-transport`, `canwu-movement`, `canwu-api`:
+downstream gap G-133). No persisted format number changes. One behaviour
+changes for every movement, with or without a start point: a `DelayLeg` hold
+of a leg under way now delays
 the leg's arrival by the time held, so a held leg can arrive later than it did
-under 0.28.0 (see "The semantic change" under the G-133 lead). The plugin
+under 0.28.0 (see "The semantic change" below). The plugin
 semantic hash of `canwu-movement` and the hash of its movement report
 knowledge schema change, so every checkpoint hash of a run that registers
 `MovementPlugin` changes. `TRANSPORT_SEMANTIC_VERSION` moves to
-`canwu-transport.v7`, a label that nothing hashes. The `im` replacement
-changes no byte, no format number, and no semantic hash. The release is
+`canwu-transport.v7`, a label that nothing hashes. The release is
 source-incompatible. `RoutingRequest` gains the public field `start`,
 `RouteLeg` the public field `start_bp`, `MovementLegHoldV1` the public fields
 `frozen_bp` and `remaining`, and `MovementOrderRecordV1` the public field
@@ -50,10 +46,8 @@ source-incompatible. `RoutingRequest` gains the public field `start`,
 `TransportExecution::current_endpoint` is now an `Option<RoutePlace>` (it was
 an `Option<String>`), and the movement report's places
 (`MovementReportV1::origin` and `last_known_endpoint`, and
-`MovementLegObservationV1::from`) are now typed as `RoutePlace`.
-`DecisionState::controllers` and `DecisionState::tickets` are now methods, not
-public fields, and five other `canwu-decision` items trade their `im` types
-for std collections or iterators. So pin `=0.29.0` and write fresh saves;
+`MovementLegObservationV1::from`) are now typed as `RoutePlace`. So pin
+`=0.29.0` and write fresh saves;
 nothing written by 0.28.0 loads.
 
 **A movement whose first leg starts mid-connection, places typed as a node or
@@ -390,123 +384,12 @@ Known limits:
 - The search's step record grows from 48 to 56 bytes for the start point. No
   before-and-after figure from `examples/routing_scale.rs` was taken.
 
-<!-- imbl: delete this section if imbl moves to 0.30.0 -->
-
-**`imbl` replaces `im` as the engine's persistent collections, behind a
-private seam (`canwu-core`, `canwu-decision`, `canwu-knowledge`, `canwu-sim`:
-the owner's ruling to replace `im`).** The project owner ruled that `im` be
-replaced, because it is no longer maintained. The package has no proposal
-under `docs/proposals`: this entry, the module documentation of
-`canwu_core::collections`, and the rustdoc of the `DecisionState` items below
-are the contract.
-
-What changed:
-
-- **One private seam.** The engine keeps its shared runtime state in
-  persistent collections: a clone is O(1) and shares every entry with the
-  original. Every first-party crate now reaches them through
-  `canwu_core::collections` (`PersistentOrdMap`, `PersistentOrdSet`,
-  `PersistentList`, `PersistentHashMap`, `PersistentHashSet`), the only module
-  that names the backend. The module is public so that Canwu's own crates can
-  use it, but it is `#[doc(hidden)]`, `canwu-api` does not re-export it, and
-  it carries no stability promise: its items can change or vanish in any
-  release. No supported public signature names its types.
-- **Forward only.** No iterator of the seam is double-ended and no map or set
-  offers a predecessor lookup, so the types now enforce what was a coding
-  rule. The rule came from `im` 15.1, which dropped elements when an ordered
-  collection was walked in reverse past three tree levels. A reverse walk may
-  be added to the seam only once the backend has passed a test of it.
-- **The backend is `imbl` 7.0.2, with its `serde` feature off.** The
-  requirement is a caret one (`imbl = "7.0.2"`), like Canwu's other
-  third-party dependencies, so a host's lockfile can take a later 7.x patch;
-  Canwu's own lockfiles hold 7.0.2. No
-  backend serde code is compiled, so nothing on the wire depends on `imbl`'s
-  encoding. `PersistentList` has the seam's own serde form, a plain sequence
-  in index order with the bytes of a `Vec`. Every other persisted or hashed
-  form walks a collection forward into a std collection or one of Canwu's own
-  adapters, the controllers map of the decision commitment
-  (`canwu.commitment.decisions.v5`) included.
-- **Every byte stays.** No snapshot, checkpoint, journal, or commitment byte
-  changes, no format number moves, no plugin semantic hash moves, and replay
-  is unchanged. The swap changes how state is stored in memory, not what is
-  saved or hashed.
-
-Public API changes, old → new. All are in `canwu-decision` and re-exported by
-`canwu-api`:
-
-- `DecisionState::controllers`, a public field of type `im::OrdMap<String,
-  Arc<DecisionControllerBinding>>` → a private field, read with
-  `controllers(&self) -> impl ExactSizeIterator<Item = (&str,
-  &DecisionControllerBinding)>` in ascending ID order. `controller(&str)` is
-  unchanged.
-- `DecisionState::tickets`, a public field of type
-  `im::OrdMap<DecisionTicketId, Arc<DecisionTicket>>` → a private field, read
-  with `tickets(&self) -> impl ExactSizeIterator<Item = &DecisionTicket>` in
-  ascending ticket-ID order. `ticket(id)` is unchanged.
-- `DecisionArchiveReachability::bucket_page_ids` and `blob_locators`:
-  `im::OrdSet<String>` → `std::collections::BTreeSet<String>`. The JSON is the
-  same ascending sequence.
-- `DecisionState::decision_archive_bucket_page_ids()`:
-  `&im::OrdMap<DecisionArchivePageKey, String>` → `impl
-  ExactSizeIterator<Item = (DecisionArchivePageKey, &str)>` in ascending key
-  order.
-- `DecisionState::required_archived_dependency_page_keys()`:
-  `Result<im::OrdSet<DecisionArchivePageKey>, _>` →
-  `Result<BTreeSet<DecisionArchivePageKey>, _>`.
-- `DecisionState::from_paged_checkpoint_root` and
-  `from_paged_checkpoint_root_with_resident_pages`: the page directory
-  argument, `im::OrdMap<DecisionArchivePageKey, String>` →
-  `BTreeMap<DecisionArchivePageKey, String>`.
-- `HolderLedgers::ptr_eq` (`canwu-knowledge`, re-exported by `canwu-api`) now
-  returns `true` for two empty ledgers built apart: the backend shares one
-  empty root. A clone still compares as shared until either side changes, and
-  two equal non-empty ledgers built apart still do not.
-
-Dependencies:
-
-- `canwu-core` is now the only crate whose manifest names the backend, behind
-  a new `collections` feature, off by default. `canwu-decision`,
-  `canwu-knowledge`, and `canwu-sim` turn it on and no longer depend on `im`.
-  A crate that does not use the seam, such as `canwu-routing`,
-  `canwu-transport`, or `canwu-event`, builds no collection backend and no
-  MPL package.
-- Out: `im` 15.1.0, `bitmaps` 2.1.0, and `sized-chunks` 0.6.5, with
-  `typenum`.
-- In: `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0, both MPL-2.0 (declared
-  `MPL-2.0+`), which the project owner accepted by name. They are the only
-  MPL packages in the graph, are used unmodified, and are listed with their
-  source links in `docs/legal`. Also in: `archery` 1.2.3 (MIT), `safe_arch`
-  0.7.4, and `wide` 0.7.33. `rand_core` moves from 0.6.4 to 0.9.5 and
-  `rand_xoshiro` from 0.6.0 to 0.7.0; both are dependencies of the backend
-  only. The root `Cargo.lock` locks 323 external packages (322 before).
-- The minimum supported Rust version stays 1.88: `cargo check --workspace
-  --all-targets` on 1.88.0 passed on 2026-12-05.
-
-Upgrade notes:
-
-- A host that read `decisions.controllers` or `decisions.tickets` as a map
-  calls `controllers()` or `tickets()` and iterates, or looks one up with
-  `controller(id)` or `ticket(id)`. Both iterators are in ascending ID order,
-  the order the maps had, and report their length. Collect into a `BTreeMap`
-  if you need a map.
-- A host that read `DecisionArchiveReachability`, or the results of
-  `decision_archive_bucket_page_ids()` or
-  `required_archived_dependency_page_keys()`, as `im` collections reads std
-  sets and an iterator instead. A host that built the page directory for
-  `from_paged_checkpoint_root` passes a `BTreeMap`.
-- A host that named `im` types only to hold these values can drop its own
-  `im` dependency.
-- Do not depend on `canwu_core::collections`. It is for Canwu's own crates
-  and may change in any release.
-
-<!-- imbl: end of section -->
-
 Semantic hashes (BLAKE3, lowercase hex, of one line, with one space after each
-comma, colon, and semicolon). Both values are `TODO-HASH`: the release commit
-recomputes them from the lines below.
+comma, colon, and semicolon).
 
 - `canwu-movement` plugin semantic hash (`MOVEMENT_SEMANTIC_HASH`):
-  `e01d702b…826f` → `TODO-HASH`, of `canwu-movement plugin semantic hash
+  `e01d702b…826f` →
+  `e9a010dbb723fd69e5ed15ffefacd84924b3e108d485193da3d4204bd4bf18b8`, of `canwu-movement plugin semantic hash
   0.29.0: a plan's first leg may start at a point on its connection, refused
   at its far end, beyond it, or on a later leg with its own code; a movement
   stands at that point from installation; a reroute leaves from where the
@@ -515,7 +398,7 @@ recomputes them from the lines below.
   under way freezes it at its present point until the hold ends and delays
   its arrival by the minutes held, on every leg`.
 - `canwu-movement` movement report knowledge schema hash: `33d6f3ab…ed28` →
-  `TODO-HASH`, of `canwu-movement movement_report knowledge schema 0.29.0:
+  `6b8c8a038640b5d9bb927e6348c02c5ea17d56cebcd4c8c3b5968dcc49b2088a`, of `canwu-movement movement_report knowledge schema 0.29.0:
   MovementReportV1 origin and last_known_endpoint and MovementLegObservationV1
   from are RoutePlace, a node id or a point on a connection; MovementLegHoldV1
   frozen_bp and remaining`.
