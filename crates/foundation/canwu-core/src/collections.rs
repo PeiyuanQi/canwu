@@ -914,10 +914,12 @@ impl<A: Clone> PersistentList<A> {
         self.0.len()
     }
 
-    /// Whether `self` and `other` share the same root, that is, one is an
-    /// unmodified clone of the other. Equal content does not imply sharing,
-    /// and a short list, held inline, never reports sharing, even with its
-    /// own clone.
+    /// Whether `self` and `other` share the same root. True for an
+    /// unmodified clone of a list that has grown past a few elements. A list
+    /// held inline (one that never grew past a few elements, or that `clear`
+    /// or a `retain` rebuild left that small) never reports sharing, even
+    /// with its own clone, and two empty lists may report sharing whatever
+    /// their history. Equal content does not imply sharing.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -996,12 +998,19 @@ impl<A: Clone> PersistentList<A> {
     /// `keep` is called once for each element, front to back.
     ///
     /// When every element is kept the list is left untouched, so it still
-    /// shares its root with any clone.
+    /// shares its root with any clone. Otherwise the kept elements are
+    /// cloned into a new list.
     pub fn retain<F: FnMut(&A) -> bool>(&mut self, mut keep: F) {
-        // Not `imbl::Vector::retain`: in `imbl` 7.0.2 it keeps the right
-        // number of elements but the wrong ones on a vector that has had
-        // `pop_front` (found by the 0.29.0 release tests; `im` 15.1.0 was
-        // right). Rebuild from a forward pass instead.
+        // Not `imbl::Vector::retain`. In `imbl` 7.0.2 it moves elements with
+        // `FocusMut::swap`, which reaches `Chunk::as_mut_slice_ptr` of
+        // `imbl-sized-chunks` 0.2.0; that slice starts at the chunk's first
+        // slot and ignores its front offset. So on a vector in tree form
+        // with a chunk whose front was popped (`pop_front`, `push_front`)
+        // it keeps the right number of elements but the wrong ones, and for
+        // a type that is not `Copy` it reads moved-out slots. Found by the
+        // 0.29.0 release tests; `im` 15.1.0 was right. `Vector::sort`,
+        // `sort_by` and `focus_mut` take the same path: never forward them
+        // through this seam. Rebuild from a forward pass instead.
         let mut values = self.0.iter();
         let mut first_dropped = 0;
         loop {

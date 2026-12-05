@@ -373,9 +373,11 @@ fn list_matches_vec_at_8000_plus_entries() {
 }
 
 /// A list shaped as a sliding window, pushed at the back and popped at the
-/// front, as the engine's settled-boundary window is. `imbl` 7.0.2's own
-/// `Vector::retain` kept the wrong elements on this shape at every length
-/// tried from 43 up, so the seam's `retain` does not use it.
+/// front, as the engine's settled-boundary window is. Built this way a list
+/// of 62 elements or more is in `imbl`'s tree form with a front-popped
+/// chunk, where `imbl` 7.0.2's own `Vector::retain` kept the wrong elements
+/// (the seam's `retain` does not use it); shorter ones are a single chunk
+/// or held inline.
 fn window(len: usize, rng: &mut DeterministicRng) -> (PersistentList<u64>, VecDeque<u64>) {
     let mut list = PersistentList::new();
     let mut model = VecDeque::new();
@@ -400,7 +402,7 @@ fn index_below(rng: &mut DeterministicRng, bound: usize) -> usize {
 #[test]
 fn list_retain_matches_vec_on_a_popped_list() {
     type Keep = fn(usize, usize, u64) -> bool;
-    let keepers: [(&str, Keep); 7] = [
+    let keepers: [(&str, Keep); 8] = [
         ("all", |_, _, _| true),
         ("none", |_, _, _| false),
         ("thirds", |_, _, value| value % 3 != 0),
@@ -409,7 +411,8 @@ fn list_retain_matches_vec_on_a_popped_list() {
         ("middle", |position, len, _| {
             position >= len / 3 && position < 2 * len / 3
         }),
-        ("chunk edges", |position, _, _| position % 64 != 63),
+        ("first few", |position, _, _| position > 3),
+        ("every 64th", |position, _, _| position % 64 != 63),
     ];
     let mut rng = DeterministicRng::from_seed(0x5EA1_0004);
     for len in [0, 1, 2, 42, 43, 64, 65, 127, 1_000, 2_177, 5_000] {
@@ -418,6 +421,9 @@ fn list_retain_matches_vec_on_a_popped_list() {
                 let (mut list, mut model) = window(len, &mut rng);
                 let copy = with_clone.then(|| (list.clone(), model.clone()));
                 let shared = copy.as_ref().is_some_and(|(copy, _)| copy.ptr_eq(&list));
+                if with_clone && len >= 42 {
+                    assert!(shared, "a clone of a grown list shares its root");
+                }
                 let mut position = 0;
                 list.retain(|value| {
                     position += 1;
@@ -452,9 +458,16 @@ fn list_retain_matches_vec_on_a_popped_list() {
 #[test]
 fn every_list_method_matches_vec_on_a_popped_list_with_clones_alive() {
     let mut rng = DeterministicRng::from_seed(0x5EA1_0005);
-    for len in [43, 1_000, 5_000] {
+    for len in [64, 1_000, 5_000] {
         let (mut list, mut model) = window(len, &mut rng);
         for _ in 0..600 {
+            // Top up at the back, so the list keeps about its length and
+            // its front stays popped.
+            while model.len() < len {
+                let value = rng.next_u64();
+                list.push_back(value);
+                model.push_back(value);
+            }
             let before = (list.clone(), model.clone());
             let value = rng.next_u64();
             match rng.range(7) {
@@ -476,9 +489,21 @@ fn every_list_method_matches_vec_on_a_popped_list_with_clones_alive() {
                     model.insert(index, value);
                 }
                 4 => {
+                    // Drop a few elements, not a fraction of the list.
                     let divisor = 2 + rng.range(5);
-                    list.retain(|value| value % divisor != 0);
-                    model.retain(|value| value % divisor != 0);
+                    let drops = 1 + rng.range(4);
+                    let mut dropped = 0;
+                    list.retain(|value| {
+                        let gone = dropped < drops && value % divisor == 0;
+                        dropped += u64::from(gone);
+                        !gone
+                    });
+                    let mut dropped = 0;
+                    model.retain(|value| {
+                        let gone = dropped < drops && value % divisor == 0;
+                        dropped += u64::from(gone);
+                        !gone
+                    });
                 }
                 5 => {
                     for _ in 0..=rng.range(4) {
