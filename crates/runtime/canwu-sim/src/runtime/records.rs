@@ -8,12 +8,12 @@ use super::{
     PayloadSchema, STATE_PAGE_VALUE_CHUNK_BYTES, StateKey, StatePageBlob, StatePageProvider,
     StateVisibility, canonical_byte_hash, canonical_hash,
 };
+use canwu_core::collections::{PersistentHashMap, PersistentHashSet, PersistentList};
 use canwu_core::{
     CoreEntityKind, DomainEntityType, DomainKindClass, DomainRecordKind, DomainRecordRef,
     DomainRecordType, DomainValueType, EntityRef, KnowledgeHolderPolicy, TypedDomainRecordRef,
 };
 use canwu_time::SimTime;
-use im::{HashMap as PersistentHashMap, HashSet as PersistentHashSet, Vector};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,7 +90,7 @@ pub struct PersistentDomainRecordStore {
     /// Keys are shared with the ordered key pages, so copying a node of either
     /// on a write copies no key text.
     records: PersistentHashMap<Arc<DomainRecordRef>, Arc<DomainRecord>>,
-    record_key_pages: Vector<Arc<Vec<Arc<DomainRecordRef>>>>,
+    record_key_pages: PersistentList<Arc<Vec<Arc<DomainRecordRef>>>>,
     reverse_lookup: PersistentHashMap<DomainRecordRef, PersistentHashSet<DomainRecordRef>>,
     successor_lookup: PersistentHashMap<DomainRecordRef, DomainRecordRef>,
     predecessor_lookup: PersistentHashMap<DomainRecordRef, PersistentHashSet<DomainRecordRef>>,
@@ -513,7 +513,7 @@ impl PersistentDomainRecordStore {
             PersistentPatricia::new("canwu.format8.domain-record.predecessors.v1");
         Self {
             records: PersistentHashMap::new(),
-            record_key_pages: Vector::new(),
+            record_key_pages: PersistentList::new(),
             reverse_lookup: PersistentHashMap::new(),
             successor_lookup: PersistentHashMap::new(),
             predecessor_lookup: PersistentHashMap::new(),

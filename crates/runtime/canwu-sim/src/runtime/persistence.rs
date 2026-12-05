@@ -22,6 +22,7 @@ use super::{
     canonical_byte_hash, has_unqueued_command_history, invalid_snapshot_error, is_canonical_hash,
     is_one_u64, is_zero_u32, is_zero_u64, one_u64, prepare_state_delta, verify_state_delta,
 };
+use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1376,7 +1377,7 @@ pub(super) struct ArchivedRequestTables {
 /// the seal that archived its evidence has no receipt to keep; see
 /// [`Simulation::receipt_required_references`] for which ones must have one.
 fn retain_reachable_archived_evidence_receipts(
-    receipts: &mut im::OrdMap<EvidenceRef, Arc<ArchivedEvidenceReceipt>>,
+    receipts: &mut PersistentOrdMap<EvidenceRef, Arc<ArchivedEvidenceReceipt>>,
     reachable: &BTreeSet<EvidenceRef>,
 ) {
     if receipts
@@ -2429,7 +2430,7 @@ pub struct CheckpointJournal {
 /// seal it, or a fork of it, on another thread.
 pub struct CompactedSimulation {
     simulation: Simulation,
-    committed_seal_tokens: im::OrdSet<String>,
+    committed_seal_tokens: PersistentOrdSet<String>,
 }
 
 impl CompactedSimulation {
@@ -3616,7 +3617,7 @@ impl Simulation {
         self.ensure_runtime_ready()?;
         Ok(CompactedSimulation {
             simulation: self,
-            committed_seal_tokens: im::OrdSet::new(),
+            committed_seal_tokens: PersistentOrdSet::new(),
         })
     }
 
@@ -4150,8 +4151,8 @@ impl Simulation {
         self.drop_settled_evidence(settled, tables, flags, sealed_times);
         let checkpoint_hash = self.state.metadata.checkpoint_hash.clone();
         let evidence = &mut self.state.evidence;
-        evidence.archived_segment_headers = im::Vector::new();
-        evidence.archived_evidence_receipts = im::OrdMap::new();
+        evidence.archived_segment_headers = PersistentList::new();
+        evidence.archived_evidence_receipts = PersistentOrdMap::new();
         evidence.continuation_base = Some(super::ContinuationBase {
             cut: release.end,
             checkpoint_hash,
@@ -4302,8 +4303,7 @@ impl Simulation {
         let (hot_state, hot_decision_pages) = PagedBytes::of(&hot_decision_bytes)?;
         let decision_bucket_pages = decisions
             .decision_archive_bucket_page_ids()
-            .iter()
-            .map(|(bucket, page_id)| (*bucket, page_id.clone()))
+            .map(|(bucket, page_id)| (bucket, page_id.to_owned()))
             .collect::<BTreeMap<_, _>>();
         let mut decision_pages = Vec::with_capacity(
             decision_bucket_pages
@@ -4703,7 +4703,7 @@ impl Simulation {
         }
         let decisions = DecisionState::from_paged_checkpoint_root_with_resident_pages(
             hot_decisions,
-            archive_bucket_pages.into(),
+            archive_bucket_pages,
             decision_manifest.archive_receipt_count,
             &decision_manifest.archive_receipt_root,
             resident_dependency_pages,

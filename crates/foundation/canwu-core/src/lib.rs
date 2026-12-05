@@ -7,6 +7,10 @@ use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+#[cfg(feature = "collections")]
+#[doc(hidden)]
+pub mod collections;
+
 macro_rules! define_id {
     ($name:ident) => {
         #[derive(

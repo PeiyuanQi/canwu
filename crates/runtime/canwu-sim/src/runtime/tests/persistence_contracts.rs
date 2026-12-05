@@ -1,4 +1,5 @@
 use super::*;
+use canwu_core::collections::PersistentOrdMap;
 
 #[test]
 fn internal_runtime_partitions_preserve_flat_persistence_contracts() {
@@ -1593,7 +1594,7 @@ fn repeated_keyed_seals_keep_draws_out_of_the_checkpoint_and_dependencies() {
         .iter()
         .cloned()
         .map(|stream| (stream.key.clone(), stream))
-        .collect::<im::OrdMap<_, _>>();
+        .collect::<PersistentOrdMap<_, _>>();
     let mut retry_session = random::RandomSession::new(
         &available,
         std::slice::from_ref(&alpha.stream),

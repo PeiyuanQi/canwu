@@ -1125,6 +1125,7 @@ mod tests {
     use crate::DecisionState;
     use crate::runtime::{Government, MapPoint, Route, Territory};
     use canwu_core::HolderKnowledgeRecordId;
+    use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet};
     use canwu_core::{
         DomainRecordRef, EventId, EvidenceRef, GovernmentId, KnowledgeRecordId, PersonId,
         ResourceId, RouteId, TerritoryId,
@@ -1173,17 +1174,17 @@ mod tests {
 
     fn current_state(domain_records: Vec<DomainRecord>) -> RuntimeCurrentState {
         RuntimeCurrentState {
-            entities: im::OrdSet::new(),
-            people: im::OrdMap::new(),
-            person_availability: im::OrdMap::new(),
-            created_persons: im::Vector::new(),
-            letters: im::OrdMap::new(),
-            governments: im::OrdMap::new(),
-            territories: im::OrdMap::new(),
-            routes: im::OrdMap::new(),
-            armies: im::OrdMap::new(),
+            entities: PersistentOrdSet::new(),
+            people: PersistentOrdMap::new(),
+            person_availability: PersistentOrdMap::new(),
+            created_persons: PersistentList::new(),
+            letters: PersistentOrdMap::new(),
+            governments: PersistentOrdMap::new(),
+            territories: PersistentOrdMap::new(),
+            routes: PersistentOrdMap::new(),
+            armies: PersistentOrdMap::new(),
             knowledge: std::sync::Arc::default(),
-            plugin_components: im::OrdMap::new(),
+            plugin_components: PersistentOrdMap::new(),
             domain_records: PersistentDomainRecordStore::from_records(
                 domain_records
                     .into_iter()
@@ -1194,7 +1195,7 @@ mod tests {
             decisions: DecisionState::default(),
             root_seed: 1,
             authority_root_seed: 1,
-            random_streams: im::OrdMap::new(),
+            random_streams: PersistentOrdMap::new(),
         }
     }
 
@@ -1565,10 +1566,10 @@ mod tests {
         assert_eq!(heads(&holder, &kind, &[], None, 1), (vec![3], true));
     }
 
-    /// `knowledge_heads` stays exact past the depth at which `im` 15.1's
-    /// backward iteration drops elements: 5,000 current records of one
-    /// holder, even IDs on one line, odd IDs on another, odd IDs 2,051 to
-    /// 2,071 on both.
+    /// `knowledge_heads` stays exact past the depth at which the collection
+    /// backend's (`im` 15.1) backward iteration dropped elements: 5,000 current
+    /// records of one holder, even IDs on one line, odd IDs on another, odd
+    /// IDs 2,051 to 2,071 on both.
     #[test]
     fn current_heads_stay_exact_in_a_deep_ledger() {
         let holder = KnowledgeHolderRef::Person(PersonId::new(1));

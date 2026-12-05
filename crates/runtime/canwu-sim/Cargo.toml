@@ -14,8 +14,7 @@ publish = ["crates-io"]
 
 [dependencies]
 blake3.workspace = true
-im.workspace = true
-canwu-core.workspace = true
+canwu-core = { workspace = true, features = ["collections"] }
 canwu-decision.workspace = true
 canwu-event.workspace = true
 canwu-knowledge.workspace = true

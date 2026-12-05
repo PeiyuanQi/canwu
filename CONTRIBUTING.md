@@ -64,10 +64,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Never iterate an `im` ordered map or set in reverse (`.rev()`, `next_back`,
-`rfind`, reverse ranges) and never use `get_prev` / `lookup_prev`: im 15.1
-drops elements past three tree levels. Key the collection in the order you
-need and iterate forward; `get_min` and `get_max` are safe.
+Keep shared runtime state in the persistent collections of
+`canwu_core::collections`, the only module that names the `imbl` backend (a
+crate that uses it enables the `collections` feature of `canwu-core`).
+They iterate forward only, and the types enforce it: no iterator walks
+backwards and there is no `get_prev`, because `im` 15.1, the earlier backend,
+dropped elements past three tree levels when walked in reverse. Key the
+collection in the order you need and iterate forward; `get_min`, `get_max`,
+and forward ranges are safe.
 
 Use a Git worktree under `.worktrees/` when working on unrelated changes at the
 same time. Agents working in this repository must also follow `AGENTS.md`.

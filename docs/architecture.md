@@ -2146,7 +2146,8 @@ trusted-host reads of any holder; a page bound to a cursor stays
 evidence and must not drive a decision that has to replay exactly.
 
 The holder ledgers are a persistent structure (`HolderLedgers`: a shared
-store of bodies and a map of `HolderLedger`s built on `im`) that the runtime
+store of bodies and a map of `HolderLedger`s built on the engine's persistent
+collections, `canwu_core::collections`) that the runtime
 shares between the committed state, every transaction checkpoint, the stable
 state of phases 1 to 9, and forks instead of copying; a publication copies
 only the paths it changes, and the journal shares the ledger's `Arc` bodies
@@ -2162,9 +2163,10 @@ work in proportion to the knowledge a run holds, and a publishing boundary
 pays for its own bodies and entries. Under `Keep`, superseded entries stay
 in the ledger, in `FullHistory` views, and in every snapshot, as before. The
 iterators of these ledgers, and of the persistent decision log, are forward
-only: `im` 15.1 drops elements when an ordered collection is iterated
-backwards past three tree levels, so the engine keys each set of current
-records newest first and never walks an `im` map in reverse. The commitment
+only, as every iterator of `canwu_core::collections` is by type: its earlier
+backend (`im` 15.1) dropped elements when an ordered collection was iterated
+backwards past three tree levels, so the engine keys each set of current records newest
+first and walks every persistent collection forward. The commitment
 root of the knowledge is `canwu.commitment.knowledge.v3` over the actor
 projection root and a chunked ledger root: a 32-byte leaf hash per entry,
 cached and recomputed only where an entry changed; chunk roots over 256

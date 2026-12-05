@@ -15,9 +15,9 @@ notices that the generator does not collect.
 
 ## Current dependency set
 
-The inventory was reviewed against the locked dependency graph on September 15,
-2026. `cargo metadata --locked --format-version 1` reports 322 external
-packages, and every package in that graph declares license metadata.
+The inventory was reviewed against the locked dependency graph on December 5,
+2026. The root `Cargo.lock` locks 323 external packages, and every package in
+that graph declares license metadata.
 
 The complete versioned package list is recorded in `Cargo.lock`. The external
 packages and bundled assets use one or more of these license families:
@@ -44,13 +44,18 @@ licenses. An `AND` means all listed terms apply to the relevant code or assets.
 
 | Package | Locked version | Declared license |
 | --- | ---: | --- |
-| `im` | 15.1.0 | MPL-2.0+ |
+| `imbl` | 7.0.2 | MPL-2.0+ |
 | `blake3` | 1.8.6 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception |
 | `eframe` | 0.32.3 | MIT OR Apache-2.0 |
 | `image` | 0.25.10 | MIT OR Apache-2.0 |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.151 | MIT OR Apache-2.0 |
+
+`imbl` brings in `imbl-sized-chunks` 0.2.0 (MPL-2.0+). These two are the only
+MPL-2.0 packages in the graph; they replaced `im` 15.1.0, `bitmaps` 2.1.0 and
+`sized-chunks` 0.6.5, are used unmodified, and their source links are in
+`third-party-notices-extra.md`.
 
 The first-party `canwu-*` crates are not third-party dependencies. They use the
 root [Apache License 2.0](../../LICENSE).

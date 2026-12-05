@@ -1,4 +1,5 @@
 use super::{CanwuError, ErrorCode};
+use canwu_core::collections::PersistentOrdMap;
 use canwu_core::{
     ArmyId, BoundaryId, DecisionTicketId, DeterministicRng, DomainRecordRef, EntityRef, EventId,
     EvidenceRef, KnowledgeHolderRef, PersonId, RandomDrawId,
@@ -335,10 +336,10 @@ fn parse_hash_hex(text: &str) -> Option<[u8; 32]> {
 /// retiring an address copies one path of the tree.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct KeyedDrawLedger {
-    entries: im::OrdMap<Arc<KeyedDrawKey>, Arc<KeyedDrawMemo>>,
+    entries: PersistentOrdMap<Arc<KeyedDrawKey>, Arc<KeyedDrawMemo>>,
     /// The entries that retire, keyed by retirement time and draw ID, the
     /// order a boundary drops them in.
-    retirements: im::OrdMap<(SimTime, RandomDrawId), Arc<KeyedDrawKey>>,
+    retirements: PersistentOrdMap<(SimTime, RandomDrawId), Arc<KeyedDrawKey>>,
 }
 
 impl KeyedDrawLedger {
@@ -365,8 +366,8 @@ impl KeyedDrawLedger {
     /// does work only for the draws it drops, and leaves the tree untouched
     /// when none retires.
     pub(crate) fn retire_through(&mut self, at: SimTime) {
-        // `get_min` and forward removal only: never a reverse walk of an
-        // `im` map.
+        // `get_min` and forward removal only: the persistent map has no
+        // reverse walk.
         while let Some((retirement, key)) = self
             .retirements
             .get_min()
@@ -508,7 +509,7 @@ pub(crate) struct RandomSession {
 
 impl RandomSession {
     pub(crate) fn new(
-        available: &im::OrdMap<RandomStreamKey, RandomStreamState>,
+        available: &PersistentOrdMap<RandomStreamKey, RandomStreamState>,
         allowed: &[RandomStreamKey],
         root_seed: u64,
         producer_plugin: &str,
@@ -1239,7 +1240,7 @@ mod tests {
         let stream = fixture_stream();
         let state = RandomStreamState::initial(41, stream.clone());
         let mut session = RandomSession::new(
-            &im::OrdMap::unit(stream.clone(), state),
+            &PersistentOrdMap::unit(stream.clone(), state),
             std::slice::from_ref(&stream),
             41,
             "fixture-random",
@@ -1309,7 +1310,7 @@ mod tests {
         let run = |evidence, include_unrelated| {
             let state = RandomStreamState::initial(91, stream.clone());
             let mut session = RandomSession::new(
-                &im::OrdMap::unit(stream.clone(), state),
+                &PersistentOrdMap::unit(stream.clone(), state),
                 std::slice::from_ref(&stream),
                 91,
                 "fixture-random",
@@ -1399,7 +1400,7 @@ mod tests {
             })
             .expect("fixture search should find a sequential rejection");
         let mut session = RandomSession::new(
-            &im::OrdMap::unit(stream.clone(), initial.clone()),
+            &PersistentOrdMap::unit(stream.clone(), initial.clone()),
             std::slice::from_ref(&stream),
             root_seed,
             "fixture-random",

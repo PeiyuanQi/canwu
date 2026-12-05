@@ -173,6 +173,7 @@ pub use transitions::{
     TransitionParticipantAudit, TransitionRecordVersion,
 };
 
+use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet};
 use canwu_core::{
     ArmyId, BoundaryId, CommandAttemptId, CommandId, CommandRequestId, DecisionRequestId,
     DecisionTicketId, DecisionTraceId, DeterministicRng, DomainRecordKind, DomainRecordRef,
@@ -618,7 +619,7 @@ fn build_current_domain_record_versions(
     initial_time: SimTime,
     boundaries: &[BoundaryRecord],
     current_records: &[DomainRecord],
-) -> Result<im::OrdMap<Arc<DomainRecordRef>, Arc<CurrentDomainRecordVersion>>, CanwuError> {
+) -> Result<PersistentOrdMap<Arc<DomainRecordRef>, Arc<CurrentDomainRecordVersion>>, CanwuError> {
     let mut versions = initial_scenario
         .into_iter()
         .flat_map(|scenario| scenario.domain_records.iter())
@@ -1655,8 +1656,8 @@ impl Simulation {
                         .into_iter()
                         .map(|value| (value.id, Arc::new(value)))
                         .collect(),
-                    person_availability: im::OrdMap::new(),
-                    created_persons: im::Vector::new(),
+                    person_availability: PersistentOrdMap::new(),
+                    created_persons: PersistentList::new(),
                     letters: scenario
                         .world
                         .letters
@@ -1688,7 +1689,7 @@ impl Simulation {
                         .map(|value| (value.id, Arc::new(value)))
                         .collect(),
                     knowledge: std::sync::Arc::new(scenario.knowledge),
-                    plugin_components: im::OrdMap::new(),
+                    plugin_components: PersistentOrdMap::new(),
                     domain_records: PersistentDomainRecordStore::from_records(
                         scenario
                             .domain_records
@@ -1699,16 +1700,16 @@ impl Simulation {
                     decisions: DecisionState::default(),
                     root_seed: seed,
                     authority_root_seed,
-                    random_streams: im::OrdMap::unit(core_stream.key.clone(), core_stream),
+                    random_streams: PersistentOrdMap::unit(core_stream.key.clone(), core_stream),
                 },
                 scheduler: RuntimeScheduler {
                     initial_time: scenario.start_time,
                     now: scenario.start_time,
-                    actions: im::OrdMap::new(),
-                    pending_ingress: im::OrdSet::new(),
-                    cancelled_ingress: im::OrdSet::new(),
-                    transition_manifests: im::OrdMap::new(),
-                    settled_boundaries: im::Vector::new(),
+                    actions: PersistentOrdMap::new(),
+                    pending_ingress: PersistentOrdSet::new(),
+                    cancelled_ingress: PersistentOrdSet::new(),
+                    transition_manifests: PersistentOrdMap::new(),
+                    settled_boundaries: PersistentList::new(),
                 },
                 counters: RuntimeCounters {
                     next_event_id: 1,
@@ -1748,10 +1749,10 @@ impl Simulation {
                     archived_legacy_commands: false,
                     archived_tracked_attempts: false,
                     archived_unqueued_command_history: false,
-                    archived_command_requests: im::OrdMap::new(),
-                    archived_ingress_requests: im::OrdMap::new(),
-                    archived_decision_requests: im::OrdMap::new(),
-                    archived_decision_command_requests: im::OrdSet::new(),
+                    archived_command_requests: PersistentOrdMap::new(),
+                    archived_ingress_requests: PersistentOrdMap::new(),
+                    archived_decision_requests: PersistentOrdMap::new(),
+                    archived_decision_command_requests: PersistentOrdSet::new(),
                     retired_command_requests: state::RetiredRequestIds::default(),
                     events: state::SharedJournal::default(),
                     commands: state::RetainedJournal::default(),
@@ -1760,8 +1761,8 @@ impl Simulation {
                     command_index: state::CommandHistoryIndex::default(),
                     boundaries: state::SharedJournal::default(),
                     random_draws: state::SharedJournal::default(),
-                    archived_segment_headers: im::Vector::new(),
-                    archived_evidence_receipts: im::OrdMap::new(),
+                    archived_segment_headers: PersistentList::new(),
+                    archived_evidence_receipts: PersistentOrdMap::new(),
                     keyed_draws: random::KeyedDrawLedger::default(),
                     sealed_times: EvidenceTimeIndex::default(),
                     pinned: continuation::PinnedEvidence::default(),
@@ -2896,10 +2897,10 @@ impl Simulation {
             archived_legacy_commands: false,
             archived_tracked_attempts: false,
             archived_unqueued_command_history: false,
-            archived_command_requests: im::OrdMap::new(),
-            archived_ingress_requests: im::OrdMap::new(),
-            archived_decision_requests: im::OrdMap::new(),
-            archived_decision_command_requests: im::OrdSet::new(),
+            archived_command_requests: PersistentOrdMap::new(),
+            archived_ingress_requests: PersistentOrdMap::new(),
+            archived_decision_requests: PersistentOrdMap::new(),
+            archived_decision_command_requests: PersistentOrdSet::new(),
             retired_command_requests: state::RetiredRequestIds::default(),
             events: std::mem::take(&mut snapshot.events).into(),
             commands: state::RetainedJournal::default(),
@@ -2908,8 +2909,8 @@ impl Simulation {
             command_index: state::CommandHistoryIndex::default(),
             boundaries: std::mem::take(&mut snapshot.boundaries).into(),
             random_draws: std::mem::take(&mut snapshot.random_draws).into(),
-            archived_segment_headers: im::Vector::new(),
-            archived_evidence_receipts: im::OrdMap::new(),
+            archived_segment_headers: PersistentList::new(),
+            archived_evidence_receipts: PersistentOrdMap::new(),
             keyed_draws: random::KeyedDrawLedger::default(),
             sealed_times: EvidenceTimeIndex::default(),
             pinned: continuation::PinnedEvidence::default(),
@@ -2953,7 +2954,7 @@ impl Simulation {
         initial_domain_record_indexes: Arc<InitialRecordIndex>,
         pending_ingress: BTreeSet<IngressQueueKey>,
         cancelled_ingress: BTreeSet<IngressId>,
-        current_domain_record_versions: im::OrdMap<
+        current_domain_record_versions: PersistentOrdMap<
             Arc<DomainRecordRef>,
             Arc<CurrentDomainRecordVersion>,
         >,
@@ -3048,7 +3049,7 @@ impl Simulation {
                         .into_iter()
                         .map(|manifest| (manifest.id(), manifest))
                         .collect(),
-                    settled_boundaries: im::Vector::new(),
+                    settled_boundaries: PersistentList::new(),
                 },
                 counters: RuntimeCounters {
                     next_event_id: snapshot.next_event_id,

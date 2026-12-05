@@ -14,6 +14,7 @@ use super::{
     invalid_snapshot_error, is_one_u64, is_zero_u64, maintenance_change_slice_is_empty, manifest,
     policy,
 };
+use canwu_core::collections::{PersistentList, PersistentOrdMap};
 use canwu_knowledge::KnowledgeBodyDigest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,7 +102,7 @@ pub(super) struct StateHashMaterial<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum AvailabilityTable<'a> {
     Snapshot(&'a BTreeMap<super::PersonId, super::PersonAvailability>),
-    Runtime(&'a im::OrdMap<super::PersonId, super::PersonAvailability>),
+    Runtime(&'a PersistentOrdMap<super::PersonId, super::PersonAvailability>),
 }
 
 impl AvailabilityTable<'_> {
@@ -127,7 +128,7 @@ impl Serialize for AvailabilityTable<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum CreatedPersonList<'a> {
     Snapshot(&'a [super::CreatedPerson]),
-    Runtime(&'a im::Vector<super::CreatedPerson>),
+    Runtime(&'a PersistentList<super::CreatedPerson>),
 }
 
 impl CreatedPersonList<'_> {
