@@ -308,7 +308,7 @@ The operation needs no completion lease and advances the account revision. Reser
 
 ## Revising the run budget
 
-The run budget (`RunBudgetRevisionV1`) sets the global totals for completion leases (`total_completion_units`, `shared_pending_slots`) and one [run budget partition](/en/reference/terminology/) per authority and operation namespace (`CompletionCapacityPartitionV1`, identified by its `CompletionPartitionKeyV1`), in strictly ascending key order. Your host installs it before the run with `install_run_budget`, which refuses once the lease book holds an acquisition or the run holds an external participant grant. When a government falls or an office opens or closes, your host revises the budget of the running root with a [run budget revision](/en/reference/terminology/):
+The run budget (`RunBudgetRevisionV1`) sets the global totals for completion leases (`total_completion_units`, `shared_pending_slots`) and one [run budget partition](/en/reference/terminology/) per authority and operation namespace (`CompletionCapacityPartitionV1`, identified by its `CompletionPartitionKeyV1`), in strictly ascending key order. Your host installs it before the run with `install_run_budget`, which refuses once the lease book holds an acquisition or the run holds a live external participant grant (held, prepared, or consumed; one that has ended does not count). When a government falls or an office opens or closes, your host revises the budget of the running root with a [run budget revision](/en/reference/terminology/):
 
 ```rust
 enqueue_resource_run_budget_revision(

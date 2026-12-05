@@ -1275,9 +1275,17 @@ impl ResourceState {
                             "terminal external completion participant is unavailable".to_owned(),
                         )
                     })?;
-                if value.grant.state != crate::CompletionGrantStateV1::Completed {
+                // A participant that ended without completing is archived as
+                // a completed one is (E-50).
+                if !matches!(
+                    value.grant.state,
+                    crate::CompletionGrantStateV1::Completed
+                        | crate::CompletionGrantStateV1::Released
+                        | crate::CompletionGrantStateV1::Expired
+                        | crate::CompletionGrantStateV1::Rejected
+                ) {
                     return Err(ResourceError::InvalidLifecycle(
-                        "external completion participant archive candidate is not completed"
+                        "external completion participant archive candidate has not ended"
                             .to_owned(),
                     ));
                 }
@@ -2363,63 +2371,89 @@ fn validate_resource_terminal_archive_record(
             ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition),
             ResourceTerminalArchivePayloadV1::ExternalCompletionParticipant(participant),
         ) => {
-            let certificate = participant.certificate.as_ref().ok_or_else(|| {
-                ResourceError::InvalidDefinition(
-                    "archived external completion participant certificate is missing".to_owned(),
-                )
-            })?;
-            let mut detached_certificate = certificate.clone();
-            let certificate_digest = std::mem::take(&mut detached_certificate.semantic_digest);
             let mut targets = participant.grant.target_versions.clone();
             targets.sort();
             targets.dedup();
-            let prepared_revision =
-                certificate
-                    .prepared_grants
-                    .iter()
-                    .find_map(|(grant, revision)| {
-                        (grant == &participant.grant.id).then_some(*revision)
-                    });
-            if &participant.grant.acquisition != acquisition
-                || participant.grant.operation_key != record.operation_key
-                || participant.grant.state != crate::CompletionGrantStateV1::Completed
-                || participant.grant.owner_plugin != crate::PLUGIN_NAME
-                || participant.grant.rejection.is_some()
-                || participant.coordinator_plugin.is_empty()
-                || participant.operation_namespace.is_empty()
-                || participant.eligibility_envelope_digest.is_empty()
-                || participant.grant.target_versions.is_empty()
-                || targets != participant.grant.target_versions
-                || participant.recipe.validate().is_err()
-                || participant.grant.recipe_digest != participant.recipe.digest()?
-                || certificate.acquisition != *acquisition
-                || certificate.operation_key != participant.grant.operation_key
-                || certificate.recipe_digest != participant.grant.recipe_digest
-                || certificate.eligibility_time != participant.eligibility_time
-                || certificate.eligibility_envelope_digest
-                    != participant.eligibility_envelope_digest
-                || certificate_digest
-                    != canonical_digest(
-                        "canwu.resource.completion-activation-certificate.v1",
-                        &detached_certificate,
-                    )?
-                || prepared_revision.is_none_or(|revision| {
-                    participant.grant.revision.get() != revision.get().saturating_add(2)
-                })
-                || participant
-                    .grant
-                    .target_versions
-                    .iter()
-                    .any(|target| !certificate.locked_target_versions.contains(target))
-                || record.quantity != participant.grant.reserved_units
-                || record.remainder != 0
-                || record.exact_evidence != [participant.coordinator_source.clone()]
-                || record.semantic_digest
-                    != canonical_digest(
+            let closure_is_valid = &participant.grant.acquisition == acquisition
+                && participant.grant.operation_key == record.operation_key
+                && participant.grant.owner_plugin == crate::PLUGIN_NAME
+                && !participant.coordinator_plugin.is_empty()
+                && !participant.operation_namespace.is_empty()
+                && !participant.eligibility_envelope_digest.is_empty()
+                && !participant.grant.target_versions.is_empty()
+                && targets == participant.grant.target_versions
+                && participant.recipe.validate().is_ok()
+                && participant.grant.recipe_digest == participant.recipe.digest()?
+                && record.quantity == participant.grant.reserved_units
+                && record.remainder == 0
+                && record.exact_evidence == [participant.coordinator_source.clone()]
+                && record.semantic_digest
+                    == canonical_digest(
                         "canwu.resource.external-completion-participant.v1",
                         participant,
-                    )?
-            {
+                    )?;
+            let ending_is_valid = match participant.grant.state {
+                crate::CompletionGrantStateV1::Completed => {
+                    let certificate = participant.certificate.as_ref().ok_or_else(|| {
+                        ResourceError::InvalidDefinition(
+                            "archived external completion participant certificate is missing"
+                                .to_owned(),
+                        )
+                    })?;
+                    let mut detached_certificate = certificate.clone();
+                    let certificate_digest =
+                        std::mem::take(&mut detached_certificate.semantic_digest);
+                    let prepared_revision =
+                        certificate
+                            .prepared_grants
+                            .iter()
+                            .find_map(|(grant, revision)| {
+                                (grant == &participant.grant.id).then_some(*revision)
+                            });
+                    participant.grant.rejection.is_none()
+                        && certificate.acquisition == *acquisition
+                        && certificate.operation_key == participant.grant.operation_key
+                        && certificate.recipe_digest == participant.grant.recipe_digest
+                        && certificate.eligibility_time == participant.eligibility_time
+                        && certificate.eligibility_envelope_digest
+                            == participant.eligibility_envelope_digest
+                        && certificate_digest
+                            == canonical_digest(
+                                "canwu.resource.completion-activation-certificate.v1",
+                                &detached_certificate,
+                            )?
+                        && prepared_revision.is_some_and(|revision| {
+                            participant.grant.revision.get() == revision.get().saturating_add(2)
+                        })
+                        && participant
+                            .grant
+                            .target_versions
+                            .iter()
+                            .all(|target| certificate.locked_target_versions.contains(target))
+                }
+                // A participant that ended without completing (E-50) was
+                // never consumed, so it holds no certificate. It ended from
+                // held (revision 2) or, released or expired, from prepared
+                // (revision 3, with the activation deadline the prepare set);
+                // a rejection ends a held grant only. A release and a
+                // rejection record their reason; an expiry records none.
+                crate::CompletionGrantStateV1::Released
+                | crate::CompletionGrantStateV1::Expired
+                | crate::CompletionGrantStateV1::Rejected => {
+                    let revision = participant.grant.revision.get();
+                    let from_prepared = participant.grant.activation_deadline_boundary.is_some();
+                    participant.certificate.is_none()
+                        && revision == if from_prepared { 3 } else { 2 }
+                        && (participant.grant.state != crate::CompletionGrantStateV1::Rejected
+                            || !from_prepared)
+                        && participant.grant.rejection.is_some()
+                            == (participant.grant.state != crate::CompletionGrantStateV1::Expired)
+                }
+                crate::CompletionGrantStateV1::Held
+                | crate::CompletionGrantStateV1::Prepared
+                | crate::CompletionGrantStateV1::Consumed => false,
+            };
+            if !closure_is_valid || !ending_is_valid {
                 return Err(ResourceError::InvalidDefinition(
                     "archived external completion participant closure is forged".to_owned(),
                 ));

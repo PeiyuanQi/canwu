@@ -931,6 +931,26 @@ impl ResourceCompletionOperationV1 {
     }
 }
 
+/// Whether `operation_key` is the key of a later external participant
+/// step: a prepare, consume, completion, release, or expiry. Only such a
+/// step's outcome may wait in the archive queue.
+fn is_participant_step_operation_key(operation_key: &ResourceOperationKey) -> bool {
+    operation_key
+        .as_str()
+        .strip_prefix(RESOURCE_COMPLETION_OPERATION_KEY_PREFIX)
+        .and_then(|suffix| suffix.split(':').next())
+        .is_some_and(|step| {
+            matches!(
+                step,
+                "participant-prepare"
+                    | "participant-consume"
+                    | "participant-complete"
+                    | "participant-release"
+                    | "participant-expire"
+            )
+        })
+}
+
 /// The refusal of a redemption that a lease's binding does not admit.
 fn lease_bound_elsewhere() -> ResourceError {
     ResourceError::Authority(
@@ -1299,13 +1319,18 @@ pub(crate) enum RoomShortage {
     ///
     /// `permanent` when no archive commit and no lease release can make room
     /// for this work: it would not fit even with an empty backlog and every
-    /// reservation free. Otherwise reservations hold the room, and they free:
-    /// leases complete, are released, or expire, and the slots of finished
-    /// participants whose reports wait become ordinary hot records once the
-    /// reports publish, which an archive commit then clears. That holds for
-    /// work an admitted lease certifies too, which must fit beside those
-    /// waiting slots.
+    /// reservation free. Otherwise the reservations of local leases hold the
+    /// room, and they free when the leases complete, are released, or
+    /// expire.
     ReservedCapacity { permanent: bool },
+    /// A new external participant would break the participant bound (live
+    /// participants, completed ones awaiting reports, and the records of
+    /// ended ones waiting for the archive already fill it) or the outcome
+    /// bound (the waiting outcomes and the outcomes the participants in the
+    /// root may still queue fill it): back-pressure. The candidate room may
+    /// have slots free. `archive_makes_room` when archive commits alone make
+    /// room; otherwise reports must settle or local leases end first.
+    ParticipantBound { archive_makes_room: bool },
     /// The result would pass another limit of the root, such as its state
     /// byte cap.
     RootLimit,
@@ -1320,6 +1345,16 @@ impl RoomShortage {
                 Self::ArchiveBacklog => "resource terminal archive backpressure is active",
                 Self::ReservedCapacity { .. } => {
                     "resource hot capacity is reserved for admitted terminal work"
+                }
+                Self::ParticipantBound {
+                    archive_makes_room: true,
+                } => {
+                    "resource external participants and their records waiting for the archive fill the participant or outcome bound; archive commits make room"
+                }
+                Self::ParticipantBound {
+                    archive_makes_room: false,
+                } => {
+                    "resource external participants fill the participant or outcome bound; reports must settle or local leases end before archive commits make room"
                 }
                 Self::RootLimit => "resource operation result exceeds a limit of the root",
             }
@@ -1417,6 +1452,7 @@ impl ResourceState {
             dirty_demands: BTreeSet::new(),
             active_transfers: BTreeSet::new(),
             terminal_archive_candidates: BTreeMap::new(),
+            terminal_archive_waiting: BTreeMap::new(),
             archive_head,
             archive_retention_handles: BTreeMap::new(),
             archive_maintenance_receipts: BTreeMap::new(),
@@ -1752,7 +1788,8 @@ impl ResourceState {
     /// published, or it is given up because the grant has no observation
     /// head to report from or its holder cannot receive knowledge. When it
     /// was the completion's last reserved report, the completed participant
-    /// becomes an archive candidate.
+    /// joins the archive queue, to become an archive candidate when room
+    /// allows.
     pub(crate) fn release_completion_report(
         &mut self,
         acquisition: &CompletionLeaseAcquisitionId,
@@ -1773,12 +1810,29 @@ impl ResourceState {
         Ok(())
     }
 
+    /// Makes the terminal participant of `acquisition`, whose reports have
+    /// settled (or which reserved none), ready for the archive: it takes its
+    /// terminal sequence now, in the order participants end, and waits in
+    /// [`ResourceState::terminal_archive_waiting`] until
+    /// [`Self::promote_waiting_terminal_records`] makes it a hot archive
+    /// candidate under that sequence. Nothing here waits for room, so the
+    /// operation that ended the participant settles on time. A participant
+    /// awaiting a report, or no longer in the root, is left as it is.
+    ///
+    /// Callers mark a participant only in the step that ends it (the
+    /// participant was in `grants` before the step: a release, a rejected
+    /// prepare, an expiry, a completion, or a resource `Consume` that
+    /// completes it), or when its last report settles, so it is never a
+    /// candidate or waiting already: nothing here scans the candidates or
+    /// the queue. A second mark would queue the record twice, which
+    /// validation refuses. A step on a participant that had ended before
+    /// (a `CompleteExternalParticipant` after a resource `Consume` completed
+    /// it under the same key, a late release) is an applied no-op or a
+    /// refusal and marks nothing.
     pub(crate) fn mark_external_participant_archive_ready(
         &mut self,
         acquisition: &CompletionLeaseAcquisitionId,
     ) -> Result<(), ResourceError> {
-        let key =
-            crate::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition.clone());
         if self
             .completion_report_reservations
             .contains_key(acquisition)
@@ -1786,15 +1840,282 @@ impl ResourceState {
                 .external_completion_participants
                 .terminal_grants
                 .contains_key(acquisition)
-            || self.hot_candidate_attached(&key)
         {
             return Ok(());
         }
+        let key =
+            crate::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition.clone());
         let terminal_sequence = self.next_sequence()?;
-        self.add_hot_candidate(terminal_sequence, key)?;
-        // Its coordinator source moves from the live root's declaration to
-        // its bucket's.
-        self.refresh_continuation();
+        self.terminal_archive_waiting.insert(terminal_sequence, key);
+        Ok(())
+    }
+
+    /// Makes waiting terminal records hot archive candidates, oldest first
+    /// (lowest terminal sequence), each under the sequence it took when it
+    /// ended, while one fits: the hot candidates, this record, and the room
+    /// admitted local leases reserve
+    /// ([`Self::reserved_terminal_archive_slots`]) stay within
+    /// `max_archive_candidates`, and, for a waiting outcome, the hot outcomes,
+    /// it, and the reserved hot outcome slots within `max_operation_outcomes`.
+    /// It stops at the first record that does not fit, so the queue keeps
+    /// its order. Returns how many it promoted.
+    ///
+    /// The resource state runs it after every applied operation it measures,
+    /// after a production output batch, after the report system settles
+    /// reports, at the end of an expiry tick, and after an archive commit
+    /// applies: the points where room can free.
+    ///
+    /// Promotion fills the room up to the reservation line, so while records
+    /// wait no ordinary slot is free: every operation that needs one is
+    /// skipped (or, when a plugin scheduled it, deferred) as an archive
+    /// backlog until the queue drains. That covers a new external
+    /// participant's grant, an observation head, and a late step of a
+    /// participant whose record is already a hot candidate, but no step of
+    /// a participant that is live or whose record is still in the live root,
+    /// which needs no room.
+    pub(crate) fn promote_waiting_terminal_records(&mut self) -> Result<usize, ResourceError> {
+        if self.terminal_archive_waiting.is_empty() {
+            return Ok(0);
+        }
+        let reserved_candidates = self.reserved_terminal_archive_slots()?;
+        let reserved_outcomes = self.reserved_hot_outcome_slots()?;
+        let mut promoted = 0_usize;
+        while let Some((&sequence, key)) = self.terminal_archive_waiting.first_key_value() {
+            let candidate_fits = self
+                .hot_terminal_records()
+                .checked_add(1)
+                .and_then(|total| total.checked_add(reserved_candidates))
+                .is_some_and(|total| total <= self.limits.max_archive_candidates);
+            let outcome_fits = !matches!(key, crate::ResourceTerminalRecordKeyV1::Outcome(_))
+                || self
+                    .hot_operation_outcomes()
+                    .checked_add(1)
+                    .and_then(|total| total.checked_add(reserved_outcomes))
+                    .is_some_and(|total| total <= self.limits.max_operation_outcomes);
+            if !candidate_fits || !outcome_fits {
+                break;
+            }
+            let key = key.clone();
+            self.terminal_archive_waiting.remove(&sequence);
+            self.add_hot_candidate(sequence, key)?;
+            promoted += 1;
+        }
+        if promoted > 0 {
+            // A promoted participant's coordinator source, and a promoted
+            // outcome's exact evidence, move from the live root's declaration
+            // to its bucket's.
+            self.refresh_continuation();
+        }
+        Ok(promoted)
+    }
+
+    /// The waiting terminal records by kind: (ended participants, outcomes).
+    pub(crate) fn waiting_terminal_record_counts(&self) -> (usize, usize) {
+        self.terminal_archive_waiting
+            .values()
+            .fold((0, 0), |(participants, outcomes), key| match key {
+                crate::ResourceTerminalRecordKeyV1::Outcome(_) => (participants, outcomes + 1),
+                _ => (participants + 1, outcomes),
+            })
+    }
+
+    /// Whether a new external participant grant must wait (back-pressure).
+    ///
+    /// Back-pressure applies at entry only: a grant is the one participant
+    /// step measured, and once granted no step of the participant waits for
+    /// room. Two rules bound what participants leave in the live root, and a
+    /// new participant counts toward both:
+    ///
+    /// - participants: live ones, completed ones awaiting their reports, and
+    ///   waiting participant records stay within
+    ///   [`crate::MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL`];
+    /// - outcomes: the waiting outcomes, and
+    ///   [`crate::MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT`] for each
+    ///   participant the live root holds (live, completed and awaiting its
+    ///   reports, or waiting in the queue), stay within
+    ///   [`crate::MAX_WAITING_RESOURCE_OUTCOMES`]. Only those participants'
+    ///   steps queue outcomes: a late step of a participant whose record is
+    ///   already a hot archive candidate is ordinary work, measured for room
+    ///   (`is_granted_participant_step`). Each participant queues
+    ///   that many at most over its life, and a grant fits only when nothing
+    ///   waits (while records wait, promotion keeps every ordinary slot
+    ///   full), so the waiting outcomes never pass the outcome bound. Hot
+    ///   participants are not counted: the live root holds them detached,
+    ///   and counting them would make the live root and the whole root
+    ///   decide a grant differently.
+    ///
+    /// A grant that would break either rule waits, so a host that never
+    /// archives stops getting new participants while every step of the
+    /// granted ones still settles on time. `None` when the grant fits, or
+    /// when the book's own live bound refuses it as a recorded
+    /// `limit_exceeded`. Otherwise [`RoomShortage::ParticipantBound`], and
+    /// `archive_makes_room` says whether archive commits alone make room:
+    /// they archive the hot participants and drain the queue, which leaves
+    /// live participants and completed ones awaiting reports, and the grant
+    /// must fit beside those. When the waiting records cannot be promoted
+    /// because local leases reserve `max_archive_candidates - 1` slots or
+    /// more (or every hot outcome slot), or when the reports of completed
+    /// participants fill the bound, only those leases ending or those
+    /// reports settling makes room.
+    fn participant_backlog_shortage(&self) -> Result<Option<RoomShortage>, ResourceError> {
+        let bound = crate::MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL;
+        let participants = &self.external_completion_participants;
+        let live = participants.grants.len();
+        if live >= bound {
+            return Ok(None);
+        }
+        let awaiting = participants
+            .terminal_grants
+            .keys()
+            .filter(|acquisition| {
+                self.completion_report_reservations
+                    .contains_key(*acquisition)
+            })
+            .count();
+        let (waiting_participants, waiting_outcomes) = self.waiting_terminal_record_counts();
+        let participants_full = live
+            .saturating_add(awaiting)
+            .saturating_add(waiting_participants)
+            >= bound;
+        // Only what the live root holds counts, so the live root and the
+        // whole root (hot participants attached) decide a grant alike.
+        let outcomes_full = live
+            .saturating_add(awaiting)
+            .saturating_add(waiting_participants)
+            .saturating_add(1)
+            .saturating_mul(crate::MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT)
+            .saturating_add(waiting_outcomes)
+            > crate::MAX_WAITING_RESOURCE_OUTCOMES;
+        if !participants_full && !outcomes_full {
+            return Ok(None);
+        }
+        // After commits of every hot candidate, a commit's receipt is the
+        // one hot candidate and no operation outcome is hot.
+        let promotes = self.terminal_archive_waiting.is_empty()
+            || (self
+                .reserved_terminal_archive_slots()?
+                .checked_add(2)
+                .is_some_and(|total| total <= self.limits.max_archive_candidates)
+                && (waiting_outcomes == 0
+                    || self
+                        .reserved_hot_outcome_slots()?
+                        .checked_add(1)
+                        .is_some_and(|total| total <= self.limits.max_operation_outcomes)));
+        let archive_makes_room = promotes && live.saturating_add(awaiting) < bound;
+        Ok(Some(RoomShortage::ParticipantBound { archive_makes_room }))
+    }
+
+    /// The archive queue:
+    ///
+    /// - it holds at most [`crate::MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL`]
+    ///   participant records and [`crate::MAX_WAITING_RESOURCE_OUTCOMES`]
+    ///   outcomes, so its length is checked against their sum before
+    ///   anything walks it;
+    /// - a waiting record is an ended external participant or an outcome,
+    ///   held in the root and not also an archive candidate, under a terminal
+    ///   sequence the root has issued and no candidate takes, at most once;
+    ///   a waiting participant awaits no report;
+    /// - a waiting outcome waits under its own sequence and is the outcome
+    ///   of an external participant step (a prepare, consume, completion,
+    ///   release, or expiry): applied and naming a participant, or refused.
+    ///   No order between an outcome and a participant's record is required:
+    ///   an ending marks its participants before its outcome, while a
+    ///   completion that reserves reports queues its outcome first and its
+    ///   participant's record when the reports settle, and a late step
+    ///   queues its outcome after its participant's record;
+    /// - every terminal participant the root holds is exactly one of:
+    ///   awaiting its reports, a hot archive candidate, or waiting;
+    /// - live participants, completed ones awaiting reports, and waiting
+    ///   participants stay within
+    ///   [`crate::MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL`], and waiting
+    ///   outcomes within [`crate::MAX_WAITING_RESOURCE_OUTCOMES`].
+    ///
+    /// A valid run never breaks a bound: back-pressure holds new
+    /// participants back first. A root that does is refused as an invalid
+    /// definition, which fails its boundary, never as a limit an operation
+    /// would be skipped for.
+    fn validate_terminal_archive_waiting(&self) -> Result<(), ResourceError> {
+        use crate::ResourceTerminalRecordKeyV1 as Key;
+        let invalid = |message: &str| Err(ResourceError::InvalidDefinition(message.to_owned()));
+        let bound = crate::MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL;
+        if self.terminal_archive_waiting.len()
+            > bound.saturating_add(crate::MAX_WAITING_RESOURCE_OUTCOMES)
+        {
+            return invalid(
+                "resource terminal records waiting for the archive exceed the participant and outcome bounds",
+            );
+        }
+        let participants = &self.external_completion_participants;
+        let candidates: BTreeSet<&Key> = self.terminal_archive_candidates.values().collect();
+        let mut waiting = BTreeMap::new();
+        for (sequence, key) in &self.terminal_archive_waiting {
+            if *sequence >= self.next_admitted_sequence
+                || self.terminal_archive_candidates.contains_key(sequence)
+                || candidates.contains(key)
+                || waiting.insert(key, *sequence).is_some()
+            {
+                return invalid(
+                    "a waiting resource terminal record repeats, is also an archive candidate, or takes a sequence that is not its own",
+                );
+            }
+            let held = match key {
+                Key::Outcome(id) => self.outcomes.get(id).is_some_and(|outcome| {
+                    outcome.sequence == *sequence
+                        && outcome.kind == ResourceOperationKind::CompletionLease
+                        && is_participant_step_operation_key(&outcome.operation_key)
+                        && match outcome.status {
+                            ResourceOperationStatus::Applied => {
+                                matches!(outcome.result_ref, Some(ResourceRecordRefV1::Lease(_)))
+                            }
+                            ResourceOperationStatus::Rejected => true,
+                            ResourceOperationStatus::Duplicate => false,
+                        }
+                }),
+                Key::ExternalCompletionParticipant(acquisition) => {
+                    participants.terminal_grants.contains_key(acquisition)
+                        && !self
+                            .completion_report_reservations
+                            .contains_key(acquisition)
+                }
+                _ => false,
+            };
+            if !held {
+                return invalid(
+                    "a waiting resource terminal record is not an ended external participant, or the outcome of an external participant step, that the root holds",
+                );
+            }
+        }
+        let mut awaiting = 0_usize;
+        for acquisition in participants.terminal_grants.keys() {
+            let key = Key::ExternalCompletionParticipant(acquisition.clone());
+            let reports = self
+                .completion_report_reservations
+                .contains_key(acquisition);
+            awaiting += usize::from(reports);
+            if usize::from(reports)
+                + usize::from(candidates.contains(&key))
+                + usize::from(waiting.contains_key(&key))
+                != 1
+            {
+                return invalid(
+                    "a terminal external completion participant is not exactly one of awaiting its reports, an archive candidate, or waiting for archive room",
+                );
+            }
+        }
+        let (waiting_participants, waiting_outcomes) = self.waiting_terminal_record_counts();
+        let live = participants.grants.len();
+        if live
+            .saturating_add(awaiting)
+            .saturating_add(waiting_participants)
+            > bound
+        {
+            return invalid(
+                "live external completion participants, completed ones awaiting reports, and waiting participant records exceed the participant bound",
+            );
+        }
+        if waiting_outcomes > crate::MAX_WAITING_RESOURCE_OUTCOMES {
+            return invalid("waiting resource outcomes exceed the outcome bound");
+        }
         Ok(())
     }
 
@@ -2408,6 +2729,9 @@ impl ResourceState {
         {
             return Ok(OutputBatchSettlement::NoRoom(shortage));
         }
+        // As after a single operation: waiting terminal records take the
+        // room that is free once the batch's own room was measured.
+        candidate.promote_waiting_terminal_records()?;
         match candidate.validate_within(self.limits.operation_state_bytes()) {
             Ok(()) => {}
             Err(ResourceError::LimitExceeded(_)) => {
@@ -2533,9 +2857,26 @@ impl ResourceState {
                 "resource operation key was reused with a different request".to_owned(),
             ));
         }
+        // Back-pressure: a new external participant waits while
+        // live participants and the terminal records still to archive fill
+        // the participant bound. Nothing is recorded, so the sender resends
+        // the same grant once an archive commit has made room.
+        if let ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::GrantExternalParticipant(grant),
+        ) = request
+            && self
+                .external_completion_participants
+                .participant(&grant.acquisition)
+                .is_none()
+            && let Some(shortage) = self.participant_backlog_shortage()?
+        {
+            return Ok(OperationSettlement::NoRoom(shortage));
+        }
         let terminal_work_is_reserved = self.terminal_work_is_reserved(request);
+        let granted_participant_step = self.is_granted_participant_step(request);
         let hot_candidates = self.hot_terminal_records();
         let hot_outcomes = self.hot_operation_outcomes();
+        let live_participants = self.external_completion_participants.grants.len();
         // The root as it was. An applied operation keeps it to take the
         // whole operation back; a rejection restores it at once and is taken
         // back from its recorded position instead.
@@ -2554,7 +2895,33 @@ impl ResourceState {
         } else {
             self.retire_finished_leases();
         }
+        // Back-pressure applies at entry only: once a participant is granted,
+        // none of its steps waits for archive room. A step of a participant
+        // the live root holds (live, awaiting its reports, or waiting in the
+        // queue: its prepare, consume, completion, or release, applied or
+        // refused, late or a no-op), and an expiry that ends live
+        // participants, adds no terminal record but its own outcome and the
+        // records of the participants it ends, all of which wait for room in
+        // `terminal_archive_waiting`: it is never skipped or deferred for
+        // candidate or hot-outcome room. Only the byte cap can hold it back.
+        // A resource `Consume` that completes a participant is not among
+        // them: it also adds a consumption, a fulfillment, and possibly a
+        // demand closure as hot candidates, which only room can hold, so it
+        // is measured as ordinary work. So is a late step of a participant
+        // whose record is already a hot candidate: a no-op or a refusal,
+        // which loses nothing by waiting, and which the outcome bound does
+        // not count.
+        let queues_outcome = granted_participant_step
+            || (applied.is_ok()
+                && matches!(
+                    request,
+                    ResourceOperationRequestV1::Completion(
+                        ResourceCompletionOperationV1::ExpireExternalParticipants(_)
+                    )
+                )
+                && self.external_completion_participants.grants.len() < live_participants);
         if measure
+            && !queues_outcome
             && let Some(shortage) =
                 self.room_shortage(terminal_work_is_reserved, hot_candidates, hot_outcomes, 1)?
         {
@@ -2614,10 +2981,16 @@ impl ResourceState {
         };
         outcome.semantic_digest =
             canonical_digest("canwu.resource.operation-outcome.v1", &outcome)?;
-        self.add_hot_candidate(
-            outcome.sequence,
-            crate::ResourceTerminalRecordKeyV1::Outcome(outcome.operation_key.clone()),
-        )?;
+        let outcome_key =
+            crate::ResourceTerminalRecordKeyV1::Outcome(outcome.operation_key.clone());
+        if queues_outcome {
+            // It waits behind every older waiting record, the participants
+            // it ended included, which took their sequences first.
+            self.terminal_archive_waiting
+                .insert(outcome.sequence, outcome_key);
+        } else {
+            self.add_hot_candidate(outcome.sequence, outcome_key)?;
+        }
         self.outcomes
             .insert(outcome.operation_key.clone(), outcome.clone());
         if status == ResourceOperationStatus::Applied
@@ -2629,6 +3002,15 @@ impl ResourceState {
         {
             self.report_dirty_grants
                 .extend(self.report_grants.keys().cloned());
+        }
+        // Room may have freed (a lease ended), and the records this
+        // operation queued wait for it: the oldest waiting records take what
+        // is free, after this operation's own room was measured. A refused
+        // participant step frees nothing but queued its outcome, which takes
+        // a free slot at once when no older record waits. A batch leg leaves
+        // it to its batch.
+        if measure && (status == ResourceOperationStatus::Applied || queues_outcome) {
+            self.promote_waiting_terminal_records()?;
         }
         self.refresh_continuation();
         if !measure {
@@ -2657,11 +3039,23 @@ impl ResourceState {
 
     /// Takes back a rejection recorded on a root that was otherwise left as
     /// it was: its outcome, its archive candidate, and the counters
-    /// recording it advanced. A rejection changes nothing else.
+    /// recording it advanced. A rejection changes nothing else, except that
+    /// a refused participant step whose outcome queued may have promoted
+    /// older waiting records after it settled; those promotions stay, as
+    /// they are what the next promotion would make anyway, and the live root
+    /// and the whole root make the same ones.
     fn take_back_rejection(&mut self, recorded: RecordedRejection) -> Result<(), ResourceError> {
-        self.drop_hot_candidate(&crate::ResourceTerminalRecordKeyV1::Outcome(
-            recorded.operation_key.clone(),
-        ))?;
+        // The refused step of a granted participant queued its outcome
+        // instead of making it a candidate.
+        if self
+            .terminal_archive_waiting
+            .remove(&recorded.sequence)
+            .is_none()
+        {
+            self.drop_hot_candidate(&crate::ResourceTerminalRecordKeyV1::Outcome(
+                recorded.operation_key.clone(),
+            ))?;
+        }
         self.outcomes.remove(&recorded.operation_key);
         self.terminal_archive_candidates.remove(&recorded.sequence);
         self.state_revision = recorded.state_revision;
@@ -2675,10 +3069,12 @@ impl ResourceState {
     /// `hot_outcomes` are the counts before the work.
     ///
     /// Each outcome takes one archive candidate slot and one hot outcome slot.
-    /// Work certified by an admitted lease (`reserved_work`) draws on the
-    /// room that lease reserved, so it must fit only beside the reports that
-    /// wait to become archive candidates. Any other work must also leave
-    /// every reservation of admitted leases and participants free.
+    /// Work certified by an admitted local lease (`reserved_work`) draws on
+    /// the room that lease reserved, so it must fit only within the budgets.
+    /// Any other work must also leave free the room admitted local leases
+    /// reserve, the only room anything reserves. The steps of a granted
+    /// external participant are never measured here: their records wait in
+    /// the archive queue instead.
     ///
     /// A shortage is [`RoomShortage::ArchiveBacklog`] when an archive commit
     /// of every hot candidate would make room: such a commit archives every
@@ -2702,7 +3098,7 @@ impl ResourceState {
             .checked_add(pending_records)
             .ok_or(ResourceError::Overflow)?;
         let (reserved_candidates, reserved_outcomes) = if reserved_work {
-            (self.pending_external_participant_archive_slots()?, 0)
+            (0, 0)
         } else {
             (
                 self.reserved_terminal_archive_slots()?,
@@ -3128,28 +3524,45 @@ impl ResourceState {
                 })
             }
             ResourceCompletionOperationV1::PrepareExternalParticipant(request) => {
-                let targets = self
+                // A late prepare of a participant that ended without
+                // completing is refused by `prepare` as a version conflict,
+                // as in 0.27.0, when the participant stayed in `grants`
+                // (E-50). It skips the target check, so the refusal does not
+                // depend on whether the participant's targets still attach:
+                // the live root and the whole root record the same one.
+                let ended = self
                     .external_completion_participants
-                    .grants
-                    .get(&request.acquisition)
-                    .ok_or_else(|| {
-                        ResourceError::NotFound(
-                            "external participant grant is unavailable".to_owned(),
-                        )
-                    })?
-                    .grant
-                    .target_versions
-                    .clone();
-                let participant = if self.validate_completion_locked_targets(&targets).is_ok() {
+                    .ended_without_completion(&request.acquisition)
+                    .is_some();
+                let prepares = ended || {
+                    let targets = self
+                        .external_completion_participants
+                        .grants
+                        .get(&request.acquisition)
+                        .ok_or_else(|| {
+                            ResourceError::NotFound(
+                                "external participant grant is unavailable".to_owned(),
+                            )
+                        })?
+                        .grant
+                        .target_versions
+                        .clone();
+                    self.validate_completion_locked_targets(&targets).is_ok()
+                };
+                let participant = if prepares {
                     self.external_completion_participants
                         .prepare(request.clone())?
                 } else {
+                    // Only a live participant reaches here (its targets were
+                    // read from `grants`), so this step ends it.
                     let participant = self
                         .external_completion_participants
                         .reject_prepare(request, "prepare_exact_target_mismatch")?;
                     self.completion_report_reservations
                         .remove(&request.acquisition);
                     self.completion_report_ready.remove(&request.acquisition);
+                    // The rejected participant leaves for the archive (E-50).
+                    self.mark_external_participant_archive_ready(&request.acquisition)?;
                     participant
                 };
                 Ok(AppliedOperation {
@@ -3171,17 +3584,28 @@ impl ResourceState {
                 })
             }
             ResourceCompletionOperationV1::CompleteExternalParticipant(request) => {
+                let was_live = self
+                    .external_completion_participants
+                    .grants
+                    .contains_key(&request.acquisition);
                 self.external_completion_participants.complete(request)?;
-                if let Some(grants) = self
-                    .completion_report_reservations
-                    .get(&request.acquisition)
-                    .cloned()
-                {
-                    self.completion_report_ready
-                        .insert(request.acquisition.clone(), self.state_revision.next()?);
-                    self.report_dirty_grants.extend(grants);
-                } else {
-                    self.mark_external_participant_archive_ready(&request.acquisition)?;
+                // A participant completed before under the same key (by this
+                // step, or by a resource `Consume` that named that key) is an
+                // applied no-op: its record is awaiting its reports, waiting,
+                // a candidate, or archived already, and nothing is marked or
+                // moved again; its reports' head requirement stays.
+                if was_live {
+                    if let Some(grants) = self
+                        .completion_report_reservations
+                        .get(&request.acquisition)
+                        .cloned()
+                    {
+                        self.completion_report_ready
+                            .insert(request.acquisition.clone(), self.state_revision.next()?);
+                        self.report_dirty_grants.extend(grants);
+                    } else {
+                        self.mark_external_participant_archive_ready(&request.acquisition)?;
+                    }
                 }
                 Ok(AppliedOperation {
                     quantity: 0,
@@ -3191,11 +3615,22 @@ impl ResourceState {
                 })
             }
             ResourceCompletionOperationV1::ReleaseExternalParticipant(request) => {
+                let was_live = self
+                    .external_completion_participants
+                    .grants
+                    .contains_key(&request.acquisition);
                 let participant = self
                     .external_completion_participants
                     .release(request.clone())?;
-                self.completion_report_reservations
-                    .remove(&request.acquisition);
+                // The released participant leaves for the archive. A
+                // participant that had ended before is waiting, a candidate,
+                // or archived already, and its release changes nothing.
+                if was_live {
+                    self.completion_report_reservations
+                        .remove(&request.acquisition);
+                    self.completion_report_ready.remove(&request.acquisition);
+                    self.mark_external_participant_archive_ready(&request.acquisition)?;
+                }
                 Ok(AppliedOperation {
                     quantity: participant.grant.reserved_units,
                     remainder: 0,
@@ -3204,10 +3639,13 @@ impl ResourceState {
                 })
             }
             ResourceCompletionOperationV1::ExpireExternalParticipants(request) => {
+                // `expire` returns only the live participants it ended.
                 let expired = self.external_completion_participants.expire(request)?;
                 for acquisition in &expired {
                     self.completion_report_reservations.remove(acquisition);
                     self.completion_report_ready.remove(acquisition);
+                    // The expired participant leaves for the archive (E-50).
+                    self.mark_external_participant_archive_ready(acquisition)?;
                 }
                 Ok(AppliedOperation {
                     quantity: u64::try_from(expired.len()).map_err(|_| ResourceError::Overflow)?,
@@ -3755,8 +4193,8 @@ impl ResourceState {
         )?;
         let external_participant = self
             .external_completion_participants
-            .grants
-            .contains_key(&request.completion_certificate.acquisition);
+            .live_or_ended(&request.completion_certificate.acquisition)
+            .is_some();
         let (acquisition, grant) = if external_participant {
             self.validate_consumed_external_completion_certificate(
                 &request.completion_certificate,
@@ -3789,18 +4227,31 @@ impl ResourceState {
             },
         )?;
         if external_participant {
+            let was_live = self
+                .external_completion_participants
+                .grants
+                .contains_key(&acquisition);
             self.external_completion_participants.complete(
                 &crate::CompleteExternalCompletionParticipantGrantV1 {
                     acquisition: acquisition.clone(),
                     operation_key: request.operation_key.clone(),
                 },
             )?;
-            if self
-                .completion_report_reservations
-                .contains_key(&acquisition)
-            {
-                self.completion_report_ready
-                    .insert(acquisition, self.state_revision.next()?);
+            // Only the step that completes the participant marks it: one
+            // completed before under this key moves nothing again.
+            if was_live {
+                if self
+                    .completion_report_reservations
+                    .contains_key(&acquisition)
+                {
+                    self.completion_report_ready
+                        .insert(acquisition, self.state_revision.next()?);
+                } else {
+                    // No report to wait for: it waits only for archive room,
+                    // as a participant completed by
+                    // `CompleteExternalParticipant`.
+                    self.mark_external_participant_archive_ready(&acquisition)?;
+                }
             }
         } else {
             self.completion_leases
@@ -5412,8 +5863,8 @@ impl ResourceState {
         let external_participant = matches!(request.source, ResourceCreditSourceV1::Production(_))
             && self
                 .external_completion_participants
-                .grants
-                .contains_key(&request.completion_certificate.acquisition);
+                .live_or_ended(&request.completion_certificate.acquisition)
+                .is_some();
         let (acquisition, grant) = if external_participant {
             // The coordinator's lease locked its runtime record before the
             // execution existed. The credit cites a later exact version of the
@@ -5944,44 +6395,28 @@ impl ResourceState {
         Ok(())
     }
 
+    /// The archive candidate slots reserved: those of admitted local leases,
+    /// their recipe receipts, and nothing else. An external participant
+    /// reserves none, live or ended: the steps of a granted participant
+    /// never wait for room, and the records they leave, a completed
+    /// participant's once its reports settle, wait in
+    /// `terminal_archive_waiting` when the room is full. The participant and
+    /// outcome bounds hold back new participants instead
+    /// (`participant_backlog_shortage`).
     fn reserved_terminal_archive_slots(&self) -> Result<usize, ResourceError> {
-        let local = self
-            .completion_leases
-            .acquisitions
-            .values()
-            .filter(|acquisition| {
-                !matches!(
-                    acquisition.state,
-                    crate::CompletionLeaseAcquisitionStateV1::Released
-                        | crate::CompletionLeaseAcquisitionStateV1::Expired
-                )
-            })
-            .try_fold(0_usize, |total, acquisition| {
-                total
-                    .checked_add(usize::from(acquisition.recipe.receipts))
-                    .ok_or(ResourceError::Overflow)
-            })?;
-        local
-            .checked_add(self.pending_external_participant_archive_slots()?)
-            .ok_or(ResourceError::Overflow)
+        self.local_lease_reserved_receipts()
     }
 
-    fn pending_external_participant_archive_slots(&self) -> Result<usize, ResourceError> {
-        self.completion_report_ready
-            .keys()
-            .filter(|acquisition| {
-                self.external_completion_participants
-                    .terminal_grants
-                    .contains_key(*acquisition)
-            })
-            .try_fold(0_usize, |total, _| {
-                total.checked_add(1).ok_or(ResourceError::Overflow)
-            })
-    }
-
+    /// The hot outcome slots reserved: those of admitted local leases, their
+    /// recipe receipts. An external participant reserves none.
     fn reserved_hot_outcome_slots(&self) -> Result<usize, ResourceError> {
-        let local = self
-            .completion_leases
+        self.local_lease_reserved_receipts()
+    }
+
+    /// The recipe receipts of the admitted local leases that have not
+    /// finished.
+    fn local_lease_reserved_receipts(&self) -> Result<usize, ResourceError> {
+        self.completion_leases
             .acquisitions
             .values()
             .filter(|acquisition| {
@@ -5994,23 +6429,6 @@ impl ResourceState {
             .try_fold(0_usize, |total, acquisition| {
                 total
                     .checked_add(usize::from(acquisition.recipe.receipts))
-                    .ok_or(ResourceError::Overflow)
-            })?;
-        self.external_completion_participants
-            .grants
-            .values()
-            .filter(|participant| {
-                !matches!(
-                    participant.grant.state,
-                    CompletionGrantStateV1::Completed
-                        | CompletionGrantStateV1::Released
-                        | CompletionGrantStateV1::Rejected
-                        | CompletionGrantStateV1::Expired
-                )
-            })
-            .try_fold(local, |total, participant| {
-                total
-                    .checked_add(usize::from(participant.recipe.receipts))
                     .ok_or(ResourceError::Overflow)
             })
     }
@@ -6025,7 +6443,80 @@ impl ResourceState {
             })
     }
 
+    /// Whether `request` is a later step of an external participant the live
+    /// root holds: its prepare, consume, completion, or release, while the
+    /// participant is live, or ended with its record still in the live root
+    /// (awaiting its reports, or waiting in the archive queue). Such a step
+    /// never waits for archive room, whatever it settles to
+    /// (`settle_operation_measured`). Each takes an operation key its
+    /// acquisition alone derives, so a participant queues at most one
+    /// outcome per step kind ([`crate::MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT`]).
+    ///
+    /// A grant is measured, and so is a step naming a participant whose
+    /// record is already a hot archive candidate, archived, or never
+    /// granted: ordinary work, which waits for room like any other. Such a
+    /// late step is a no-op or a refusal, so deferring or skipping it loses
+    /// nothing, and the outcome bound need not count hot participants, which
+    /// the live root holds detached
+    /// ([`Self::participant_backlog_shortage`]).
+    ///
+    /// A hot participant is told from a waiting one by a walk of the archive
+    /// queue (at most the participant and outcome bounds, and empty while
+    /// the room is free), only for a step naming an ended participant that
+    /// awaits no report.
+    fn is_granted_participant_step(&self, request: &ResourceOperationRequestV1) -> bool {
+        let ResourceOperationRequestV1::Completion(operation) = request else {
+            return false;
+        };
+        let acquisition = match operation {
+            ResourceCompletionOperationV1::PrepareExternalParticipant(request) => {
+                &request.acquisition
+            }
+            ResourceCompletionOperationV1::ConsumeExternalParticipant(request) => {
+                &request.certificate.acquisition
+            }
+            ResourceCompletionOperationV1::CompleteExternalParticipant(request) => {
+                &request.acquisition
+            }
+            ResourceCompletionOperationV1::ReleaseExternalParticipant(request) => {
+                &request.acquisition
+            }
+            _ => return false,
+        };
+        if !operation.has_canonical_operation_key() {
+            return false;
+        }
+        let participants = &self.external_completion_participants;
+        if participants.grants.contains_key(acquisition) {
+            return true;
+        }
+        if !participants.terminal_grants.contains_key(acquisition) {
+            return false;
+        }
+        if self
+            .completion_report_reservations
+            .contains_key(acquisition)
+        {
+            return true;
+        }
+        // Ended and awaiting no report: exactly one of waiting or a hot
+        // candidate.
+        self.terminal_archive_waiting.values().any(|key| {
+            matches!(
+                key,
+                crate::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(waiting)
+                    if waiting == acquisition
+            )
+        })
+    }
+
     fn terminal_work_is_reserved(&self, request: &ResourceOperationRequestV1) -> bool {
+        // Only work an admitted local lease certifies is reserved. An
+        // external participant reserves no room, so none of its steps is
+        // reserved work: the steps of a granted participant are never
+        // measured (`settle_operation_measured`), and work its certificate
+        // covers, a credit or a resource `Consume`, is measured as ordinary
+        // work and must leave the room of local leases free.
         match request {
             ResourceOperationRequestV1::Consume(request) => {
                 self.completion_leases
@@ -6045,14 +6536,6 @@ impl ResourceState {
                 self.completion_leases
                     .certificate(&request.completion_certificate.acquisition)
                     == Some(&request.completion_certificate)
-                    || self
-                        .external_completion_participants
-                        .participant(&request.completion_certificate.acquisition)
-                        .is_some_and(|participant| {
-                            participant.certificate.as_ref()
-                                == Some(&request.completion_certificate)
-                                && participant.grant.state == CompletionGrantStateV1::Consumed
-                        })
             }
             ResourceOperationRequestV1::ExternalOutflow(request) => {
                 self.completion_leases
@@ -6135,42 +6618,13 @@ impl ResourceState {
                 .acquisitions
                 .contains_key(&request.acquisition),
             ResourceOperationRequestV1::Completion(
-                ResourceCompletionOperationV1::GrantExternalParticipant(request),
-            ) => self
-                .external_completion_participants
-                .grants
-                .contains_key(&request.acquisition),
-            ResourceOperationRequestV1::Completion(
-                ResourceCompletionOperationV1::PrepareExternalParticipant(request),
-            ) => self
-                .external_completion_participants
-                .grants
-                .contains_key(&request.acquisition),
-            ResourceOperationRequestV1::Completion(
-                ResourceCompletionOperationV1::ConsumeExternalParticipant(request),
-            ) => self
-                .external_completion_participants
-                .grants
-                .contains_key(&request.certificate.acquisition),
-            ResourceOperationRequestV1::Completion(
-                ResourceCompletionOperationV1::CompleteExternalParticipant(request),
-            ) => self
-                .external_completion_participants
-                .grants
-                .contains_key(&request.acquisition),
-            ResourceOperationRequestV1::Completion(
-                ResourceCompletionOperationV1::ReleaseExternalParticipant(request),
-            ) => self
-                .external_completion_participants
-                .grants
-                .contains_key(&request.acquisition),
-            ResourceOperationRequestV1::Completion(
-                ResourceCompletionOperationV1::ExpireExternalParticipants(request),
-            ) => self
-                .external_completion_participants
-                .expiry_due
-                .range(..=request.current_boundary)
-                .any(|(_, grants)| !grants.is_empty()),
+                ResourceCompletionOperationV1::GrantExternalParticipant(_)
+                | ResourceCompletionOperationV1::PrepareExternalParticipant(_)
+                | ResourceCompletionOperationV1::ConsumeExternalParticipant(_)
+                | ResourceCompletionOperationV1::CompleteExternalParticipant(_)
+                | ResourceCompletionOperationV1::ReleaseExternalParticipant(_)
+                | ResourceCompletionOperationV1::ExpireExternalParticipants(_),
+            ) => false,
             ResourceOperationRequestV1::CreateAccount(_)
             | ResourceOperationRequestV1::SubmitDemand(_)
             | ResourceOperationRequestV1::AmendDemand(_)
@@ -6365,8 +6819,7 @@ impl ResourceState {
     ) -> Result<(CompletionLeaseAcquisitionId, CompletionCapacityGrantId), ResourceError> {
         let participant = self
             .external_completion_participants
-            .grants
-            .get(&certificate.acquisition)
+            .live_or_ended(&certificate.acquisition)
             .ok_or_else(|| {
                 ResourceError::NotFound(
                     "external completion participant grant is unavailable".to_owned(),
@@ -6614,8 +7067,7 @@ impl ResourceState {
             .map(|acquisition| &acquisition.holder)
             .or_else(|| {
                 self.external_completion_participants
-                    .grants
-                    .get(&certificate.acquisition)
+                    .live_or_ended(&certificate.acquisition)
                     .map(|participant| &participant.holder)
             });
         if lease_holder != Some(&record.grant.grantee) {
@@ -6798,8 +7250,7 @@ impl ResourceState {
     ) -> Result<DomainRecordVersionRef, ResourceError> {
         let participant = self
             .external_completion_participants
-            .grants
-            .get(acquisition)
+            .live_or_ended(acquisition)
             .ok_or_else(|| {
                 ResourceError::NotFound(
                     "external completion participant grant is unavailable".to_owned(),
@@ -7701,6 +8152,7 @@ impl ResourceState {
             }
         }
         self.validate_archive_maintenance_candidacy()?;
+        self.validate_terminal_archive_waiting()?;
         for (sequence, receipt) in &self.archive_maintenance_receipts {
             let mut detached = receipt.clone();
             let digest = std::mem::take(&mut detached.semantic_digest);

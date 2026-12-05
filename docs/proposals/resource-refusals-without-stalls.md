@@ -92,7 +92,7 @@ not an entity of the run failed its boundary when it settled.
 | `ReservedOperationKey` | `reserved_operation_key` | A request that is not a completion operation names a key under `resource:completion:`. | Nothing: use a key outside the prefix. |
 | `FailedSettlementChecks` | `failed_settlement_checks` | The packet does not decode, or does not pass the checks its ingress makes at settlement; the detail names the check. | A corrected packet, which may use the same key. |
 | `ArchiveBacklog` | `archive_backlog` | The result does not fit the archive-candidate or hot-outcome budget, and an archive commit of every hot candidate would make room. | The same request, sent again once a commit has applied. |
-| `ReservedCapacity` | `reserved_capacity` | The result does not fit even beside an empty backlog: the room is reserved by admitted completion leases or by finished participants whose reports wait, or the budget is smaller than the work. The detail says when no commit or release can make room: for work that does not fit even with an empty backlog and every reservation free. | The same request, once leases complete, are released, or expire, or once waiting reports publish and a commit clears them, or with a larger budget. An archive commit alone does not help. |
+| `ReservedCapacity` | `reserved_capacity` | The result does not fit even beside an empty backlog: the room is reserved by admitted completion leases, or the budget is smaller than the work. The detail says when no commit or release can make room: for work that does not fit even with an empty backlog and every reservation free. | The same request, once leases complete, are released, or expire, or with a larger budget (a new participant grant also once waiting reports settle, when completed participants fill the participant bound). An archive commit alone does not help. |
 | `RootLimit` | `root_limit` | The result passes another limit of the root, in practice the share of the state byte cap operations may use (see below). | The same request once the root is smaller, or a larger cap. |
 
 `ResourceIngressSkipReasonV1::is_capacity` is true for the last three.
@@ -279,11 +279,9 @@ or count its expiry from the wrong boundary.
 
 Whether the wait is worthwhile follows from the shortage. An archive backlog
 waits until an archive commit makes room, room reserved by leases until they
-complete, are released, or expire, and room held for finished participants
-whose reports wait until the reports publish and a commit clears them; a
-production output batch meets that last shortage when many completions wait
-on delayed reports at once, and skipping it would leave its execution
-pending for good. A permanent `ReservedCapacity` is
+complete, are released, or expire. A completed participant whose reports
+wait holds no room (E-50 fix round 6), so a production output batch beside
+many delayed reports waits only for the archive. A permanent `ReservedCapacity` is
 skipped at once: waiting cannot make room. A `RootLimit`, in practice the
 operations' share of the byte cap, may pass or may not, so the work waits until its delay has reached
 the cap of 1,024 minutes (eleven deferrals, about 34 hours in all) and is

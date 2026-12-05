@@ -1004,16 +1004,17 @@ fn external_participant(
     certificate
 }
 
-/// Completes in `state` a second external participant of the production
-/// plugin whose holder's one report must publish before the participant's
-/// record can become an archive candidate, and schedules that report to
-/// publish at minute `publish_at`. Until then the participant holds one
-/// candidate slot that no archive commit frees.
-fn complete_participant_with_waiting_report(state: &mut ResourceState, publish_at: i64) {
-    let report = ResourceReportGrantId::new("fixture:report:waiting").expect("report grant");
+/// The custodian's one report grant, which the completions of reporting
+/// participants reserve.
+fn waiting_report_grant() -> ResourceReportGrantId {
+    ResourceReportGrantId::new("fixture:report:waiting").expect("report grant")
+}
+
+/// Installs [`waiting_report_grant`] in `state`, with no observation head.
+fn install_waiting_report_grant(state: &mut ResourceState) {
     state
         .install_report_grant(ResourceReportGrantV1 {
-            id: report.clone(),
+            id: waiting_report_grant(),
             holder: holder(),
             scope: ResourceScopeId::new("fixture:scope:market").expect("scope"),
             accounts: BTreeSet::new(),
@@ -1024,65 +1025,108 @@ fn complete_participant_with_waiting_report(state: &mut ResourceState, publish_a
             delay_minutes: 0,
         })
         .expect("report grant");
-    let head = |revision: ResourceRevision, provider_state_revision: ResourceRevision| {
-        ResourceObservationHeadV1 {
-            id: ResourceObservationHeadId::new("fixture:observation:waiting").expect("head"),
-            revision,
-            provider_plugin: PRODUCTION.to_owned(),
-            provider_version: "1".to_owned(),
-            provider_semantic_hash: "f".repeat(64),
-            provider_source: production_source(),
-            holder: holder(),
-            grant: report.clone(),
-            provider_state_revision,
-            observed_at: SimTime::EPOCH,
-            confidence_per_mille: 1_000,
-            stock: Vec::new(),
-            demands: Vec::new(),
-            allocations: Vec::new(),
-            fulfillments: Vec::new(),
-            transfers: Vec::new(),
-            consumptions: Vec::new(),
-            losses: Vec::new(),
-            source_versions: vec![production_source()],
-            semantic_digest: String::new(),
-        }
-        .seal()
-        .expect("observation head")
-    };
-    state
-        .record_observation_head(head(ResourceRevision::INITIAL, state.state_revision))
-        .expect("record the observation");
-    let certificate = external_participant(
+}
+
+/// The production plugin's observation head of [`waiting_report_grant`] at
+/// `revision`, observing the resource root at `provider_state_revision`.
+fn waiting_report_head(
+    revision: ResourceRevision,
+    provider_state_revision: ResourceRevision,
+) -> ResourceObservationHeadV1 {
+    ResourceObservationHeadV1 {
+        id: ResourceObservationHeadId::new("fixture:observation:waiting").expect("head"),
+        revision,
+        provider_plugin: PRODUCTION.to_owned(),
+        provider_version: "1".to_owned(),
+        provider_semantic_hash: "f".repeat(64),
+        provider_source: production_source(),
+        holder: holder(),
+        grant: waiting_report_grant(),
+        provider_state_revision,
+        observed_at: SimTime::EPOCH,
+        confidence_per_mille: 1_000,
+        stock: Vec::new(),
+        demands: Vec::new(),
+        allocations: Vec::new(),
+        fulfillments: Vec::new(),
+        transfers: Vec::new(),
+        consumptions: Vec::new(),
+        losses: Vec::new(),
+        source_versions: vec![production_source()],
+        semantic_digest: String::new(),
+    }
+    .seal()
+    .expect("observation head")
+}
+
+/// The recipe of a participant whose completion reserves its holder's one
+/// report, as every production completion does.
+fn reporting_recipe() -> CompletionCapacityRecipeV1 {
+    CompletionCapacityRecipeV1 {
+        receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
+        mutations: 1,
+        reports_per_holder: 1,
+        holders: 1,
+        bytes: 1_024,
+    }
+}
+
+/// Grants, prepares, and consumes in `state` the reporting participant
+/// `name` of the production plugin on the opening account `target`, and
+/// returns its certificate.
+fn consumed_reporting_participant(
+    state: &mut ResourceState,
+    name: &str,
+    target: usize,
+) -> CompletionLeaseActivationCertificateV1 {
+    external_participant(
         state,
-        "reporting",
+        name,
         vec![CompletionLockedTargetV1::Account {
-            id: account("opening-0"),
+            id: account(&format!("opening-{target}")),
             revision: ResourceRevision::INITIAL,
         }],
-        &CompletionCapacityRecipeV1 {
-            receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
-            mutations: 1,
-            reports_per_holder: 1,
-            holders: 1,
-            bytes: 1_024,
-        },
+        &reporting_recipe(),
         true,
-    );
+    )
+}
+
+/// The completion step of the participant `certificate` names.
+fn completion_of(
+    certificate: &CompletionLeaseActivationCertificateV1,
+) -> ResourceCompletionOperationV1 {
+    ResourceCompletionOperationV1::CompleteExternalParticipant(
+        CompleteExternalCompletionParticipantGrantV1 {
+            acquisition: certificate.acquisition.clone(),
+            operation_key: certificate.operation_key.clone(),
+        },
+    )
+}
+
+/// Completes in `state` a second external participant of the production
+/// plugin whose holder's one report must publish before the participant's
+/// record can join the archive queue, and schedules that report to publish
+/// at minute `publish_at`. The participant reserves no candidate slot
+/// meanwhile.
+fn complete_participant_with_waiting_report(state: &mut ResourceState, publish_at: i64) {
+    install_waiting_report_grant(state);
+    let report = waiting_report_grant();
     state
-        .apply_operation(&ResourceOperationRequestV1::Completion(
-            ResourceCompletionOperationV1::CompleteExternalParticipant(
-                CompleteExternalCompletionParticipantGrantV1 {
-                    acquisition: certificate.acquisition,
-                    operation_key: certificate.operation_key,
-                },
-            ),
+        .record_observation_head(waiting_report_head(
+            ResourceRevision::INITIAL,
+            state.state_revision,
         ))
+        .expect("record the observation");
+    let certificate = consumed_reporting_participant(state, "reporting", 0);
+    state
+        .apply_operation(&ResourceOperationRequestV1::Completion(completion_of(
+            &certificate,
+        )))
         .expect("complete the participant");
     // An observation as fresh as the completion, so the report the
     // completion waits for can publish; it is due at `publish_at`.
     state
-        .record_observation_head(head(
+        .record_observation_head(waiting_report_head(
             ResourceRevision::INITIAL.next().expect("revision"),
             state.state_revision,
         ))
@@ -1397,11 +1441,11 @@ fn a_plugin_scheduled_output_batch_that_can_never_fit_is_skipped_and_the_run_sea
 }
 
 #[test]
-fn a_plugin_scheduled_output_batch_beside_waiting_reports_is_deferred_until_they_publish() {
-    // The candidate budget holds the hot records, the slot of a finished
-    // participant whose report waits, and nothing more. A batch with as many
-    // credits as there are hot records fits only once the report publishes
-    // and an archive commit clears the backlog.
+fn a_plugin_scheduled_output_batch_beside_waiting_reports_waits_only_for_the_archive() {
+    // The candidate budget holds the hot records and one slot more, beside
+    // a finished participant whose report waits. A completed participant
+    // awaiting reports reserves nothing, so a batch with as many credits as
+    // there are hot records waits for an archive commit only.
     let build = |outputs| {
         let (mut resource, certificate) = production_participant(true, outputs);
         complete_participant_with_waiting_report(&mut resource, 1);
@@ -1417,10 +1461,10 @@ fn a_plugin_scheduled_output_batch_beside_waiting_reports_is_deferred_until_they
     let mut canwu = production_run(resource, &certificate, outputs, &archive);
     let full = state(&canwu);
 
-    // The shortage is reserved capacity, held by the waiting report's slot.
-    // It is curable, so the batch is deferred. Before, room reserved for
-    // certified work was taken for room that never returns: the batch was
-    // skipped and its execution stayed pending for good.
+    // The shortage is an archive backlog, which an archive commit cures, so
+    // the batch is deferred. Before, the waiting report held a slot as
+    // reserved capacity, and enough such reports could hold the room for
+    // good.
     canwu
         .enqueue_plugin_ingress(dispatch_output(
             SimTime::EPOCH,
@@ -1433,25 +1477,23 @@ fn a_plugin_scheduled_output_batch_beside_waiting_reports_is_deferred_until_they
         deferred,
         [ResourceIngressSkipV1 {
             ingress: deferred[0].ingress,
-            reason: ResourceIngressSkipReasonV1::ReservedCapacity,
+            reason: ResourceIngressSkipReasonV1::ArchiveBacklog,
             operation_key: Some(key("fixture:output:0")),
             deferred_until: Some(SimTime::from_minutes(1)),
         }]
     );
     assert_eq!(state(&canwu), full);
 
-    // At minute 1 the batch still meets the waiting slot and is deferred
-    // again; the report then publishes, and its participant's record becomes
-    // an ordinary archive candidate.
+    // At minute 1 the batch still finds no room and is deferred again; the
+    // report then publishes, and its participant's record takes the free
+    // slot.
     let again = settle_at(&mut canwu, 1);
     assert_eq!(again.len(), 1);
-    assert_eq!(
-        again[0].reason,
-        ResourceIngressSkipReasonV1::ReservedCapacity
-    );
+    assert_eq!(again[0].reason, ResourceIngressSkipReasonV1::ArchiveBacklog);
     assert_eq!(again[0].deferred_until, Some(SimTime::from_minutes(3)));
     let published = state(&canwu);
     assert!(published.completion_report_ready.is_empty());
+    assert!(published.terminal_archive_waiting.is_empty());
     assert_eq!(published.terminal_archive_candidates.len(), outputs + 1);
 
     // An archive commit clears the backlog, and the batch settles when it
@@ -1467,6 +1509,198 @@ fn a_plugin_scheduled_output_batch_beside_waiting_reports_is_deferred_until_they
         credited.outcomes[&key("fixture:output:0")].status,
         ResourceOperationStatus::Applied
     );
+}
+
+/// A completion that reserves a report, at a full room behind an older
+/// waiting record: its outcome queues when it settles, and its participant's
+/// record joins the queue later, when the report system gives the report up
+/// (the grant has no observation head). The participant's record therefore
+/// follows its completion's outcome, the order a released or expired
+/// participant never takes; the boundary still validates, and an archive
+/// commit promotes all four records in that order.
+#[test]
+fn a_completion_that_reserves_a_report_at_a_full_room_queues_its_record_behind_its_outcome() {
+    let mut resource = world(ResourceLimitsV1::canonical());
+    install_waiting_report_grant(&mut resource);
+    let certificate = consumed_reporting_participant(&mut resource, "reporting", 0);
+    let older = held_participant(&mut resource, "older", 1, 1);
+    // Enough hot records that one commit's room takes all four waiting
+    // records below.
+    for index in 0..4 {
+        reject(&mut resource, index);
+    }
+    resource.limits.max_archive_candidates = resource.hot_terminal_records();
+    let held = resource.external_completion_participants.grants[&older].clone();
+    let release = resource
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::ReleaseExternalParticipant(
+                ReleaseExternalCompletionParticipantGrantV1 {
+                    coordinator_source: held.coordinator_source,
+                    acquisition: older.clone(),
+                    expected_grant_revision: held.grant.revision,
+                    reason: "the coordinated work was given up".to_owned(),
+                },
+            ),
+        ))
+        .expect("a release never waits for room");
+    assert_eq!(release.status, ResourceOperationStatus::Applied);
+    resource
+        .validate()
+        .expect("root with an older waiting record");
+    let archive = MemoryArchive::default();
+    let mut canwu = production_run(resource, &certificate, 0, &archive);
+
+    let complete = completion_of(&certificate);
+    canwu
+        .enqueue_plugin_ingress(dispatch(
+            DISPATCH_COMPLETION,
+            SimTime::EPOCH,
+            serde_json::to_value(&complete).expect("completion payload"),
+        ))
+        .expect("dispatch");
+    for _ in 0..3 {
+        assert!(settle_at(&mut canwu, 0).is_empty());
+    }
+    let completed = state(&canwu);
+    assert_eq!(
+        completed.outcomes[&complete.operation_key()].status,
+        ResourceOperationStatus::Applied
+    );
+    assert!(completed.completion_report_reservations.is_empty());
+    assert!(completed.completion_report_ready.is_empty());
+    let expected = [
+        ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(older),
+        ResourceTerminalRecordKeyV1::Outcome(release.operation_key.clone()),
+        ResourceTerminalRecordKeyV1::Outcome(complete.operation_key()),
+        ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(certificate.acquisition.clone()),
+    ];
+    assert_eq!(
+        completed
+            .terminal_archive_waiting
+            .values()
+            .cloned()
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        completed.hot_terminal_records(),
+        completed.limits.max_archive_candidates
+    );
+    completed
+        .validate()
+        .expect("a record behind its completion's outcome is a valid root");
+
+    queue_archive_commit(&mut canwu, &archive);
+    assert!(settle_at(&mut canwu, 0).is_empty());
+    let promoted = state(&canwu);
+    assert!(promoted.terminal_archive_waiting.is_empty());
+    for (sequence, key) in &completed.terminal_archive_waiting {
+        assert_eq!(
+            promoted.terminal_archive_candidates.get(sequence),
+            Some(key)
+        );
+    }
+}
+
+/// Completed participants awaiting their reports reserve no room, so the
+/// observation head their reports wait for still fits a full room, and the
+/// reports then settle. Before, each such participant reserved a candidate
+/// slot, and once they held every free slot no head could be recorded: the
+/// reports never published and the root wedged.
+#[test]
+fn completions_awaiting_reports_leave_room_for_the_head_they_wait_for() {
+    let mut resource = world(ResourceLimitsV1::canonical());
+    install_waiting_report_grant(&mut resource);
+    // The provider's head predates every completion, so each report waits
+    // for a newer one.
+    resource
+        .record_observation_head(waiting_report_head(
+            ResourceRevision::INITIAL,
+            resource.state_revision,
+        ))
+        .expect("record the old observation");
+    let certificates: Vec<_> = (0..3)
+        .map(|index| {
+            let certificate =
+                consumed_reporting_participant(&mut resource, &format!("awaiting-{index}"), index);
+            let completed = resource
+                .apply_operation(&ResourceOperationRequestV1::Completion(completion_of(
+                    &certificate,
+                )))
+                .expect("complete the participant");
+            assert_eq!(completed.status, ResourceOperationStatus::Applied);
+            certificate
+        })
+        .collect();
+    assert_eq!(resource.completion_report_ready.len(), 3);
+    // One slot is free: fewer than the three completed participants.
+    resource.limits.max_archive_candidates = resource.hot_terminal_records() + 1;
+    resource
+        .validate()
+        .expect("a root with three pending reports and one free slot");
+
+    // The provider sends the head through the adapter, at a boundary of its
+    // own: it is measured for room in the run, and its boundary wakes the
+    // report system.
+    let fresh = ResourceObservationRequestV1 {
+        operation_key: key("fixture:observation:fresh"),
+        head: waiting_report_head(
+            ResourceRevision::INITIAL.next().expect("revision"),
+            resource.state_revision,
+        ),
+    };
+    let archive = MemoryArchive::default();
+    let mut canwu = production_run(resource, &certificates[0], 0, &archive);
+    enqueue_resource_adapter_operation(
+        &mut canwu,
+        SimTime::EPOCH,
+        &ResourceAdapterOperationV1 {
+            provider_plugin: PRODUCTION.to_owned(),
+            provider_source: production_source(),
+            request: ResourceOperationRequestV1::RecordObservation(fresh.clone()),
+        },
+    )
+    .expect("adapter ingress");
+    assert!(
+        settle_at(&mut canwu, 0).is_empty(),
+        "the head fits beside the pending reports"
+    );
+
+    // The head took the last free slot, the report system published the
+    // report every completion waits for, and each participant's record
+    // joined the archive queue.
+    let settled = state(&canwu);
+    assert_eq!(
+        settled.outcomes[&fresh.operation_key].status,
+        ResourceOperationStatus::Applied
+    );
+    assert_eq!(
+        settled.hot_terminal_records(),
+        settled.limits.max_archive_candidates
+    );
+    assert!(settled.completion_report_reservations.is_empty());
+    assert!(settled.completion_report_ready.is_empty());
+    assert_eq!(
+        settled
+            .terminal_archive_waiting
+            .values()
+            .cloned()
+            .collect::<Vec<_>>(),
+        certificates
+            .iter()
+            .map(
+                |certificate| ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(
+                    certificate.acquisition.clone()
+                )
+            )
+            .collect::<Vec<_>>()
+    );
+    settled.validate().expect("root after the reports settled");
+
+    // An archive commit drains the queue.
+    queue_archive_commit(&mut canwu, &archive);
+    assert!(settle_at(&mut canwu, 0).is_empty());
+    assert!(state(&canwu).terminal_archive_waiting.is_empty());
 }
 
 #[test]
@@ -1533,7 +1767,7 @@ fn a_plugin_scheduled_output_batch_kept_out_by_the_byte_cap_waits_a_bounded_time
 }
 
 #[test]
-fn a_plugin_scheduled_completion_step_without_room_is_deferred_until_it_fits() {
+fn a_plugin_scheduled_completion_at_a_full_room_settles_and_its_records_wait() {
     let (resource, certificate) = consumed_participant(1);
     let archive = MemoryArchive::default();
     let mut canwu = production_run(resource, &certificate, 1, &archive);
@@ -1544,9 +1778,11 @@ fn a_plugin_scheduled_completion_step_without_room_is_deferred_until_it_fits() {
         },
     );
 
-    // The production plugin completes its resource participant. The step
-    // does not fit, it can settle later, and an archive commit would make
-    // room, so it is deferred a minute.
+    // The production plugin completes its resource participant. A step that
+    // ends a participant needs no room: it settles at once although no
+    // candidate slot is free, and the participant's record and the step's
+    // outcome wait in the archive queue, in that order. Before, the step was
+    // deferred until an archive commit made room.
     canwu
         .enqueue_plugin_ingress(dispatch(
             DISPATCH_COMPLETION,
@@ -1555,38 +1791,66 @@ fn a_plugin_scheduled_completion_step_without_room_is_deferred_until_it_fits() {
         ))
         .expect("dispatch");
     assert!(settle_at(&mut canwu, 0).is_empty());
-    let events = canwu.events().len();
-    let deferred = settle_at(&mut canwu, 0);
-    assert_eq!(deferred.len(), 1);
-    assert_eq!(
-        deferred[0].reason,
-        ResourceIngressSkipReasonV1::ArchiveBacklog
-    );
-    assert_eq!(deferred[0].operation_key, Some(complete.operation_key()));
-    assert_eq!(deferred[0].deferred_until, Some(SimTime::from_minutes(1)));
-    assert!(skip_summaries(&canwu, events)[0].ends_with("the work belongs to holder person:1"));
-    assert!(
-        !state(&canwu)
-            .outcomes
-            .contains_key(&complete.operation_key())
-    );
-
-    // The commit makes room, and the step settles when it comes due; the
-    // production plugin's acknowledgement of the completion follows.
-    queue_archive_commit(&mut canwu, &archive);
     assert!(settle_at(&mut canwu, 0).is_empty());
-    assert!(settle_at(&mut canwu, 1).is_empty());
     let completed = state(&canwu);
     assert_eq!(
         completed.outcomes[&complete.operation_key()].status,
         ResourceOperationStatus::Applied
+    );
+    assert_eq!(
+        completed
+            .terminal_archive_waiting
+            .values()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(
+                certificate.acquisition.clone()
+            ),
+            ResourceTerminalRecordKeyV1::Outcome(complete.operation_key()),
+        ]
+    );
+    assert_eq!(
+        completed.hot_terminal_records(),
+        completed.limits.max_archive_candidates
+    );
+
+    // The plugin sends the same completion again while its outcome waits:
+    // the waiting outcome answers it, nothing is skipped, and the root does
+    // not change.
+    canwu
+        .enqueue_plugin_ingress(dispatch(
+            DISPATCH_COMPLETION,
+            SimTime::EPOCH,
+            serde_json::to_value(&complete).expect("completion payload"),
+        ))
+        .expect("dispatch again");
+    assert!(settle_at(&mut canwu, 0).is_empty());
+    assert!(settle_at(&mut canwu, 0).is_empty());
+    assert_eq!(
+        state(&canwu),
+        completed,
+        "a resend while the outcome waits changes nothing"
     );
     assert!(canwu.ingress_log().iter().any(|record| matches!(
         &record.payload,
         canwu_api::IngressPayload::Plugin { plugin, packet_type, .. }
             if plugin == PRODUCTION && packet_type == "production_completion_operation_v1"
     )));
-    assert!(settle_at(&mut canwu, 1).is_empty());
+
+    // An archive commit makes room, and both waiting records become archive
+    // candidates under the sequences they took when the step settled.
+    queue_archive_commit(&mut canwu, &archive);
+    assert!(settle_at(&mut canwu, 0).is_empty());
+    let promoted = state(&canwu);
+    assert!(promoted.terminal_archive_waiting.is_empty());
+    for (sequence, key) in &completed.terminal_archive_waiting {
+        assert_eq!(
+            promoted.terminal_archive_candidates.get(sequence),
+            Some(key)
+        );
+    }
+    assert!(settle_at(&mut canwu, 0).is_empty());
     assert!(canwu.step_canonical().expect("nothing is due").is_none());
 }
 
@@ -1734,4 +1998,337 @@ fn a_result_past_the_byte_reserve_is_skipped_and_leaves_the_root_exact() {
         }]
     );
     assert_eq!(state(&canwu), before);
+}
+
+/// Grants, on `state`, the held external participant `name` of the
+/// production plugin at `boundary`, locking the opening account `target`.
+/// It expires after [`PREACTIVATION_LEASE_TTL_BOUNDARIES`] more boundaries.
+fn held_participant(
+    state: &mut ResourceState,
+    name: &str,
+    target: usize,
+    boundary: u64,
+) -> CompletionLeaseAcquisitionId {
+    let acquisition =
+        CompletionLeaseAcquisitionId::new(format!("fixture:lease:{name}")).expect("id");
+    let id = account(&format!("opening-{target}"));
+    let granted = state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::GrantExternalParticipant(
+                RequestExternalCompletionParticipantGrantV1 {
+                    coordinator_plugin: PRODUCTION.to_owned(),
+                    coordinator_source: production_source(),
+                    coordinator_acquisition_revision: ResourceRevision::INITIAL,
+                    acquisition: acquisition.clone(),
+                    operation_key: key(&format!("fixture:execution:{name}")),
+                    holder: holder(),
+                    operation_namespace: NAMESPACE.to_owned(),
+                    eligibility_time: SimTime::EPOCH,
+                    eligibility_envelope_digest: "e".repeat(64),
+                    recipe: CompletionCapacityRecipeV1 {
+                        receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
+                        mutations: 1,
+                        reports_per_holder: 0,
+                        holders: 0,
+                        bytes: 1_024,
+                    },
+                    policy_class: CompletionPolicyClassV1::Guaranteed,
+                    grant_id: CompletionCapacityGrantId::new(format!("fixture:grant:{name}"))
+                        .expect("grant"),
+                    target_versions: vec![CompletionLockedTargetV1::Account {
+                        revision: state.accounts[&id].revision,
+                        id,
+                    }],
+                    current_boundary: boundary,
+                },
+            ),
+        ))
+        .expect("grant the participant");
+    assert_eq!(granted.status, ResourceOperationStatus::Applied);
+    acquisition
+}
+
+/// Acquires and grants, on `state`, the custodian's local lease `name` on
+/// the opening account `target` at boundary 0, so its grant expires at the
+/// eighth boundary. The lease reserves its sixteen receipts.
+fn held_local_lease(state: &mut ResourceState, name: &str, target: usize) {
+    let request = lease_request(name, SimTime::EPOCH);
+    let acquisition = request.id.clone();
+    state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::Acquire(request),
+        ))
+        .expect("acquire");
+    let id = account(&format!("opening-{target}"));
+    state
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::Grant(GrantCompletionCapacityV1 {
+                grant_id: CompletionCapacityGrantId::new(format!("fixture:grant:{name}"))
+                    .expect("grant"),
+                acquisition: acquisition.clone(),
+                expected_acquisition_revision: state.completion_leases.acquisitions[&acquisition]
+                    .revision,
+                owner_plugin: PLUGIN_NAME.to_owned(),
+                target_versions: vec![CompletionLockedTargetV1::Account {
+                    revision: state.accounts[&id].revision,
+                    id,
+                }],
+                current_boundary: 0,
+            }),
+        ))
+        .expect("grant");
+}
+
+fn last_boundary(canwu: &Canwu) -> u64 {
+    canwu
+        .boundaries()
+        .last()
+        .map_or(0, |boundary| boundary.id.get())
+}
+
+#[test]
+fn a_local_expiry_without_room_leaves_a_later_external_expiry_on_its_own_boundary() {
+    // A local lease's grant due at the eighth boundary and an external
+    // participant due at the twelfth, in a root whose hot records fill its
+    // candidate budget.
+    let mut resource = world(ResourceLimitsV1::canonical());
+    held_local_lease(&mut resource, "local", 0);
+    let participant = held_participant(&mut resource, "later", 1, 4);
+    let due = resource.external_completion_participants.grants[&participant]
+        .grant
+        .expires_after_boundary;
+    resource.limits.max_archive_candidates = resource.terminal_archive_candidates.len();
+    resource.validate().expect("a full root is a valid root");
+    let archive = MemoryArchive::default();
+    let mut canwu = runtime(resource, &archive);
+    while canwu.boundaries().len() < 8 {
+        settle(&mut canwu);
+    }
+
+    // The local expiry does not fit and is skipped, once.
+    let at = canwu.time();
+    let tick = enqueue_resource_completion_expiry_tick(&mut canwu, at).expect("tick");
+    let events = canwu.events().len();
+    settle(&mut canwu);
+    let skipped = skips(&canwu.events()[events..]);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].ingress, tick.ingress_id);
+    assert!(skipped[0].reason.is_capacity());
+    assert!(last_boundary(&canwu) < due);
+
+    // The tick keeps scheduling itself, at the same instant, for the
+    // external participant only: it stays live until its own boundary and
+    // expires on it, although no slot is free, and the local expiry is not
+    // tried (or skipped) again meanwhile.
+    loop {
+        let root = state(&canwu);
+        let live = root
+            .external_completion_participants
+            .grants
+            .contains_key(&participant);
+        if last_boundary(&canwu) < due {
+            assert!(live, "the participant expired before its boundary");
+            assert!(
+                canwu
+                    .step_canonical()
+                    .expect("the external-only tick settles")
+                    .is_some(),
+                "the tick chain stopped before the participant's boundary"
+            );
+        } else {
+            assert!(!live, "the participant outlived its boundary");
+            break;
+        }
+    }
+    assert_eq!(last_boundary(&canwu), due);
+    assert_eq!(skips(&canwu.events()[events..]).len(), 1);
+    let expired = state(&canwu);
+    assert_eq!(
+        expired
+            .external_completion_participants
+            .ended_without_completion(&participant)
+            .expect("the expired participant waits in the root")
+            .grant
+            .state,
+        CompletionGrantStateV1::Expired
+    );
+    assert!(expired.terminal_archive_waiting.values().any(|key| key
+        == &ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(participant.clone())));
+    assert!(!expired.completion_leases.expiry_due.is_empty());
+    // Nothing external is due any more, so the chain ends.
+    assert!(canwu.step_canonical().expect("nothing is due").is_none());
+
+    // The archive commit that makes room schedules a tick of every kind, and
+    // the local expiry settles.
+    queue_archive_commit(&mut canwu, &archive);
+    settle(&mut canwu);
+    let events = canwu.events().len();
+    assert!(canwu.step_canonical().expect("the tick settles").is_some());
+    assert!(skips(&canwu.events()[events..]).is_empty());
+    let resumed = state(&canwu);
+    assert!(resumed.completion_leases.expiry_due.is_empty());
+    resumed.validate().expect("root after both expiries");
+}
+
+#[test]
+fn an_external_expiry_past_the_byte_cap_is_skipped_and_resumes_after_an_archive_commit() {
+    // Six held participants due at the eighth boundary and twelve hot
+    // rejections, in a root whose byte cap leaves operations no room for
+    // one more record.
+    let mut resource = world(ResourceLimitsV1::canonical());
+    let participants: Vec<_> = (0..6)
+        .map(|index| held_participant(&mut resource, &format!("bytes-{index}"), index % 4, 0))
+        .collect();
+    for index in 0..12 {
+        reject(&mut resource, index);
+    }
+    let bytes = serde_json::to_vec(&resource).expect("root bytes").len();
+    let mut limits = resource.limits;
+    limits.max_state_bytes = bytes;
+    while limits.operation_state_bytes() < bytes {
+        limits.max_state_bytes += 1;
+    }
+    resource.limits = limits;
+    resource.validate().expect("the root fits its cap");
+    let archive = MemoryArchive::default();
+    let mut canwu = runtime(resource, &archive);
+    while canwu.boundaries().len() < 8 {
+        settle(&mut canwu);
+    }
+
+    // An ending needs no candidate room, but the byte cap still holds: the
+    // expiry of all six is skipped as `root_limit`, and the tick schedules
+    // no successor, which would meet the same root.
+    let at = canwu.time();
+    let tick = enqueue_resource_completion_expiry_tick(&mut canwu, at).expect("tick");
+    let full = state(&canwu);
+    let events = canwu.events().len();
+    settle(&mut canwu);
+    let skipped = skips(&canwu.events()[events..]);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].ingress, tick.ingress_id);
+    assert_eq!(skipped[0].reason, ResourceIngressSkipReasonV1::RootLimit);
+    assert_eq!(state(&canwu), full);
+    assert!(canwu.step_canonical().expect("nothing is due").is_none());
+
+    // An archive commit of the hot records frees their bytes and schedules
+    // a tick while the expiry is due: every participant then expires.
+    queue_archive_commit(&mut canwu, &archive);
+    settle(&mut canwu);
+    let events = canwu.events().len();
+    assert!(canwu.step_canonical().expect("the tick settles").is_some());
+    assert!(skips(&canwu.events()[events..]).is_empty());
+    let expired = state(&canwu);
+    assert!(expired.external_completion_participants.grants.is_empty());
+    assert!(
+        expired
+            .external_completion_participants
+            .expiry_due
+            .is_empty()
+    );
+    for participant in &participants {
+        assert_eq!(
+            expired
+                .external_completion_participants
+                .participant(participant)
+                .expect("an expired participant is in the root until archived")
+                .grant
+                .state,
+            CompletionGrantStateV1::Expired
+        );
+    }
+    expired.validate().expect("root after the expiry");
+}
+
+#[test]
+fn cleaning_up_an_aborting_lease_at_the_end_of_an_expiry_tick_promotes_waiting_records() {
+    // An aborting local lease still reserves its sixteen receipts. Beside it
+    // the room has two free slots, too few for that reservation, so the
+    // records of a participant released now wait.
+    let mut resource = world(ResourceLimitsV1::canonical());
+    held_local_lease(&mut resource, "aborting", 0);
+    let participant = held_participant(&mut resource, "released", 1, 1);
+    let acquisition = CompletionLeaseAcquisitionId::new("fixture:lease:aborting").expect("id");
+    // A lease is left aborting only by a prepare refused for a stale target
+    // (an `Abort` releases its grants at once): the locked account moved on
+    // after the grant, so the prepare is rejected and the lease waits for
+    // the expiry tick's cleanup.
+    let grant_id = CompletionCapacityGrantId::new("fixture:grant:aborting").expect("grant");
+    resource
+        .accounts
+        .get_mut(&account("opening-0"))
+        .expect("account")
+        .revision = ResourceRevision::new(2).expect("revision");
+    let rejected = resource
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::Prepare(PrepareCompletionCapacityV1 {
+                acquisition: acquisition.clone(),
+                expected_acquisition_revision: resource.completion_leases.acquisitions
+                    [&acquisition]
+                    .revision,
+                grant: grant_id.clone(),
+                expected_grant_revision: resource.completion_leases.grants[&grant_id].revision,
+                current_boundary: 1,
+                eligibility_envelope_digest: resource.completion_leases.acquisitions[&acquisition]
+                    .eligibility_envelope
+                    .digest
+                    .clone(),
+            }),
+        ))
+        .expect("a stale prepare is a recorded rejection");
+    assert_eq!(rejected.status, ResourceOperationStatus::Applied);
+    assert_eq!(
+        resource.completion_leases.grants[&grant_id].state,
+        CompletionGrantStateV1::Rejected
+    );
+    assert_eq!(
+        resource.completion_leases.acquisitions[&acquisition].state,
+        CompletionLeaseAcquisitionStateV1::Aborting
+    );
+    resource.limits.max_archive_candidates = resource.hot_terminal_records() + 2;
+    let held = resource.external_completion_participants.grants[&participant].clone();
+    let release = resource
+        .apply_operation(&ResourceOperationRequestV1::Completion(
+            ResourceCompletionOperationV1::ReleaseExternalParticipant(
+                ReleaseExternalCompletionParticipantGrantV1 {
+                    coordinator_source: held.coordinator_source,
+                    acquisition: participant.clone(),
+                    expected_grant_revision: held.grant.revision,
+                    reason: "the coordinated work was given up".to_owned(),
+                },
+            ),
+        ))
+        .expect("a release never waits for room");
+    assert_eq!(release.status, ResourceOperationStatus::Applied);
+    let waiting = resource.terminal_archive_waiting.clone();
+    assert_eq!(
+        waiting.values().cloned().collect::<Vec<_>>(),
+        [
+            ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(participant.clone()),
+            ResourceTerminalRecordKeyV1::Outcome(release.operation_key.clone()),
+        ]
+    );
+    resource.validate().expect("root with waiting records");
+
+    // The tick cleans the aborting lease up, which frees its reservation,
+    // and ends by promoting both records into the free slots.
+    let archive = MemoryArchive::default();
+    let mut canwu = runtime(resource, &archive);
+    let at = canwu.time();
+    enqueue_resource_completion_expiry_tick(&mut canwu, at).expect("tick");
+    let events = canwu.events().len();
+    settle(&mut canwu);
+    assert!(skips(&canwu.events()[events..]).is_empty());
+    let cleaned = state(&canwu);
+    assert!(
+        !cleaned
+            .completion_leases
+            .acquisitions
+            .contains_key(&acquisition)
+    );
+    assert!(cleaned.terminal_archive_waiting.is_empty());
+    for (sequence, key) in &waiting {
+        assert_eq!(cleaned.terminal_archive_candidates.get(sequence), Some(key));
+    }
+    cleaned.validate().expect("root after the cleanup");
 }

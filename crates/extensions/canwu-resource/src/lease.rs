@@ -13,7 +13,28 @@ pub const MAX_COMPLETION_REPORTS_PER_HOLDER: u16 = 8;
 pub const MAX_COMPLETION_BYTES_PER_LIFECYCLE: u32 = 256 * 1024;
 pub const MAX_GRANTS_PER_ACQUISITION: usize = 8;
 pub const MAX_PENDING_LEASE_ACQUISITIONS_PER_AUTHORITY: usize = 16;
+/// The participant bound. The live external completion participants of a
+/// root ([`ExternalCompletionParticipantBookV1::grants`]) stay within it, and
+/// so do live participants, completed ones awaiting their reports, and the
+/// records of ended participants waiting in the archive queue together. A
+/// new participant waits (back-pressure) rather than break it, or the
+/// outcome bound [`MAX_WAITING_RESOURCE_OUTCOMES`].
 pub const MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL: usize = 1_024;
+/// The outcomes one external completion participant can add to the archive
+/// queue over its life: one each for its prepare, its consume, its
+/// completion, and its release, whose operation keys its acquisition alone
+/// derives, and one for the expiry that ends it. Its grant's outcome is
+/// measured for room like ordinary work and never queues, and so is a late
+/// step once its record is a hot archive candidate.
+pub const MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT: usize = 5;
+/// The outcome bound: the outcomes waiting in the archive queue stay within
+/// it. Every waiting outcome belongs to a granted participant, and a new
+/// participant waits unless the waiting outcomes and
+/// [`MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT`] for each participant
+/// whose steps still queue (live, completed and awaiting its reports, or
+/// waiting in the archive queue), itself included, stay within it.
+pub const MAX_WAITING_RESOURCE_OUTCOMES: usize =
+    MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT * MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL;
 pub const MAX_RESERVED_PENDING_SLOTS_PER_AUTHORITY: u16 = 16;
 pub const MAX_REQUEST_TOKENS_PER_AUTHORITY: u16 = 16;
 pub const REQUEST_TOKEN_REFILL_INTERVAL_MINUTES: u64 = 1;
@@ -891,7 +912,16 @@ pub struct ExpireExternalCompletionParticipantGrantsV1 {
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExternalCompletionParticipantBookV1 {
+    /// The live participants: held, prepared, or consumed. At most
+    /// [`MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL`].
     pub grants: BTreeMap<CompletionLeaseAcquisitionId, ExternalCompletionParticipantGrantV1>,
+    /// The participants that have ended: completed, released, expired, or
+    /// rejected. A participant leaves [`Self::grants`] for this map in the
+    /// operation that ends it, and leaves the root for the archive as a
+    /// terminal record: once its reports settle it joins the archive queue
+    /// ([`crate::ResourceState::terminal_archive_waiting`]) and becomes a hot
+    /// archive candidate when the candidate room allows, at once when room
+    /// is free. [`Self::participant`] reads both maps.
     #[serde(default)]
     pub terminal_grants:
         BTreeMap<CompletionLeaseAcquisitionId, ExternalCompletionParticipantGrantV1>,
@@ -902,6 +932,11 @@ pub struct ExternalCompletionParticipantBookV1 {
 }
 
 impl ExternalCompletionParticipantBookV1 {
+    /// The participant of `acquisition` the root holds: live, or ended
+    /// ([`Self::terminal_grants`]) while it awaits its reports, waits in the
+    /// archive queue, or is a hot archive candidate. `None` once the archive
+    /// has taken it; [`crate::external_completion_participant_in_view`] also
+    /// reads the archive.
     #[must_use]
     pub fn participant(
         &self,
@@ -910,6 +945,45 @@ impl ExternalCompletionParticipantBookV1 {
         self.grants
             .get(acquisition)
             .or_else(|| self.terminal_grants.get(acquisition))
+    }
+
+    /// The participant of `acquisition` that ended without completing:
+    /// released, expired, or rejected. It is in [`Self::terminal_grants`]
+    /// until the archive takes it.
+    #[must_use]
+    pub fn ended_without_completion(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionId,
+    ) -> Option<&ExternalCompletionParticipantGrantV1> {
+        self.terminal_grants
+            .get(acquisition)
+            .filter(|value| value.grant.state != CompletionGrantStateV1::Completed)
+    }
+
+    /// The participant of `acquisition` unless it completed: live, or ended
+    /// without completing (not every participant: a completed one is left
+    /// out). Before ended participants moved out of [`Self::grants`] (0.28.0),
+    /// this was what `grants` held; the plugin's readers that refuse an
+    /// ended participant by its state read it here, so their refusals stay
+    /// as they were. Other readers use [`Self::participant`] or
+    /// [`Self::ended_without_completion`].
+    #[must_use]
+    pub(crate) fn live_or_ended(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionId,
+    ) -> Option<&ExternalCompletionParticipantGrantV1> {
+        self.grants
+            .get(acquisition)
+            .or_else(|| self.ended_without_completion(acquisition))
+    }
+
+    /// Moves the participant of `acquisition`, which has just ended, from
+    /// the live participants to the terminal ones.
+    fn retire_ended(&mut self, acquisition: &CompletionLeaseAcquisitionId) {
+        if let Some(participant) = self.grants.remove(acquisition) {
+            self.terminal_grants
+                .insert(acquisition.clone(), participant);
+        }
     }
 
     /// Grants the external participant `request` names, taking its capacity
@@ -1018,6 +1092,8 @@ impl ExternalCompletionParticipantBookV1 {
                 "external completion grant id is already used by a live participant".to_owned(),
             ));
         }
+        // `grants` holds only live participants: an ended one has left it
+        // for `terminal_grants` (E-50), so the bound counts live work only.
         if self.grants.len() >= MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL
             || self
                 .grants
@@ -1086,6 +1162,17 @@ impl ExternalCompletionParticipantBookV1 {
         &mut self,
         request: PrepareExternalCompletionParticipantGrantV1,
     ) -> Result<ExternalCompletionParticipantGrantV1, ResourceError> {
+        // An ended participant is refused as it was while it stayed in
+        // `grants`: its state is not held.
+        if self
+            .ended_without_completion(&request.acquisition)
+            .is_some()
+        {
+            return Err(ResourceError::VersionConflict(
+                "external participant prepare exact grant, envelope, or activation window differs"
+                    .to_owned(),
+            ));
+        }
         let snapshot = self
             .grants
             .get(&request.acquisition)
@@ -1141,6 +1228,16 @@ impl ExternalCompletionParticipantBookV1 {
         request: &PrepareExternalCompletionParticipantGrantV1,
         reason: &str,
     ) -> Result<ExternalCompletionParticipantGrantV1, ResourceError> {
+        // An ended participant is refused as it was while it stayed in
+        // `grants`: its state is not held (E-50).
+        if self
+            .ended_without_completion(&request.acquisition)
+            .is_some()
+        {
+            return Err(ResourceError::VersionConflict(
+                "external participant prepare rejection names a stale grant".to_owned(),
+            ));
+        }
         let participant = self.grants.get_mut(&request.acquisition).ok_or_else(|| {
             ResourceError::NotFound("external participant grant is unavailable".to_owned())
         })?;
@@ -1161,11 +1258,13 @@ impl ExternalCompletionParticipantBookV1 {
             .ok_or(ResourceError::Conservation(
                 "external participant rejected completion units underflowed".to_owned(),
             ))?;
+        let rejected = participant.clone();
         for acquisitions in self.expiry_due.values_mut() {
             acquisitions.remove(&request.acquisition);
         }
         self.expiry_due.retain(|_, values| !values.is_empty());
-        Ok(participant.clone())
+        self.retire_ended(&request.acquisition);
+        Ok(rejected)
     }
 
     pub fn consume(
@@ -1182,6 +1281,17 @@ impl ExternalCompletionParticipantBookV1 {
         {
             return Err(ResourceError::InvalidDefinition(
                 "external participant certificate digest is invalid".to_owned(),
+            ));
+        }
+        // An ended participant is refused as it was while it stayed in
+        // `grants`: its state is not prepared.
+        if self
+            .ended_without_completion(&request.certificate.acquisition)
+            .is_some()
+        {
+            return Err(ResourceError::VersionConflict(
+                "external participant certificate does not bind the prepared resource grant"
+                    .to_owned(),
             ));
         }
         let participant = self
@@ -1226,9 +1336,19 @@ impl ExternalCompletionParticipantBookV1 {
         request: &CompleteExternalCompletionParticipantGrantV1,
     ) -> Result<ExternalCompletionParticipantGrantV1, ResourceError> {
         if let Some(participant) = self.terminal_grants.get(&request.acquisition) {
-            if participant.grant.operation_key == request.operation_key
-                && participant.grant.state == CompletionGrantStateV1::Completed
-            {
+            // An ended participant is refused as it was while it stayed in
+            // `grants` (E-50).
+            if participant.grant.state != CompletionGrantStateV1::Completed {
+                if participant.grant.operation_key != request.operation_key {
+                    return Err(ResourceError::IdempotencyConflict(
+                        "external participant completion names another operation".to_owned(),
+                    ));
+                }
+                return Err(ResourceError::InvalidLifecycle(
+                    "external participant completion requires a consumed grant".to_owned(),
+                ));
+            }
+            if participant.grant.operation_key == request.operation_key {
                 return Ok(participant.clone());
             }
             return Err(ResourceError::IdempotencyConflict(
@@ -1272,6 +1392,17 @@ impl ExternalCompletionParticipantBookV1 {
         &mut self,
         request: ReleaseExternalCompletionParticipantGrantV1,
     ) -> Result<ExternalCompletionParticipantGrantV1, ResourceError> {
+        // A participant that has ended without completing no longer holds
+        // units or locks, so releasing it changes nothing (E-67); it is
+        // among the terminal participants (E-50).
+        if let Some(ended) = self.ended_without_completion(&request.acquisition) {
+            if ended.grant.revision != request.expected_grant_revision {
+                return Err(ResourceError::VersionConflict(
+                    "external participant release expected another grant revision".to_owned(),
+                ));
+            }
+            return Ok(ended.clone());
+        }
         let participant = self.grants.get_mut(&request.acquisition).ok_or_else(|| {
             ResourceError::NotFound("external participant grant is unavailable".to_owned())
         })?;
@@ -1316,11 +1447,13 @@ impl ExternalCompletionParticipantBookV1 {
                 &participant.grant.target_versions,
             );
         }
+        let released = participant.clone();
         for acquisitions in self.expiry_due.values_mut() {
             acquisitions.remove(&request.acquisition);
         }
         self.expiry_due.retain(|_, values| !values.is_empty());
-        Ok(participant.clone())
+        self.retire_ended(&request.acquisition);
+        Ok(released)
     }
 
     pub fn expire(
@@ -1386,6 +1519,9 @@ impl ExternalCompletionParticipantBookV1 {
             values.retain(|acquisition| !expired.contains(acquisition));
         }
         self.expiry_due.retain(|_, values| !values.is_empty());
+        for acquisition in &expired {
+            self.retire_ended(acquisition);
+        }
         Ok(expired)
     }
 
@@ -1414,16 +1550,17 @@ impl ExternalCompletionParticipantBookV1 {
                     "external completion participant grant closure is invalid".to_owned(),
                 ));
             }
-            if matches!(
-                participant.grant.state,
-                CompletionGrantStateV1::Held
-                    | CompletionGrantStateV1::Prepared
-                    | CompletionGrantStateV1::Consumed
-            ) {
-                reserved = reserved
-                    .checked_add(participant.grant.reserved_units)
-                    .ok_or(ResourceError::Overflow)?;
+            // An ended participant leaves `grants` in the operation that
+            // ends it (E-50).
+            if !is_live_external_participant(participant.grant.state) {
+                return Err(ResourceError::InvalidDefinition(
+                    "an ended external completion participant is still among the live ones"
+                        .to_owned(),
+                ));
             }
+            reserved = reserved
+                .checked_add(participant.grant.reserved_units)
+                .ok_or(ResourceError::Overflow)?;
             if participant.grant.state == CompletionGrantStateV1::Consumed
                 && participant.certificate.is_none()
             {
@@ -1435,13 +1572,28 @@ impl ExternalCompletionParticipantBookV1 {
         }
         for (acquisition, participant) in &self.terminal_grants {
             participant.recipe.validate()?;
+            // A completed participant was consumed under its coordinator's
+            // certificate; one that ended without completing never was,
+            // since a consumed grant can only complete.
+            let ending_is_valid = match participant.grant.state {
+                CompletionGrantStateV1::Completed => participant.certificate.is_some(),
+                CompletionGrantStateV1::Released
+                | CompletionGrantStateV1::Expired
+                | CompletionGrantStateV1::Rejected => participant.certificate.is_none(),
+                CompletionGrantStateV1::Held
+                | CompletionGrantStateV1::Prepared
+                | CompletionGrantStateV1::Consumed => false,
+            };
             if acquisition != &participant.grant.acquisition
                 || participant.grant.owner_plugin != crate::PLUGIN_NAME
                 || participant.grant.run_budget_revision > budget.revision
                 || participant.grant.recipe_digest != participant.recipe.digest()?
                 || participant.eligibility_envelope_digest.is_empty()
-                || participant.grant.state != CompletionGrantStateV1::Completed
-                || participant.certificate.is_none()
+                || !ending_is_valid
+                || self
+                    .expiry_due
+                    .values()
+                    .any(|values| values.contains(acquisition))
             {
                 return Err(ResourceError::InvalidDefinition(
                     "terminal external completion participant grant is invalid".to_owned(),

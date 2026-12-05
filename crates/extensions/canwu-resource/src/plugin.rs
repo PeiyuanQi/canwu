@@ -58,11 +58,19 @@ pub const RESOURCE_ACCOUNT_CAPACITY_INGRESS: &str = "resource_account_capacity_v
 /// another plugin's boundary system schedules on it settles nothing.
 pub const RESOURCE_RUN_BUDGET_REVISION_INGRESS: &str = "resource_run_budget_revision_v1";
 pub const RESOURCE_REPORT_KNOWLEDGE: &str = "resource_report";
-/// BLAKE3, lowercase hex, of `canwu-resource plugin semantic hash 0.26.0:
-/// run budget partitions in live buckets, host run budget revision` (one
-/// line, one space after each comma and colon).
+/// BLAKE3, lowercase hex, of `canwu-resource plugin semantic hash 0.28.0:
+/// ended external completion participants retire to the archive, steps of
+/// participants the live root holds never wait and their records wait in an
+/// archive queue while the candidate room is full, participants reserve no room, new
+/// participants wait at the participant and outcome bounds, a local expiry
+/// skipped for room leaves external expiries running` (one line, one space
+/// after each comma and colon). The value below still hashes
+/// an earlier line (`..., live participants reserve their terminal archive
+/// slot`) and is recomputed when the release is assembled. 0.26.0 hashed
+/// `canwu-resource plugin semantic hash 0.26.0: run budget partitions in live
+/// buckets, host run budget revision`.
 pub const RESOURCE_SEMANTIC_HASH: &str =
-    "94e4ce5a732d7dd5c586c09df7914491308b7a55d22d6a55c1d2763ef189ebb2";
+    "5df028797edaa80121892518219728bda488c4902cf28b6279ccc009c7fc6eb7";
 
 const RESOURCE_REPORT_SCHEMA_HASH: &str =
     "2e271b9ea79404e662ba51360ce8061421ae896c1e70b09e99feb8d0de01a007";
@@ -222,6 +230,26 @@ mod archive_reads {
         static READS: RefCell<Option<(bool, Reads)>> = const { RefCell::new(None) };
     }
 
+    /// Forgets, when dropped, the reads [`recording`] recorded. A caller
+    /// takes one before the first settlement and holds it past the second,
+    /// so one that returns early (an error between the two settlements, or a
+    /// panic) leaves no replayed reads behind for a later archive read on the
+    /// same thread, such as [`super::external_completion_participant_in_view`]
+    /// from another plugin's system.
+    #[must_use = "the reads are forgotten when the session is dropped"]
+    pub(super) struct Session(());
+
+    #[cfg(debug_assertions)]
+    impl Drop for Session {
+        fn drop(&mut self) {
+            READS.with(|reads| *reads.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn session() -> Session {
+        Session(())
+    }
+
     /// Runs the first settlement and records the archive objects it reads.
     #[cfg(debug_assertions)]
     pub(super) fn recording<T>(settle: impl FnOnce() -> T) -> T {
@@ -349,6 +377,71 @@ fn archived_operation_outcome(
         ));
     }
     Ok(Some(outcome))
+}
+
+/// Reads, in a boundary system or in command admission, the external
+/// completion participant of `acquisition` as the resource plugin holds it
+/// now: a live one from the live root, and one that has ended from the live
+/// root (awaiting its reports, or waiting for archive room), its hot
+/// terminal bucket, or the archive. `Ok(None)` when the run
+/// holds none, or holds no resource root.
+///
+/// A coordinating plugin acknowledges a participant's end through this read:
+/// the resource plugin moves a participant that ends (completed, released,
+/// expired, or rejected) from
+/// [`crate::ExternalCompletionParticipantBookV1::grants`] to
+/// [`crate::ExternalCompletionParticipantBookV1::terminal_grants`] in the
+/// operation that ends it, and the participant leaves the root once an
+/// archive commit archives its record, which may wait in the archive queue
+/// first. A participant read from the archive has passed the
+/// archive's typed closure checks.
+///
+/// The caller's system or command declares the reads this makes: the live
+/// root (`canwu.resource` `runtime`) and the hot terminal buckets
+/// ([`resource_hot_terminal_state_key`]). The archive objects it reads need
+/// no declaration.
+///
+/// # Errors
+///
+/// An `Err` means the resource root or the archive could not be read (a
+/// missing, forged, or malformed archive object is
+/// [`ErrorCode::InvalidArchive`]), never that the participant is absent or
+/// refused, so the caller must fail its boundary or command on one rather
+/// than record it as a rejection: the same state with a readable store
+/// would answer otherwise.
+pub fn external_completion_participant_in_view(
+    view: &SimulationView<'_>,
+    acquisition: &crate::CompletionLeaseAcquisitionId,
+) -> Result<Option<crate::ExternalCompletionParticipantGrantV1>, CanwuError> {
+    let key =
+        crate::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition.clone());
+    let Some((_, state)) = crate::resource_root_in_view(view, [key.clone()])? else {
+        return Ok(None);
+    };
+    if let Some(participant) = state
+        .external_completion_participants
+        .participant(acquisition)
+    {
+        return Ok(Some(participant.clone()));
+    }
+    if state.archive_head.directory_root.is_none() {
+        return Ok(None);
+    }
+    let Some(record) =
+        crate::archived_resource_terminal_record(&state, &ViewResourceArchiveProvider(view), &key)
+            .map_err(|error| CanwuError::new(ErrorCode::InvalidArchive, error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    match record.payload {
+        crate::ResourceTerminalArchivePayloadV1::ExternalCompletionParticipant(participant) => {
+            Ok(Some(participant))
+        }
+        _ => Err(CanwuError::new(
+            ErrorCode::InvalidArchive,
+            "resource archived participant membership has the wrong typed payload",
+        )),
+    }
 }
 
 /// Who holds a request's operation key when its packet settles.
@@ -1054,6 +1147,7 @@ fn admit_resource_command(
             .into_iter()
             .map(crate::ResourceLiveRecordKeyV1::Partition),
     )?;
+    let _reads = archive_reads::session();
     let admitted =
         archive_reads::recording(|| admit_resource_command_on(view, context, &value, &work.state));
     // A lookup of a partition admission did not attach fails the command in
@@ -1124,8 +1218,10 @@ struct LifecycleSettlement {
     changed: bool,
     affected: Vec<EntityRef>,
     directives: Vec<BoundaryDirective>,
-    /// Whether this boundary already schedules a completion expiry tick.
-    expiry_tick: bool,
+    /// The completion expiry tick this boundary schedules, if any: the index
+    /// of its directive and whether it settles external participant
+    /// expiries only ([`ExpiryTickKind`]).
+    expiry_tick: Option<(usize, ExpiryTickKind)>,
     /// Consumption batch items this boundary has settled.
     batch_items: usize,
 }
@@ -1208,11 +1304,23 @@ const fn shortage_reason(
     match shortage {
         crate::RoomShortage::ArchiveBacklog => (
             crate::ResourceIngressSkipReasonV1::ArchiveBacklog,
-            "the result does not fit the archive budgets of the root; an archive commit of the hot candidates makes room",
+            "the result does not fit the archive budgets of the root, or terminal records waiting in the archive queue fill the free room; an archive commit of the hot candidates makes room",
         ),
         crate::RoomShortage::ReservedCapacity { permanent: false } => (
             crate::ResourceIngressSkipReasonV1::ReservedCapacity,
-            "the result does not fit beside the room admitted completion leases, or finished participants whose reports wait, reserve; an archive commit alone does not make room",
+            "the result does not fit beside the room admitted completion leases reserve; an archive commit alone does not make room",
+        ),
+        crate::RoomShortage::ParticipantBound {
+            archive_makes_room: true,
+        } => (
+            crate::ResourceIngressSkipReasonV1::ArchiveBacklog,
+            "live external participants, ended ones not yet archived, and the records waiting in the archive queue fill the participant or outcome bound; archive commits that drain the queue make room",
+        ),
+        crate::RoomShortage::ParticipantBound {
+            archive_makes_room: false,
+        } => (
+            crate::ResourceIngressSkipReasonV1::ReservedCapacity,
+            "live external participants, completed ones whose reports wait, and the records waiting in the archive queue fill the participant or outcome bound; reports must settle, or local leases end, before archive commits make room",
         ),
         crate::RoomShortage::ReservedCapacity { permanent: true } => (
             crate::ResourceIngressSkipReasonV1::ReservedCapacity,
@@ -1227,17 +1335,18 @@ const fn shortage_reason(
 
 /// Whether plugin-scheduled work that found no room is worth waiting for.
 ///
-/// An archive backlog is cured by an archive commit, and room reserved by
-/// leases by their completion, release, or expiry, or, for the slots of
-/// finished participants, by the publication of their reports and an
-/// archive commit: such work waits as long as it takes. Room no commit or
-/// release can make never comes, so that work is skipped at once. A root limit, in practice the byte cap, may or may not
+/// An archive backlog is cured by an archive commit, room reserved by
+/// local leases by their completion, release, or expiry, and the
+/// participant bound by archive commits that drain the archive queue and by
+/// reports settling: such work waits as long as it takes. Room no commit or release can make never comes, so that work is
+/// skipped at once. A root limit, in practice the byte cap, may or may not
 /// pass, so the work waits until its delay has grown to the 1,024-minute cap
 /// and is skipped when it still finds no room after that wait.
 const fn deferral_is_worthwhile(shortage: crate::RoomShortage, deferrals: u32) -> bool {
     match shortage {
         crate::RoomShortage::ArchiveBacklog => true,
         crate::RoomShortage::ReservedCapacity { permanent } => !permanent,
+        crate::RoomShortage::ParticipantBound { .. } => true,
         crate::RoomShortage::RootLimit => deferrals <= MAX_DEFERRAL_BACKOFF_DOUBLINGS,
     }
 }
@@ -1247,6 +1356,15 @@ const fn deferral_is_worthwhile(shortage: crate::RoomShortage, deferrals: u32) -
 /// starts a lease or a grant at it (an acquisition, a grant, an activation,
 /// a consumption, an expiry, a single step), would fail its time checks
 /// later, so it is never deferred.
+///
+/// A step of an external participant the live root holds (live, awaiting its
+/// reports, or waiting in the archive queue) never waits for archive room at
+/// all (back-pressure applies at its grant only), so only the byte cap
+/// (`root_limit`) can hold one back: a prepare, completion, or release is
+/// then deferred for a bounded time, a consume skipped at once. A late step
+/// of a participant whose record is already a hot archive candidate is
+/// ordinary work: a prepare, completion, or release is deferred for room
+/// like any other, a consume skipped.
 const fn completion_step_can_wait(operation: &crate::ResourceCompletionOperationV1) -> bool {
     matches!(
         operation,
@@ -1487,12 +1605,27 @@ impl LifecycleSettlement {
         Ok(())
     }
 
-    /// Schedules one completion expiry tick in this boundary, however many
-    /// settlements ask for one.
+    /// Schedules one completion expiry tick of every kind in this boundary,
+    /// however many settlements ask for one.
     fn schedule_expiry_tick(&mut self) {
-        if !self.expiry_tick {
-            self.expiry_tick = true;
-            self.directives.push(completion_expiry_tick_directive());
+        self.schedule_expiry_tick_of(ExpiryTickKind::Every);
+    }
+
+    /// Schedules one completion expiry tick of `kind` in this boundary. A
+    /// tick of every kind replaces one that settles external participants
+    /// only, so a settlement that may make room for a local expiry (an
+    /// archive commit, a grant) always has it tried again.
+    fn schedule_expiry_tick_of(&mut self, kind: ExpiryTickKind) {
+        match self.expiry_tick {
+            None => {
+                self.expiry_tick = Some((self.directives.len(), kind));
+                self.directives.push(completion_expiry_tick_directive(kind));
+            }
+            Some((index, ExpiryTickKind::ExternalOnly)) if kind == ExpiryTickKind::Every => {
+                self.directives[index] = completion_expiry_tick_directive(kind);
+                self.expiry_tick = Some((index, kind));
+            }
+            Some(_) => {}
         }
     }
 
@@ -1572,6 +1705,7 @@ fn settle_resource_lifecycle(
         return Ok(BoundaryProposal::default());
     };
     let mut work = crate::ResourceRootWork::new(view, live)?;
+    let _reads = archive_reads::session();
     let proposal =
         archive_reads::recording(|| settle_lifecycle_on(view, context, &admitted, &mut work))?;
     // Every debug build settles the same packets on the whole root as well
@@ -1786,8 +1920,10 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
                     decode(payload, "verified resource archive commit")?;
                 let receipt = work.apply_archive_commit(&commit)?;
                 // An expiry skipped for want of room resumes once a commit
-                // makes room. A skipped expiry schedules no successor, so
-                // this cannot spin.
+                // makes room: the tick of every kind replaces an
+                // external-only one. A skipped local expiry schedules only
+                // external-only successors, and a skipped external expiry
+                // none, so this cannot spin.
                 if receipt.disposition == crate::ResourceArchiveMaintenanceDispositionV1::Applied
                     && expiry_overdue(&work.state, context.boundary_id.get())
                 {
@@ -1901,7 +2037,14 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
                 )?;
             }
             RESOURCE_COMPLETION_EXPIRY_TICK_INGRESS => {
-                settle_expiry_tick(view, context, ingress.id, state, &mut settlement)?;
+                settle_expiry_tick(
+                    view,
+                    context,
+                    ingress.id,
+                    ExpiryTickKind::of(payload),
+                    state,
+                    &mut settlement,
+                )?;
             }
             RESOURCE_ARCHIVE_RETENTION_ACK_INGRESS => {
                 let acknowledgement: ResourceArchiveRetentionAcknowledgementV1 =
@@ -2945,13 +3088,25 @@ fn expiry_tick_operation_keys(context: &BoundaryContext) -> Vec<crate::ResourceO
 
 /// Advances completion-lease expiry and the cleanup of aborting leases.
 ///
-/// An expiry whose result does not fit the root settles nothing, with a skip
-/// event, and the tick does not schedule itself again: a tick scheduled at
-/// the same instant would meet the same root, so the run would settle
-/// boundaries at that instant without end. Expiry resumes with the tick the
-/// next applied archive commit schedules while an expiry is due, which makes
-/// room for it, with the tick the next grant schedules, or with one the host
-/// application queues ([`enqueue_resource_completion_expiry_tick`]).
+/// The expiry of external participants never waits for archive room: the
+/// expired participants' records and the expiry's outcome wait in
+/// [`crate::ResourceState::terminal_archive_waiting`] when the candidate
+/// room is full, and the tick ends by promoting waiting records into the
+/// room it freed. Only the state byte cap can still hold it back.
+///
+/// A local lease expiry whose result does not fit the root settles nothing,
+/// with a skip event. The tick then schedules a successor that settles
+/// external participant expiries and aborting cleanup only
+/// ([`ExpiryTickKind::ExternalOnly`]) while either is pending, so every
+/// external participant still expires on its own boundary. The local expiry
+/// is not tried again by those ticks: a tick at the same instant would meet
+/// the same root and skip it again, with an event, at every boundary. It
+/// resumes with the tick of every kind that the next applied archive commit
+/// schedules while an expiry is due, which makes room for it, with the tick
+/// the next grant schedules, or with one the host application queues
+/// ([`enqueue_resource_completion_expiry_tick`]). An external expiry skipped
+/// for the byte cap schedules no successor at all, for the same reason, and
+/// resumes in the same ways.
 ///
 /// An expiry's key names the instant and the boundary, and a host
 /// application's completion operation may have taken it first. The same
@@ -2962,17 +3117,19 @@ fn settle_expiry_tick(
     view: &SimulationView<'_>,
     context: &BoundaryContext,
     ingress: IngressId,
+    kind: ExpiryTickKind,
     state: &mut crate::ResourceState,
     out: &mut LifecycleSettlement,
 ) -> Result<(), CanwuError> {
     let boundary = context.boundary_id.get();
-    let mut reschedule = true;
-    if state
-        .completion_leases
-        .acquisitions
-        .values()
-        .any(|value| value.state == crate::CompletionLeaseAcquisitionStateV1::Aborting)
-    {
+    let aborting = |state: &crate::ResourceState| {
+        state
+            .completion_leases
+            .acquisitions
+            .values()
+            .any(|value| value.state == crate::CompletionLeaseAcquisitionStateV1::Aborting)
+    };
+    if aborting(state) {
         let released = state
             .completion_leases
             .cleanup_aborting(1_024)
@@ -2985,14 +3142,19 @@ fn settle_expiry_tick(
         out.changed = true;
     }
     let [local, external] = expiry_tick_operations(context);
+    // Whether a local expiry is held back: skipped for room in this tick,
+    // or in the tick that scheduled this one.
+    let mut local_held = kind == ExpiryTickKind::ExternalOnly;
+    let mut external_held = false;
     let mut expiries = Vec::new();
-    if state
-        .completion_leases
-        .expiry_due
-        .range(..=boundary)
-        .any(|(_, values)| !values.is_empty())
+    if !local_held
+        && state
+            .completion_leases
+            .expiry_due
+            .range(..=boundary)
+            .any(|(_, values)| !values.is_empty())
     {
-        expiries.push(local);
+        expiries.push((true, local));
     }
     if state
         .external_completion_participants
@@ -3000,9 +3162,9 @@ fn settle_expiry_tick(
         .range(..=boundary)
         .any(|(_, values)| !values.is_empty())
     {
-        expiries.push(external);
+        expiries.push((false, external));
     }
-    for expiry in expiries {
+    for (is_local, expiry) in expiries {
         let request = ResourceOperationRequestV1::Completion(expiry);
         let request_digest = request.request_digest().map_err(resource_canwu_error)?;
         match operation_key_holder(view, state, &request, &request_digest)? {
@@ -3033,19 +3195,33 @@ fn settle_expiry_tick(
                     Some(&request.operation_key()),
                     EventHolder::Nobody,
                 );
-                reschedule = false;
+                if is_local {
+                    local_held = true;
+                } else {
+                    external_held = true;
+                }
             }
         }
     }
-    if reschedule
-        && (!state.completion_leases.expiry_due.is_empty()
-            || !state.external_completion_participants.expiry_due.is_empty()
-            || state
-                .completion_leases
-                .acquisitions
-                .values()
-                .any(|value| value.state == crate::CompletionLeaseAcquisitionStateV1::Aborting))
+    // Cleaning up aborting leases frees the room they reserved: the oldest
+    // waiting terminal records take it.
+    if state
+        .promote_waiting_terminal_records()
+        .map_err(resource_canwu_error)?
+        > 0
     {
+        out.changed = true;
+    }
+    if external_held {
+        return Ok(());
+    }
+    let external_pending =
+        !state.external_completion_participants.expiry_due.is_empty() || aborting(state);
+    if local_held {
+        if external_pending {
+            out.schedule_expiry_tick_of(ExpiryTickKind::ExternalOnly);
+        }
+    } else if external_pending || !state.completion_leases.expiry_due.is_empty() {
         out.schedule_expiry_tick();
     }
     Ok(())
@@ -3092,13 +3268,47 @@ fn resource_packets_maintenance_first(
     Ok(maintenance)
 }
 
-fn completion_expiry_tick_directive() -> BoundaryDirective {
+/// What a completion expiry tick settles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpiryTickKind {
+    /// Local lease expiries, external participant expiries, and the cleanup
+    /// of aborting acquisitions: a tick the host application queues, and
+    /// every tick the plugin schedules unless a local expiry found no room.
+    Every,
+    /// External participant expiries and the cleanup of aborting
+    /// acquisitions, not local lease expiries. The plugin schedules it after
+    /// a local expiry was skipped for room, so external participants still
+    /// expire on their own boundaries while the local expiry, which would
+    /// meet the same root, is not tried again (and skipped again with an
+    /// event) at every boundary. Its payload carries `"external_only":
+    /// true`.
+    ExternalOnly,
+}
+
+impl ExpiryTickKind {
+    /// The kind a tick's payload names: [`Self::ExternalOnly`] only when it
+    /// carries `"external_only": true`.
+    fn of(payload: &Value) -> Self {
+        if payload.get("external_only").and_then(Value::as_bool) == Some(true) {
+            Self::ExternalOnly
+        } else {
+            Self::Every
+        }
+    }
+}
+
+fn completion_expiry_tick_directive(kind: ExpiryTickKind) -> BoundaryDirective {
     BoundaryDirective::SchedulePluginIngress {
         target_plugin: PLUGIN_NAME.to_owned(),
         after: canwu_api::SimDuration::ZERO,
         packet_type: RESOURCE_COMPLETION_EXPIRY_TICK_INGRESS.to_owned(),
         priority: 0,
-        payload: serde_json::json!({ "format_version": 1 }),
+        payload: match kind {
+            ExpiryTickKind::Every => serde_json::json!({ "format_version": 1 }),
+            ExpiryTickKind::ExternalOnly => {
+                serde_json::json!({ "format_version": 1, "external_only": true })
+            }
+        },
         affected: Vec::new(),
     }
 }
@@ -3429,6 +3639,11 @@ fn materialize_reports_on<'s, S: crate::HotTerminalSource<'s>>(
     }
     if changed {
         state.retire_finished_leases();
+        // A completed participant whose last report settled waits for
+        // archive room, behind any older waiting record.
+        state
+            .promote_waiting_terminal_records()
+            .map_err(resource_canwu_error)?;
         state.state_revision = crate::ResourceRevision::new(
             work.live_version
                 .checked_add(1)
@@ -3701,8 +3916,7 @@ fn validate_production_output_batch(
     )?;
     let participant = state
         .external_completion_participants
-        .grants
-        .get(&certificate.acquisition)
+        .live_or_ended(&certificate.acquisition)
         .ok_or_else(|| {
             CanwuError::new(
                 ErrorCode::InvalidAuthority,
@@ -3850,8 +4064,7 @@ fn validate_local_provider_participant(
     };
     if let Some(participant) = state
         .external_completion_participants
-        .grants
-        .get(&certificate.acquisition)
+        .live_or_ended(&certificate.acquisition)
     {
         if matches!(packet.request, ResourceOperationRequestV1::ConsumeBatch(_)) {
             return Err(CanwuError::new(
@@ -4339,8 +4552,7 @@ fn validate_completion_ingress(
             let source = current_version_body(view, &request.coordinator_source)?;
             let participant = state
                 .external_completion_participants
-                .grants
-                .get(&request.acquisition)
+                .live_or_ended(&request.acquisition)
                 .ok_or_else(|| {
                     CanwuError::new(
                         ErrorCode::InvalidAuthority,
@@ -4357,8 +4569,7 @@ fn validate_completion_ingress(
             let source = current_version_body(view, &request.coordinator_source)?;
             let participant = state
                 .external_completion_participants
-                .grants
-                .get(&request.acquisition)
+                .live_or_ended(&request.acquisition)
                 .ok_or_else(|| {
                     CanwuError::new(
                         ErrorCode::InvalidAuthority,
@@ -4381,8 +4592,7 @@ fn validate_completion_ingress(
             let source = current_version_body(view, &request.coordinator_source)?;
             let participant = state
                 .external_completion_participants
-                .grants
-                .get(&request.certificate.acquisition)
+                .live_or_ended(&request.certificate.acquisition)
                 .ok_or_else(|| {
                     CanwuError::new(
                         ErrorCode::InvalidAuthority,
@@ -5774,10 +5984,17 @@ pub fn finalize_resource_archive_retention<H: canwu_api::CanwuRun + ?Sized>(
 ///
 /// The resource plugin schedules these ticks itself while expiry is pending.
 /// An expiry whose result does not fit the root is skipped with a
-/// [`crate::RESOURCE_INGRESS_SKIPPED_EVENT`] and stops that schedule, since a
-/// tick at the same instant would meet the same root. The next applied
-/// archive commit, which makes room for it, schedules a tick while an expiry
-/// is due; a host application may also queue one with this function.
+/// [`crate::RESOURCE_INGRESS_SKIPPED_EVENT`]. A local lease expiry skipped
+/// for room leaves the schedule running for external participants only (a
+/// successor at the same instant whose payload carries
+/// `"external_only": true`, which never retries the local expiry); an
+/// external participant expiry skipped as `root_limit` stops the schedule,
+/// since a tick at the same instant would meet the same root. The next
+/// applied archive commit, which makes room, schedules a tick of every kind
+/// while an expiry is due; a host application may also queue one with this
+/// function. The tick is a public ingress: a host that sends the
+/// `external_only` payload itself asks for a subset of the work, which is
+/// harmless.
 pub fn enqueue_resource_completion_expiry_tick<H: canwu_api::CanwuRun + ?Sized>(
     canwu: &mut H,
     due_at: SimTime,

@@ -504,6 +504,60 @@ pub fn resource_completion_status<H: canwu_api::CanwuRun + ?Sized>(
     .ok_or_else(|| unavailable("resource runtime is absent"))?
 }
 
+/// The external completion participant of `acquisition` as the resource
+/// plugin holds it now, from either runtime handle, [`canwu_api::Canwu`] or
+/// [`canwu_api::CompactedCanwu`]: live from the live root, or, once it has
+/// ended (completed, released, expired, or rejected), from the live root
+/// while it awaits its reports or waits in the archive queue, from its hot
+/// terminal bucket, or, after a host archive commit, from `store`. `Ok(None)` when the
+/// run holds none, or holds no resource root. The host-side counterpart of
+/// [`crate::external_completion_participant_in_view`].
+///
+/// A participant leaves
+/// [`crate::ExternalCompletionParticipantBookV1::grants`] in the operation
+/// that ends it, so a host that passes a participant's end back to
+/// its coordinator (for example production's `AcknowledgeParticipantReleased`
+/// carrying the expired grant) reads it here rather than from `grants`. A
+/// trusted-host read: the host selects what belongs to an actor.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArchive`] when `store` cannot serve the participant's
+/// archive record (missing, forged, or malformed), and the reader's errors
+/// when the root cannot be read.
+pub fn resource_external_completion_participant<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
+    store: &dyn crate::ResourceArchiveStore,
+    acquisition: &crate::CompletionLeaseAcquisitionId,
+) -> Result<Option<crate::ExternalCompletionParticipantGrantV1>, CanwuError> {
+    let key = ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition.clone());
+    let Some(mut reader) = crate::ResourceRootReader::load_run(canwu)? else {
+        return Ok(None);
+    };
+    reader.attach([key.clone()])?;
+    let state = reader.state();
+    if let Some(participant) = state
+        .external_completion_participants
+        .participant(acquisition)
+    {
+        return Ok(Some(participant.clone()));
+    }
+    let archive_error =
+        |error: ResourceError| CanwuError::new(ErrorCode::InvalidArchive, error.to_string());
+    match crate::archived_resource_terminal_record(state, store, &key).map_err(archive_error)? {
+        None => Ok(None),
+        Some(crate::ResourceTerminalArchiveRecordV1 {
+            payload:
+                crate::ResourceTerminalArchivePayloadV1::ExternalCompletionParticipant(participant),
+            ..
+        }) => Ok(Some(participant)),
+        Some(_) => Err(CanwuError::new(
+            ErrorCode::InvalidArchive,
+            "resource archived participant membership has the wrong typed payload",
+        )),
+    }
+}
+
 /// Holder-bound view of one access grant and its cap accounting, readable only
 /// by the grant's grantor custodian or grantee.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

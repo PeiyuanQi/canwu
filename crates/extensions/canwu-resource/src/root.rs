@@ -1803,8 +1803,13 @@ impl ResourceState {
             self.hot_terminal.covers(&attached)
         };
         // Outcomes, consumptions, fulfillments, losses, and lease receipts are
-        // archive candidates from the moment they are recorded.
-        let always_candidates = self.outcomes.len()
+        // archive candidates from the moment they are recorded, except the
+        // outcome of an external participant step (a later step of a
+        // participant the live root holds, applied or refused, or an expiry
+        // that ended participants), which may wait for room first
+        // (`terminal_archive_waiting`).
+        let (_, waiting_outcomes) = self.waiting_terminal_record_counts();
+        let always_candidates = self.outcomes.len().saturating_sub(waiting_outcomes)
             + self.consumptions.len()
             + self.fulfillments.len()
             + self.losses.len()
@@ -3122,9 +3127,19 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
                 .collect::<Vec<_>>();
             self.attach_keys(kept, false)?;
         }
-        self.state
+        let receipt = self
+            .state
             .record_archive_commit(commit, applied)
-            .map_err(resource_canwu_error)
+            .map_err(resource_canwu_error)?;
+        // The commit freed candidate room: terminal records waiting for it
+        // become candidates, oldest first. They are held in the
+        // live root, so nothing needs attaching.
+        if applied {
+            self.state
+                .promote_waiting_terminal_records()
+                .map_err(resource_canwu_error)?;
+        }
+        Ok(receipt)
     }
 
     /// The record mutations that persist the state as it now is: the live

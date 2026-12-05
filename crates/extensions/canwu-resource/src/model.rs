@@ -1530,6 +1530,26 @@ pub struct ResourceState {
     pub dirty_demands: BTreeSet<ResourceDemandId>,
     pub active_transfers: BTreeSet<ResourceTransferId>,
     pub terminal_archive_candidates: BTreeMap<u64, ResourceTerminalRecordKeyV1>,
+    /// The archive queue: terminal records waiting for archive-candidate
+    /// room. They are ended external completion participants
+    /// (`ExternalCompletionParticipant` keys) and the outcomes of external
+    /// participant steps (`Outcome` keys): a grant's later steps (prepare,
+    /// consume, completion, release, applied, refused, or a late no-op)
+    /// while the participant is live or its record is still in the live
+    /// root, and an expiry that ends participants. Each is keyed by the
+    /// terminal sequence it took when it settled. A participant's steps
+    /// settle on time whatever the room; its record (once its reports
+    /// settle) and those steps' outcomes join this queue, and become archive candidates
+    /// under the same sequence, oldest first, as room frees: after each
+    /// applied operation and production output batch, report settlement,
+    /// the end of an expiry tick, and an applied archive commit. A waiting
+    /// record stays in the live root, where every reader of the participant
+    /// finds it; it is not a hot terminal record and does not count against
+    /// the candidate budget. While records wait, promotion keeps the room
+    /// full, so work that needs a free slot is skipped until the queue
+    /// drains. Omitted from the canonical encoding while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub terminal_archive_waiting: BTreeMap<u64, ResourceTerminalRecordKeyV1>,
     pub archive_head: ResourceArchiveHeadStateV1,
     pub archive_retention_handles: BTreeMap<String, ResourceArchiveRetentionHandleV1>,
     pub archive_maintenance_receipts: BTreeMap<u64, ResourceArchiveMaintenanceReceiptV1>,
@@ -1651,11 +1671,12 @@ impl ResourceState {
 
     /// The identity-only evidence dependencies of the live root: every
     /// external record version a completion lease grant in the live root
-    /// locks; for each external participant grant the live root holds open
-    /// (held, prepared, or consumed) or completed and waiting for its holder
-    /// report, its coordinator source and the external record versions its
-    /// own grant locks; and the source versions of every observation head.
-    /// Initial-scenario versions are left out.
+    /// locks; for each external participant the live root holds that is not
+    /// a hot archive candidate (live, awaiting its holder reports, or waiting
+    /// in the archive queue), its coordinator source and the external record
+    /// versions its own grant locks; the exact evidence of every outcome
+    /// waiting in the archive queue; and the source versions of every
+    /// observation head. Initial-scenario versions are left out.
     ///
     /// Each is a version the plugin required to be current when it recorded
     /// it, so each still exists. An activation certificate's locked targets
@@ -1664,8 +1685,8 @@ impl ResourceState {
     /// own grants, which the resource never proved and the coordinator may
     /// have superseded before the certificate arrived.
     ///
-    /// A participant that is a hot archive candidate is left out: its bucket
-    /// declares its coordinator source with the rest of its hot terminal
+    /// A participant or outcome that is a hot archive candidate is left out:
+    /// its bucket declares its evidence with the rest of its hot terminal
     /// evidence. A partial state therefore computes what the whole state
     /// does.
     #[must_use]
@@ -1684,8 +1705,22 @@ impl ResourceState {
             .grants
             .values()
             .flat_map(|grant| external_record_versions(&grant.target_versions));
-        // A released, expired, or rejected participant stays in `grants` for
-        // its coordinator's acknowledgement, but nothing cites its versions.
+        // `grants` holds only live participants: a released, expired, or
+        // rejected one leaves it for `terminal_grants` in the operation that
+        // ends it, and its bucket declares it once it is a hot
+        // archive candidate. The state filter only guards a root assembled
+        // by hand, which validation refuses. A terminal participant that is
+        // not a candidate yet (awaiting its report, or waiting for archive
+        // room in `terminal_archive_waiting`) stays in the live root, so it
+        // declares here, and so does a waiting outcome's exact evidence.
+        let waiting_outcome_versions = self
+            .terminal_archive_waiting
+            .values()
+            .filter_map(|key| match key {
+                ResourceTerminalRecordKeyV1::Outcome(id) => self.outcomes.get(id),
+                _ => None,
+            })
+            .flat_map(|outcome| outcome.exact_evidence.iter());
         let participant_versions = participants
             .grants
             .iter()
@@ -1714,6 +1749,7 @@ impl ResourceState {
         identity_declaration(
             lease_versions
                 .chain(participant_versions)
+                .chain(waiting_outcome_versions)
                 .chain(head_versions),
         )
     }

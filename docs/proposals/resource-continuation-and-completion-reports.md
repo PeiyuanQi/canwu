@@ -119,8 +119,9 @@ or a restore. The resource root now declares one in two places:
   also names the targets of the coordinator's own grants, which the resource
   never proved and the coordinator may have superseded (and a seal dropped)
   before the certificate arrived. A released, expired, or rejected
-  participant, which stays in `grants` for its coordinator's
-  acknowledgement, declares nothing: nothing cites its versions. A
+  participant leaves `grants` for `terminal_grants` in the operation that
+  ends it and joins the archive queue or is a hot archive candidate at once
+  (before, it stayed in `grants` and declared nothing). A
   participant that is a hot archive candidate is left to its bucket, so a
   partial state computes what the whole state does. The live root refreshes
   the declaration with its continuation, after every operation and archive

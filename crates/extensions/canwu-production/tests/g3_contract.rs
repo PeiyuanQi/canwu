@@ -954,6 +954,714 @@ fn canonical_cross_plugin_completion_coordinator_uses_real_ingress_and_exact_gra
     );
 }
 
+/// A production completion lease whose resource participant is granted and
+/// acknowledged held, in a live run of both plugins, for the E-50 tests of a
+/// participant that ends without completing.
+struct HeldResourceParticipant {
+    canwu: Canwu,
+    store: TestProductionArchiveStore,
+    holder: KnowledgeHolderRef,
+    acquisition: CompletionLeaseAcquisitionId,
+    held: CompletionCapacityGrantV1,
+}
+
+/// Builds [`HeldResourceParticipant`]. With `account`, the resource root
+/// holds that account, custodied by the production holder, and the resource
+/// participant also locks it at its initial revision, so a later change to
+/// the account makes the participant's prepare a rejection.
+fn held_resource_participant(
+    seed: u64,
+    suffix: &str,
+    account: Option<&ResourceAccountId>,
+) -> HeldResourceParticipant {
+    held_resource_participant_in(seed, suffix, account, ResourceLimitsV1::canonical())
+}
+
+/// [`held_resource_participant`] with the resource root's `limits`.
+fn held_resource_participant_in(
+    seed: u64,
+    suffix: &str,
+    account: Option<&ResourceAccountId>,
+    limits: ResourceLimitsV1,
+) -> HeldResourceParticipant {
+    let (mut production, holder, _, _) = base_state();
+    // Production refuses a completion lease that does not reserve the full
+    // production/resource terminal path, reports included, and the resource
+    // plugin grants its participant only when the holder has the named
+    // report grant that reservation counts.
+    let recipe = CompletionCapacityRecipeV1 {
+        receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
+        mutations: 4,
+        reports_per_holder: 1,
+        holders: 1,
+        bytes: 4_096,
+    };
+    let units = recipe.canonical_units().expect("recipe units");
+    let budget = RunBudgetRevisionV1 {
+        revision: ResourceRevision::INITIAL,
+        total_completion_units: units.saturating_mul(4),
+        shared_pending_slots: 0,
+        partitions: vec![CompletionCapacityPartitionV1 {
+            authority: holder.clone(),
+            operation_namespace: PRODUCTION_COMPLETION_OPERATION_NAMESPACE.to_owned(),
+            guaranteed_units: units.saturating_mul(2),
+            reserved_pending_slots: 2,
+            maximum_burst_units: units,
+            request_token_capacity: 2,
+            request_token_refill_minutes: 1,
+            reacquire_cooldown_minutes: 1,
+            root_acquisition_cap_per_sim_time: 2,
+            guaranteed_max_wait_boundaries: 4,
+        }],
+        semantic_digest: String::new(),
+    }
+    .seal()
+    .expect("run budget");
+    production.production_run_budget = Some(budget.clone());
+    let mut resource = ResourceState::empty(limits).expect("resource");
+    resource
+        .install_run_budget(budget)
+        .expect("resource run budget");
+    resource
+        .install_report_grant(ResourceReportGrantV1 {
+            id: ResourceReportGrantId::new(format!("resource:completion-report:{suffix}"))
+                .expect("report grant ID"),
+            holder: holder.clone(),
+            scope: ResourceScopeId::new(format!("resource:completion-report-scope:{suffix}"))
+                .expect("report scope ID"),
+            accounts: BTreeSet::new(),
+            demands: BTreeSet::new(),
+            include_transfer_details: false,
+            confidence_per_mille: 1_000,
+            cadence_minutes: 60,
+            delay_minutes: 0,
+        })
+        .expect("completion report grant");
+    resource.report_dirty_grants.clear();
+    if let Some(account) = account {
+        let unit = ResourceUnitRevisionId::new(format!("resource:unit:{suffix}")).expect("unit");
+        let definition =
+            ResourceDefinitionRevisionId::new(format!("resource:definition-revision:{suffix}"))
+                .expect("definition revision");
+        resource
+            .install_unit(ResourceUnitRevision {
+                id: unit.clone(),
+                revision: ResourceRevision::INITIAL,
+                symbol: "u".to_owned(),
+                scale_numerator: 1,
+                scale_denominator: 1,
+                semantic_digest: format!("{:064x}", 1),
+            })
+            .expect("account unit");
+        resource
+            .install_definition(ResourceDefinitionRevision {
+                id: definition.clone(),
+                resource: ResourceDefinitionId::new(format!("resource:definition:{suffix}"))
+                    .expect("definition"),
+                revision: ResourceRevision::INITIAL,
+                canonical_unit: unit.clone(),
+                quality: ResourceQualityId::new(format!("resource:quality:{suffix}"))
+                    .expect("quality"),
+                scope: ResourceScopeId::new(format!("resource:scope:{suffix}")).expect("scope"),
+                effective_from: SimTime::EPOCH,
+                effective_until: None,
+                process_suitability: BTreeSet::new(),
+                semantic_digest: format!("{:064x}", 2),
+            })
+            .expect("account definition");
+        resource.accounts.insert(
+            account.clone(),
+            ResourceAccount {
+                id: account.clone(),
+                revision: ResourceRevision::INITIAL,
+                custodian: holder.clone(),
+                resource_revision: definition,
+                unit_revision: unit,
+                balance: 0,
+                capacity: None,
+                protected_floor_policy: None,
+                closed: false,
+                place_scope: None,
+            },
+        );
+        resource.refresh_custodian_index();
+    }
+    let mut scenario = scenario_with_production(production);
+    scenario
+        .domain_records
+        .extend(resource.into_records().expect("resource root"));
+    let production_plugin = ProductionPlugin;
+    let resource_plugin = ResourcePlugin::default();
+    let store = TestProductionArchiveStore::default();
+    let mut canwu =
+        Canwu::new_with_plugins(seed, scenario, &[&production_plugin, &resource_plugin])
+            .expect("cross-plugin runtime");
+    canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+    let acquisition =
+        CompletionLeaseAcquisitionId::new(format!("production:completion-acquisition:{suffix}"))
+            .expect("acquisition");
+    let operation_key = ResourceOperationKey::new(format!("resource:production-output:{suffix}"))
+        .expect("operation key");
+    let eligibility = EligibilityEnvelopeV1::new(
+        Vec::new(),
+        BTreeMap::new(),
+        BTreeSet::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("eligibility");
+    let request = RequestCompletionLeaseV1 {
+        id: acquisition.clone(),
+        operation_key: operation_key.clone(),
+        holder: holder.clone(),
+        operation_namespace: PRODUCTION_COMPLETION_OPERATION_NAMESPACE.to_owned(),
+        eligibility_time: SimTime::EPOCH,
+        eligibility_envelope: eligibility.clone(),
+        recipe: recipe.clone(),
+        expected_participants: BTreeSet::from([
+            canwu_production::PLUGIN_NAME.to_owned(),
+            canwu_resource::PLUGIN_NAME.to_owned(),
+        ]),
+        policy_class: CompletionPolicyClassV1::Guaranteed,
+    };
+    let expected_runtime_revision = production_state(&canwu).revision;
+    canwu
+        .enqueue_command(
+            SimTime::EPOCH,
+            0,
+            CommandRequest::new(
+                CommandRequestId::new(1),
+                canwu.revision(),
+                CommandEnvelope::new(
+                    Issuer::Actor(PersonId::new(1)),
+                    Command::Plugin {
+                        plugin: canwu_production::PLUGIN_NAME.to_owned(),
+                        command: PRODUCTION_COMMAND.to_owned(),
+                        payload: serde_json::to_value(ProductionCommandEnvelope {
+                            operation_id: ProductionOperationOutcomeId::new(format!(
+                                "production:operation:request-{suffix}"
+                            ))
+                            .expect("outcome ID"),
+                            holder: holder.clone(),
+                            expected_runtime_revision,
+                            operation: ProductionOperation::RequestCompletionLease { request },
+                            scope: None,
+                        })
+                        .expect("production command payload"),
+                    },
+                )
+                .at_time(SimTime::EPOCH),
+            ),
+        )
+        .expect("tracked completion request ingress");
+    settle_at_epoch(&mut canwu, "completion command boundary");
+    settle_at_epoch(&mut canwu, "completion request boundary");
+    let requested_state = production_state(&canwu);
+    assert!(
+        requested_state
+            .completion_acquisitions
+            .contains_key(&acquisition),
+        "completion acquisition was rejected: {:#?}",
+        requested_state.operation_outcomes
+    );
+
+    let production_source = current_record_version(&canwu, production_runtime_reference());
+    let boundary = next_boundary(&canwu);
+    enqueue_production_completion_operation(
+        &mut canwu,
+        SimTime::EPOCH,
+        &ProductionCompletionIngressV1::GrantLocal(GrantCompletionCapacityV1 {
+            grant_id: CompletionCapacityGrantId::new(format!(
+                "production:completion-grant:{suffix}"
+            ))
+            .expect("production grant"),
+            acquisition: acquisition.clone(),
+            expected_acquisition_revision: ResourceRevision::INITIAL,
+            owner_plugin: canwu_production::PLUGIN_NAME.to_owned(),
+            target_versions: vec![CompletionLockedTargetV1::ExternalRecord {
+                version: production_source,
+            }],
+            current_boundary: boundary,
+        }),
+    )
+    .expect("production grant ingress");
+    settle_at_epoch(&mut canwu, "production grant boundary");
+
+    let coordinator_source = current_record_version(&canwu, production_runtime_reference());
+    let boundary = next_boundary(&canwu);
+    let mut target_versions = vec![CompletionLockedTargetV1::ExternalRecord {
+        version: coordinator_source.clone(),
+    }];
+    if let Some(account) = account {
+        target_versions.push(CompletionLockedTargetV1::Account {
+            id: account.clone(),
+            revision: ResourceRevision::INITIAL,
+        });
+        target_versions.sort();
+    }
+    enqueue_resource_completion_operation(
+        &mut canwu,
+        SimTime::EPOCH,
+        &ResourceCompletionOperationV1::GrantExternalParticipant(
+            RequestExternalCompletionParticipantGrantV1 {
+                coordinator_plugin: canwu_production::PLUGIN_NAME.to_owned(),
+                coordinator_source,
+                coordinator_acquisition_revision: ResourceRevision::new(2).expect("revision"),
+                acquisition: acquisition.clone(),
+                operation_key,
+                holder: holder.clone(),
+                operation_namespace: PRODUCTION_COMPLETION_OPERATION_NAMESPACE.to_owned(),
+                eligibility_time: SimTime::EPOCH,
+                eligibility_envelope_digest: eligibility.digest,
+                recipe,
+                policy_class: CompletionPolicyClassV1::Guaranteed,
+                grant_id: CompletionCapacityGrantId::new(format!(
+                    "resource:completion-grant:{suffix}"
+                ))
+                .expect("resource grant"),
+                target_versions,
+                current_boundary: boundary,
+            },
+        ),
+    )
+    .expect("resource participant grant ingress");
+    let events = canwu.events().len();
+    settle_at_epoch(&mut canwu, "resource participant grant boundary");
+    let (_, resource_state) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("resource state");
+    let held = resource_state
+        .external_completion_participants
+        .grants
+        .get(&acquisition)
+        .unwrap_or_else(|| {
+            panic!(
+                "the resource participant was not granted: {:#?} {:#?} {:#?}",
+                canwu.events()[events..]
+                    .iter()
+                    .map(|event| &event.summary)
+                    .collect::<Vec<_>>(),
+                resource_state
+                    .outcomes
+                    .iter()
+                    .filter(|(key, _)| key.as_str().contains(acquisition.as_str()))
+                    .collect::<Vec<_>>(),
+                resource_state
+                    .external_completion_participants
+                    .participant(&acquisition)
+            )
+        })
+        .grant
+        .clone();
+    let resource_source =
+        current_record_version(&canwu, canwu_resource::resource_runtime_reference());
+    enqueue_production_completion_operation(
+        &mut canwu,
+        SimTime::EPOCH,
+        &ProductionCompletionIngressV1::AcknowledgeParticipantGrant {
+            acquisition: acquisition.clone(),
+            expected_acquisition_revision: ResourceRevision::new(2).expect("revision"),
+            participant: canwu_resource::PLUGIN_NAME.to_owned(),
+            provider_source: resource_source,
+            grant: held.clone(),
+        },
+    )
+    .expect("resource grant acknowledgement ingress");
+    settle_at_epoch(&mut canwu, "resource grant acknowledgement boundary");
+    assert_eq!(
+        production_state(&canwu).completion_participant_grants[&acquisition]
+            [canwu_resource::PLUGIN_NAME]
+            .grant,
+        held
+    );
+    HeldResourceParticipant {
+        canwu,
+        store,
+        holder,
+        acquisition,
+        held,
+    }
+}
+
+/// Production acknowledges the end of its resource participant
+/// (`AcknowledgeParticipantReleased`, which also carries an expiry or a
+/// rejection) from the participant as the resource plugin holds it now, and
+/// the acknowledgement applies.
+fn acknowledge_resource_participant_end(
+    canwu: &mut Canwu,
+    acquisition: &CompletionLeaseAcquisitionId,
+    ended: &CompletionCapacityGrantV1,
+) {
+    let resource_source =
+        current_record_version(canwu, canwu_resource::resource_runtime_reference());
+    let expected_acquisition_revision =
+        production_state(canwu).completion_acquisitions[acquisition].revision;
+    let events = canwu.events().len();
+    enqueue_production_completion_operation(
+        canwu,
+        SimTime::EPOCH,
+        &ProductionCompletionIngressV1::AcknowledgeParticipantReleased {
+            acquisition: acquisition.clone(),
+            expected_acquisition_revision,
+            participant: canwu_resource::PLUGIN_NAME.to_owned(),
+            provider_source: resource_source,
+            grant: ended.clone(),
+        },
+    )
+    .expect("resource participant end acknowledgement ingress");
+    settle_at_epoch(canwu, "resource participant end acknowledgement boundary");
+    let state = production_state(canwu);
+    assert_eq!(
+        state.completion_participant_grants[acquisition][canwu_resource::PLUGIN_NAME].grant,
+        *ended,
+        "the owed acknowledgement applies: {:#?}",
+        canwu.events()[events..]
+            .iter()
+            .map(|event| &event.summary)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A resource participant production holds, expired by the resource plugin
+/// and then moved to the resource archive by the host, before production
+/// acknowledges its end.
+struct ArchivedExpiredResourceParticipant {
+    canwu: Canwu,
+    store: TestProductionArchiveStore,
+    acquisition: CompletionLeaseAcquisitionId,
+    expired: CompletionCapacityGrantV1,
+    /// The resource archive directory the participant was committed under.
+    directory_root: String,
+}
+
+fn archived_expired_resource_participant(
+    seed: u64,
+    suffix: &str,
+) -> ArchivedExpiredResourceParticipant {
+    let HeldResourceParticipant {
+        mut canwu,
+        store,
+        acquisition,
+        held,
+        ..
+    } = held_resource_participant(seed, suffix, None);
+
+    // The held participant is never prepared, so the resource plugin expires
+    // it once its preactivation window has passed, and it leaves the live
+    // participants for the terminal ones in that same operation.
+    let mut boundaries = 0;
+    let expired = loop {
+        let (_, resource_state) = canwu_resource::resource_state(&canwu)
+            .expect("resource query")
+            .expect("resource state");
+        let book = &resource_state.external_completion_participants;
+        if !book.grants.contains_key(&acquisition) {
+            break book
+                .ended_without_completion(&acquisition)
+                .expect("the expired participant is terminal")
+                .grant
+                .clone();
+        }
+        boundaries += 1;
+        assert!(
+            boundaries <= 4 * canwu_resource::PREACTIVATION_LEASE_TTL_BOUNDARIES,
+            "the held participant never expired"
+        );
+        settle_at_epoch(&mut canwu, "participant expiry boundary");
+    };
+    assert_eq!(expired.state, CompletionGrantStateV1::Expired);
+    assert_eq!(expired.revision, held.revision.next().expect("revision"));
+
+    // The host archives the ended participant before production
+    // acknowledges it: the root no longer holds it, the archive does, and
+    // the host reads it there.
+    commit_resource_archive(&mut canwu, &store, SimTime::EPOCH);
+    let (_, archived_state) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("archived resource state");
+    assert!(
+        archived_state
+            .external_completion_participants
+            .participant(&acquisition)
+            .is_none(),
+        "the expired participant was archived"
+    );
+    assert!(archived_state.archive_head.directory_root.is_some());
+    assert_eq!(
+        canwu_resource::resource_external_completion_participant(&canwu, &store, &acquisition)
+            .expect("archived participant read")
+            .map(|participant| participant.grant),
+        Some(expired.clone()),
+        "the archive holds the exact expired participant"
+    );
+    let directory_root = archived_state
+        .archive_head
+        .directory_root
+        .expect("resource archive directory");
+    ArchivedExpiredResourceParticipant {
+        canwu,
+        store,
+        acquisition,
+        expired,
+        directory_root,
+    }
+}
+
+/// E-50: a resource participant that ends without completing leaves the
+/// resource plugin's live participants, and its coordinator still owes the
+/// acknowledgement of that end. Production acknowledges an expired
+/// participant even after the host has moved it to the resource archive.
+#[test]
+fn an_expired_resource_participant_is_acknowledged_after_it_is_archived() {
+    let ArchivedExpiredResourceParticipant {
+        mut canwu,
+        acquisition,
+        expired,
+        ..
+    } = archived_expired_resource_participant(219, "expired-participant");
+    acknowledge_resource_participant_end(&mut canwu, &acquisition, &expired);
+}
+
+/// E-50: an archive object that cannot be read is no answer about the
+/// participant. When the blob holding an archived ended participant is
+/// damaged, production's acknowledgement of that end fails the boundary: no
+/// refusal is recorded and no state changes, because the same run with a
+/// readable store would apply it.
+#[test]
+fn a_damaged_resource_archive_fails_the_ended_participant_acknowledgement_boundary() {
+    let ArchivedExpiredResourceParticipant {
+        mut canwu,
+        store,
+        acquisition,
+        expired,
+        directory_root,
+    } = archived_expired_resource_participant(227, "damaged-archive-participant");
+    store.tamper_resource_blob_for_directory(&directory_root);
+
+    let resource_source =
+        current_record_version(&canwu, canwu_resource::resource_runtime_reference());
+    let expected_acquisition_revision =
+        production_state(&canwu).completion_acquisitions[&acquisition].revision;
+    enqueue_production_completion_operation(
+        &mut canwu,
+        SimTime::EPOCH,
+        &ProductionCompletionIngressV1::AcknowledgeParticipantReleased {
+            acquisition: acquisition.clone(),
+            expected_acquisition_revision,
+            participant: canwu_resource::PLUGIN_NAME.to_owned(),
+            provider_source: resource_source,
+            grant: expired,
+        },
+    )
+    .expect("resource participant end acknowledgement ingress");
+    let events = canwu.events().len();
+    let boundaries = canwu.boundaries().len();
+    let production_before = production_state(&canwu);
+    let (_, resource_before) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("resource state");
+
+    assert!(
+        canwu
+            .settle_boundary(BoundaryRequest::at(SimTime::EPOCH))
+            .is_err(),
+        "a damaged archive must fail the boundary, not refuse the acknowledgement"
+    );
+    assert_eq!(canwu.events().len(), events, "no refusal event is recorded");
+    assert_eq!(canwu.boundaries().len(), boundaries, "no boundary settled");
+    assert_eq!(production_state(&canwu), production_before);
+    let (_, resource_after) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("resource state");
+    assert_eq!(resource_after, resource_before);
+}
+
+/// E-50, owner choice (c): a resource participant whose prepare the
+/// resource plugin rejects (an exact resource target moved) leaves the live
+/// participants like a released one, and production acknowledges the
+/// rejection from `Held`, reading the participant's hot terminal record.
+#[test]
+fn a_rejected_resource_participant_is_acknowledged_from_held() {
+    let account = ResourceAccountId::new("resource:account:rejected-participant").expect("account");
+    let HeldResourceParticipant {
+        mut canwu,
+        holder,
+        acquisition,
+        held,
+        ..
+    } = held_resource_participant(223, "rejected-participant", Some(&account));
+
+    // The account's custodian changes the account (its protected floor), so
+    // the participant's exact account target is stale when it prepares.
+    canwu
+        .enqueue_command(
+            SimTime::EPOCH,
+            0,
+            CommandRequest::new(
+                CommandRequestId::new(2),
+                canwu.revision(),
+                CommandEnvelope::new(
+                    Issuer::Actor(PersonId::new(1)),
+                    canwu_resource::resource_command(&canwu_resource::ResourceCommandV1 {
+                        subject: holder,
+                        request: ResourceOperationRequestV1::SetProtectedFloor(
+                            canwu_resource::ResourceProtectedFloorRequestV1 {
+                                operation_key: ResourceOperationKey::new(
+                                    "resource:floor:rejected-participant",
+                                )
+                                .expect("operation key"),
+                                account: account.clone(),
+                                expected_account_revision: ResourceRevision::INITIAL,
+                                policy: None,
+                                install: None,
+                            },
+                        ),
+                    })
+                    .expect("resource command"),
+                )
+                .at_time(SimTime::EPOCH),
+            ),
+        )
+        .expect("account change ingress");
+    settle_at_epoch(&mut canwu, "account change command boundary");
+    settle_at_epoch(&mut canwu, "account change boundary");
+    let (_, resource_state) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("resource state");
+    assert_eq!(
+        resource_state.accounts[&account].revision,
+        ResourceRevision::new(2).expect("revision"),
+        "the account moved past the participant's exact target"
+    );
+    let eligibility_envelope_digest = resource_state.external_completion_participants.grants
+        [&acquisition]
+        .eligibility_envelope_digest
+        .clone();
+
+    let coordinator_source = current_record_version(&canwu, production_runtime_reference());
+    let boundary = next_boundary(&canwu);
+    enqueue_resource_completion_operation(
+        &mut canwu,
+        SimTime::EPOCH,
+        &ResourceCompletionOperationV1::PrepareExternalParticipant(
+            PrepareExternalCompletionParticipantGrantV1 {
+                coordinator_source,
+                acquisition: acquisition.clone(),
+                expected_grant_revision: held.revision,
+                current_boundary: boundary,
+                eligibility_envelope_digest,
+            },
+        ),
+    )
+    .expect("resource participant prepare ingress");
+    settle_at_epoch(&mut canwu, "resource participant prepare boundary");
+    let (_, resource_state) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("resource state");
+    let book = &resource_state.external_completion_participants;
+    assert!(
+        !book.grants.contains_key(&acquisition),
+        "the rejected participant left the live participants"
+    );
+    let rejected = book
+        .ended_without_completion(&acquisition)
+        .expect("the rejected participant is terminal")
+        .grant
+        .clone();
+    assert_eq!(rejected.state, CompletionGrantStateV1::Rejected);
+    assert_eq!(rejected.revision, held.revision.next().expect("revision"));
+    assert!(rejected.rejection.is_some());
+
+    acknowledge_resource_participant_end(&mut canwu, &acquisition, &rejected);
+}
+
+/// E-50, owner decision (b): a participant that ends while the resource
+/// root's hot archive-candidate room is full still ends on time, and its
+/// record waits in the resource plugin's archive queue
+/// (`terminal_archive_waiting`) in the live root. Production acknowledges
+/// the end from that waiting record.
+#[test]
+fn a_resource_participant_whose_record_waits_for_archive_room_is_acknowledged() {
+    // The same run with the canonical room tells how many hot terminal
+    // records the resource root holds once the participant is held; the run
+    // below gives the root exactly that room, so none is free.
+    let probe = held_resource_participant(227, "waiting-participant", None);
+    let (_, probe_state) = canwu_resource::resource_state(&probe.canwu)
+        .expect("resource query")
+        .expect("resource state");
+    let full = probe_state.hot_terminal_records();
+    let mut limits = ResourceLimitsV1::canonical();
+    limits.max_archive_candidates = full;
+    let HeldResourceParticipant {
+        mut canwu,
+        store,
+        acquisition,
+        held,
+        ..
+    } = held_resource_participant_in(227, "waiting-participant", None, limits);
+    let (_, resource_state) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("resource state");
+    assert_eq!(
+        resource_state.hot_terminal_records(),
+        full,
+        "no slot is free"
+    );
+
+    // The held participant expires on its own tick although no slot is free.
+    let mut boundaries = 0;
+    let expired = loop {
+        let (_, resource_state) = canwu_resource::resource_state(&canwu)
+            .expect("resource query")
+            .expect("resource state");
+        let book = &resource_state.external_completion_participants;
+        if !book.grants.contains_key(&acquisition) {
+            break book
+                .ended_without_completion(&acquisition)
+                .expect("the expired participant is terminal")
+                .grant
+                .clone();
+        }
+        boundaries += 1;
+        assert!(
+            boundaries <= 4 * canwu_resource::PREACTIVATION_LEASE_TTL_BOUNDARIES,
+            "the held participant never expired"
+        );
+        settle_at_epoch(&mut canwu, "participant expiry boundary");
+    };
+    assert_eq!(expired.state, CompletionGrantStateV1::Expired);
+    assert_eq!(expired.revision, held.revision.next().expect("revision"));
+    let (_, resource_state) = canwu_resource::resource_state(&canwu)
+        .expect("resource query")
+        .expect("resource state");
+    let key = canwu_resource::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(
+        acquisition.clone(),
+    );
+    assert!(
+        resource_state
+            .terminal_archive_waiting
+            .values()
+            .any(|waiting| waiting == &key),
+        "the expired participant's record waits for archive room"
+    );
+    assert!(
+        !resource_state
+            .terminal_archive_candidates
+            .values()
+            .any(|candidate| candidate == &key)
+    );
+    assert_eq!(resource_state.hot_terminal_records(), full);
+    assert_eq!(
+        canwu_resource::resource_external_completion_participant(&canwu, &store, &acquisition)
+            .expect("waiting participant read")
+            .map(|participant| participant.grant),
+        Some(expired.clone()),
+        "the host reads the exact expired participant while it waits"
+    );
+
+    acknowledge_resource_participant_end(&mut canwu, &acquisition, &expired);
+}
+
 fn command(
     state: &ProductionState,
     holder: &KnowledgeHolderRef,
@@ -6763,34 +7471,29 @@ fn deferred_output_batch_settles_and_its_execution_archives() {
     // A resource archive commit makes room, and the batch settles when it
     // comes due.
     commit_resource_archive(&mut canwu, &store, completed_at);
-    // The participant's completion step that follows the acknowledgement
-    // waits for room in the same way.
+    // The participant's completion step follows the acknowledgement. A step
+    // of a granted participant never waits for room, so it settles without
+    // a skip. (Whether the room is full then is not fixed here; the
+    // resource suite tests a completion that reserves a report at a full
+    // room.)
     let closed_at = SimTime::from_minutes(32);
-    let mut waiting = Vec::new();
+    let mut skipped = Vec::new();
     for boundary in 0..8 {
         let events = canwu.events().len();
         canwu
             .settle_boundary(BoundaryRequest::at(due))
             .unwrap_or_else(|error| panic!("deferred output boundary {boundary}: {error}"));
-        waiting.extend(
+        skipped.extend(
             canwu.events()[events..]
                 .iter()
                 .filter_map(ResourceIngressSkipV1::from_event),
         );
-        if !waiting.is_empty() {
-            break;
-        }
     }
     assert_eq!(
         production_state(&canwu).executions[&execution].lifecycle,
         WorkOrderLifecycle::Settled
     );
-    assert_eq!(waiting.len(), 1, "{waiting:?}");
-    assert_eq!(
-        waiting[0].reason,
-        ResourceIngressSkipReasonV1::ArchiveBacklog
-    );
-    assert_eq!(waiting[0].deferred_until, Some(closed_at));
+    assert!(skipped.is_empty(), "{skipped:?}");
     // After another commit the coordinator closes the completion lease.
     commit_resource_archive(&mut canwu, &store, due);
     for boundary in 0..8 {

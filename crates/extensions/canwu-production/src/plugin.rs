@@ -59,18 +59,22 @@ const INCIDENT_COMMIT_AUDIT_SYSTEM: &str = "production_incident_commit_audit_v1"
 const OUTPUT_DISPATCH_SYSTEM: &str = "production_output_dispatch_v1";
 const REPORT_SYSTEM: &str = "production_holder_report_publish_v1";
 const PRODUCTION_REPORT_KNOWLEDGE: &str = "holder_report";
-/// BLAKE3, lowercase hex, of `canwu-production 0.26.0 semantics: a resource
-/// participant grant may be of an earlier run budget revision than
-/// production's own grant` (one line, one space after each comma and colon).
-/// The bump also covers production's own run budget, which validates under
-/// the 0.26.0 resource rules: the digest of its header, partitions in
-/// ascending key order, and at most 160 bytes of operation namespace.
+/// BLAKE3, lowercase hex, of `canwu-production 0.28.0 semantics: an ended
+/// resource participant is acknowledged from its terminal record, a rejected
+/// resource participant is acknowledged like a released one` (one line, one
+/// space after each comma and colon).
+/// 0.26.0 hashed `canwu-production 0.26.0 semantics: a resource participant
+/// grant may be of an earlier run budget revision than production's own
+/// grant`; that bump also covered production's own run budget, which
+/// validates under the 0.26.0 resource rules: the digest of its header,
+/// partitions in ascending key order, and at most 160 bytes of operation
+/// namespace.
 /// 0.24.0 hashed `canwu-production 0.24.0 semantics: facility condition falls
 /// recorded on current provider evidence, repair projects admitted on degraded
 /// and damaged facilities, expansion projects raise an operational facility's
 /// capacity`.
 pub const PRODUCTION_SEMANTIC_HASH: &str =
-    "2d49d7b5e797c38a2b5f16abc5b1de1b9f469eca5fdb7d08a52c29cba41530d0";
+    "540260536f51ee0cfed6de0a63e6bdf59a51355eda743c9a936f3c6357d2567f";
 const REPORT_SCHEMA_HASH: &str = "2e84d66c85841a251a94aa15fa4fd477d29136ed31c8434c5dd61dc92156fdf8";
 static PRODUCTION_ARCHIVE_COMMIT_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
 static PRODUCTION_ARCHIVE_ACK_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
@@ -751,18 +755,9 @@ fn completion_participant_root(
     view: &SimulationView<'_>,
     acquisition: &canwu_resource::CompletionLeaseAcquisitionId,
 ) -> Result<RootKey, CanwuError> {
-    let resource = resource_root(
-        view,
-        [
-            canwu_resource::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(
-                acquisition.clone(),
-            ),
-        ],
-        "resource completion runtime is unavailable",
-    )?;
-    let participant = resource
-        .external_completion_participants
-        .participant(acquisition)
+    // The participant may have left for the archive before its completion
+    // is acknowledged.
+    let participant = canwu_resource::external_completion_participant_in_view(view, acquisition)?
         .ok_or_else(|| invalid("completed resource participant is unavailable"))?;
     root_of_record(&participant.coordinator_source.record)
         .ok_or_else(|| invalid("resource participant coordinator is not a production root"))
@@ -1503,19 +1498,10 @@ fn settle_completion_step(
         participant: _,
     } = operation
     {
-        let resource = resource_root(
-            view,
-            [
-                canwu_resource::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(
-                    acquisition.clone(),
-                ),
-            ],
-            "resource completion runtime is unavailable",
-        )?;
-        let authoritative = resource
-            .external_completion_participants
-            .participant(acquisition)
-            .ok_or_else(|| invalid("completed resource participant is unavailable"))?;
+        // The participant may have left for the archive (E-50).
+        let authoritative =
+            canwu_resource::external_completion_participant_in_view(view, acquisition)?
+                .ok_or_else(|| invalid("completed resource participant is unavailable"))?;
         let provider_source = view
             .current_domain_record_version(
                 &canwu_resource::resource_runtime_reference().into_untyped(),
@@ -4097,15 +4083,36 @@ fn validate_production_completion_ingress(
                     "production completion participant source is not the resource runtime",
                 ));
             }
-            // An active participant grant is in the live root.
+            // A live participant grant is in the live root. One that has
+            // ended (released, expired, or rejected) left it in the operation
+            // that ended it, for a hot terminal bucket and then the archive
+            // (E-50), where the cited live root, being current, finds it.
             let resource = record
                 .decode_payload::<canwu_resource::ResourceRuntimeRecord>()?
                 .into_live();
-            let authoritative = resource
+            let ended;
+            let authoritative = match resource
                 .external_completion_participants
                 .grants
                 .get(acquisition)
-                .ok_or_else(|| invalid("resource participant grant is unavailable"))?;
+            {
+                Some(live) => live,
+                // Only the terminal acknowledgement reads an ended one, and
+                // only one that ended without completing: a completion is
+                // acknowledged by `AcknowledgeParticipantCompleted`, which
+                // finalizes the execution or project.
+                None if matches!(operation, Ingress::AcknowledgeParticipantReleased { .. }) => {
+                    ended =
+                        canwu_resource::external_completion_participant_in_view(view, acquisition)?
+                            .filter(|value| {
+                                value.grant.state
+                                    != canwu_resource::CompletionGrantStateV1::Completed
+                            })
+                            .ok_or_else(|| invalid("resource participant grant is unavailable"))?;
+                    &ended
+                }
+                None => return Err(invalid("resource participant grant is unavailable")),
+            };
             if authoritative.grant != *grant
                 || authoritative.coordinator_plugin != PLUGIN_NAME
                 || authoritative.coordinator_source.record
@@ -4126,19 +4133,10 @@ fn validate_production_completion_ingress(
                     "production completion acknowledgement has the wrong participant",
                 ));
             }
-            let resource = resource_root(
-                view,
-                [
-                    canwu_resource::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(
-                        acquisition.clone(),
-                    ),
-                ],
-                "resource completion runtime is unavailable",
-            )?;
-            let authoritative = resource
-                .external_completion_participants
-                .participant(acquisition)
-                .ok_or_else(|| invalid("completed resource participant is unavailable"))?;
+            // The participant may have left for the archive (E-50).
+            let authoritative =
+                canwu_resource::external_completion_participant_in_view(view, acquisition)?
+                    .ok_or_else(|| invalid("completed resource participant is unavailable"))?;
             if authoritative.coordinator_plugin != PLUGIN_NAME
                 || authoritative.coordinator_source.record
                     != state.runtime_reference().into_untyped()

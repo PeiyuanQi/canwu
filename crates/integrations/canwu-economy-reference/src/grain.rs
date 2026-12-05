@@ -2732,8 +2732,14 @@ impl GrainHarness {
 
         let (_, resources) = resource_state(&self.canwu)?
             .ok_or_else(|| GrainLoopError::Missing("resource runtime".to_owned()))?;
-        let resource_participant =
-            resources.external_completion_participants.grants[&acquisition].clone();
+        // The participant may already have ended (expired, or its prepare
+        // rejected) and left the live participants for the terminal ones
+        // (E-50); the coordinator acknowledges what the owner holds.
+        let resource_participant = resources
+            .external_completion_participants
+            .participant(&acquisition)
+            .cloned()
+            .ok_or_else(|| GrainLoopError::Missing("resource completion participant".to_owned()))?;
         let resource_owner_source = self.current_exact(resource_runtime_reference_untyped())?;
         let mut grant_acknowledgements = vec![
             ForceOperationV1::Completion {
@@ -2804,8 +2810,12 @@ impl GrainHarness {
                 PrepareExternalCompletionParticipantGrantV1 {
                     coordinator_source,
                     acquisition: acquisition.clone(),
-                    expected_grant_revision: resources.external_completion_participants.grants
-                        [&acquisition]
+                    expected_grant_revision: resources
+                        .external_completion_participants
+                        .participant(&acquisition)
+                        .ok_or_else(|| {
+                            GrainLoopError::Missing("resource completion participant".to_owned())
+                        })?
                         .grant
                         .revision,
                     current_boundary: prepare_boundary,
@@ -2817,8 +2827,14 @@ impl GrainHarness {
 
         let (_, resources) = resource_state(&self.canwu)?
             .ok_or_else(|| GrainLoopError::Missing("resource runtime".to_owned()))?;
-        let resource_participant =
-            resources.external_completion_participants.grants[&acquisition].clone();
+        // The participant may already have ended (expired, or its prepare
+        // rejected) and left the live participants for the terminal ones
+        // (E-50); the coordinator acknowledges what the owner holds.
+        let resource_participant = resources
+            .external_completion_participants
+            .participant(&acquisition)
+            .cloned()
+            .ok_or_else(|| GrainLoopError::Missing("resource completion participant".to_owned()))?;
         let resource_owner_source = self.current_exact(resource_runtime_reference_untyped())?;
         let state = self.force_state()?;
         let mut expected_activation_revision = state.completion_leases.acquisitions[&acquisition]

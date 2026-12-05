@@ -65,6 +65,19 @@ pub enum ProductionCompletionIngressV1 {
         acquisition: CompletionLeaseAcquisitionId,
         participant: String,
     },
+    /// Records that a participant's grant ended without completing:
+    /// released or expired (from held or prepared), or, for the resource
+    /// participant, rejected at its prepare (from held). `grant` is the
+    /// participant's ended grant as its owner holds it now. The resource
+    /// plugin moves an ended participant out of its live participants in the
+    /// operation that ends it, so the acknowledgement reads it from the
+    /// cited resource root's live participants or, failing that, from its
+    /// terminal record ([`canwu_resource::external_completion_participant_in_view`]:
+    /// the live root while it waits in the archive queue, its hot terminal
+    /// bucket, or, after a host archive commit, the archive);
+    /// a completed participant is acknowledged by `AcknowledgeParticipantCompleted`
+    /// instead. A host reads the ended grant with
+    /// [`canwu_resource::resource_external_completion_participant`].
     AcknowledgeParticipantReleased {
         acquisition: CompletionLeaseAcquisitionId,
         expected_acquisition_revision: ResourceRevision,
@@ -1225,6 +1238,12 @@ impl ProductionState {
                     existing.grant.state,
                     CompletionGrantStateV1::Held | CompletionGrantStateV1::Prepared
                 )
+            }
+            // The resource plugin rejects only a held participant's prepare
+            // (E-50: a rejected participant is retired like a released one,
+            // so its coordinator must be able to record the end).
+            CompletionGrantStateV1::Rejected => {
+                existing.grant.state == CompletionGrantStateV1::Held
             }
             _ => false,
         };

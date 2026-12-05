@@ -32,11 +32,13 @@ const APPLY_SYSTEM: &str = "force_supply_lifecycle_apply_v1";
 const RESOURCE_DISPATCH_SYSTEM: &str = "force_supply_resource_dispatch_v1";
 const DUE_EVALUATION_SYSTEM: &str = "force_supply_due_evaluation_v1";
 const VALIDATE_SYSTEM: &str = "force_supply_lifecycle_validate_v1";
-/// BLAKE3, lowercase hex, of `canwu-force-supply-reference 0.26.0 semantics:
-/// run budget partitions in ascending key order, run budget digest of its
-/// header` (one line, one space after each comma and colon).
+/// BLAKE3, lowercase hex, of `canwu-force-supply-reference 0.28.0 semantics:
+/// an ended resource participant is acknowledged from its terminal record`
+/// (one line, one space after each comma and colon).
+/// 0.26.0 hashed `canwu-force-supply-reference 0.26.0 semantics: run budget
+/// partitions in ascending key order, run budget digest of its header`.
 pub const FORCE_SUPPLY_SEMANTIC_HASH: &str =
-    "2130b3d490b847cf62d39d1e60e01ffafa0626c8fdcd674803f787d653186548";
+    "002a18a5eb4fc0d2c8fd1fb0236b0d78c3159229ccbbdd8df24737beec837c67";
 /// The event of an operation skipped because the root had no room for its
 /// result; [`force_operation_skip`] reads it back.
 pub const FORCE_OPERATION_SKIPPED_EVENT: &str = "canwu.force-supply.operation_skipped.v1";
@@ -998,10 +1000,20 @@ fn validate_force_observation_source(
     }
 }
 
-/// Checks an acknowledged participant against its owner's live grant. The
+/// Checks an acknowledged participant against what its owner holds now. The
 /// cited owner version need only be known, and its body is never read. The
 /// acknowledgement keeps only the participant, which must therefore still be
-/// the owner's grant when the operation applies.
+/// the owner's when the operation applies.
+///
+/// A resource participant is read from the cited resource root's live
+/// participants and, once it has ended (completed, released, expired, or
+/// rejected) and left them, from its terminal record through
+/// [`canwu_resource::external_completion_participant_in_view`]: the live
+/// root while it waits in the archive queue, its hot terminal bucket, or,
+/// after a host archive commit, the archive. So a
+/// completed resource participant may be acknowledged too; force's monotonic
+/// mirror checks order the acknowledgements. An archive that cannot be read
+/// fails the boundary (`InvalidArchive`), never a durable rejection.
 fn validate_completion_participant_source(
     view: &SimulationView<'_>,
     source: &canwu_api::DomainRecordVersionRef,
@@ -1028,14 +1040,23 @@ fn validate_completion_participant_source(
                 "resource completion participant source is not the resource runtime",
             ));
         }
-        // An active participant grant is in the live root.
-        record
+        // A live participant grant is in the live root. One that has ended
+        // left it in the operation that ended it, for a hot terminal bucket
+        // and then the archive (E-50).
+        let live = record
             .decode_payload::<ResourceRuntimeRecord>()?
             .into_live()
             .external_completion_participants
             .grants
             .get(&participant.grant.acquisition)
-            .cloned()
+            .cloned();
+        match live {
+            Some(live) => Some(live),
+            None => canwu_resource::external_completion_participant_in_view(
+                view,
+                &participant.grant.acquisition,
+            )?,
+        }
     } else if record
         .reference
         .kind
@@ -1223,20 +1244,24 @@ fn resolve_resource_outcome(
             Ok(evidence)
         })
         .transpose()?;
-    let completion_participant = resource_state
+    // The participant is live, in its hot terminal bucket, or, once the
+    // host archived it, in the archive (E-50), as the acknowledgement
+    // validator reads it. An archive that cannot be read fails the boundary
+    // (`InvalidArchive`).
+    let completion_participant = match resource_state
         .external_completion_participants
-        .grants
-        .get(&intent.completion_certificate.acquisition)
-        .or_else(|| {
-            resource_state
-                .external_completion_participants
-                .terminal_grants
-                .get(&intent.completion_certificate.acquisition)
-        })
+        .participant(&intent.completion_certificate.acquisition)
         .cloned()
+    {
+        Some(participant) => participant,
+        None => canwu_resource::external_completion_participant_in_view(
+            view,
+            &intent.completion_certificate.acquisition,
+        )?
         .ok_or_else(|| {
             invalid("authoritative resource state lacks the force completion participant")
-        })?;
+        })?,
+    };
     let mut settlement = crate::ForceResourceSettlementEvidenceV1 {
         provider_state: packet.authoritative_resource_state.clone(),
         outcome: exact_outcome,

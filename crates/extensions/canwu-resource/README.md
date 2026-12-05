@@ -479,7 +479,8 @@ with `ResourceRootReader::attach_live([ResourceLiveRecordKeyV1::Partition(key)])
 ### Revising the run budget
 
 Before the run the host installs the budget with `install_run_budget`, which
-refuses once the lease book holds an acquisition or an external grant.
+refuses once the lease book holds an acquisition or a live external grant
+(held, prepared, or consumed; an ended one has left `grants`).
 Since 0.26.0 the host revises the budget of a running root:
 `enqueue_resource_run_budget_revision` queues
 `ResourceOperationRequestV1::ReviseRunBudget(ResourceReviseRunBudgetRequestV1)`
@@ -594,15 +595,138 @@ prepared from and the lease is taken on the root the commit left.
 Room is measured on the result, as for every resource operation. A refused
 single step needs room for its outcome only. An applied one needs `2 + 16`
 archive candidate slots (its outcome, its receipt, and the reserved terminal
-path) and `1 + 16` hot outcome slots, beside the 16 of each that every active
-lease reserves: it fits while `hot terminal records + 16 x active leases + 18
-<= max_archive_candidates`, so with the canonical 256 and no backlog the
+path) and `1 + 16` hot outcome slots, beside the room reserved for terminal
+records not yet made: as many archive candidate slots and hot outcome slots
+as its recipe's receipts (at most 16) for every active lease. Nothing else
+reserves room. An external participant reserves no candidate slot and no hot
+outcome slot, live or ended, and neither does a completed participant whose
+reports have not yet settled: its record joins the archive queue when they
+settle. A single step fits while `hot terminal records + 16 x active leases +
+18 <= max_archive_candidates`, so with the canonical 256 and no backlog the
 fifteenth concurrently active lease is the last. One that does not fit is
 skipped, not failed: `archive_backlog` when an archive commit would make room,
-`reserved_capacity` when the room is held by the reservations of active
-leases, which only their completion, release, or expiry frees. An archive
-lookup that fails (a missing, forged, or unreadable archive object, never a
-miss) still fails the boundary.
+`reserved_capacity` when the room is held by those reservations, which only
+the lease's completion, release, or expiry frees. Work an admitted local
+lease certifies draws on its own lease's reservation and needs only to fit
+the budgets.
+
+#### The archive queue
+
+**For hosts:**
+- Commit archives while `ResourceState::terminal_archive_waiting` is not empty, as well as when the hot terminal records reach your own threshold. A host that commits only on a hot-record threshold can leave records waiting with few hot records, and then new participant grants stay skipped as `archive_backlog`.
+- Once a participant's record is archived, `ExternalCompletionParticipantBookV1::participant` no longer finds it. To learn whether an acquisition already had a participant, read through `external_completion_participant_in_view` (plugins) or `resource_external_completion_participant` (hosts), which go on to the archive. Granting the acquisition again is refused for its spent key.
+
+Back-pressure applies at entry only. A new external participant's grant is
+the one participant step measured for room (see below); once a participant
+is granted, none of its steps waits for archive candidate or hot outcome
+room. Its prepare, `ConsumeExternalParticipant`, completion, release, expiry,
+or rejected prepare settles when it is sent or due, and so does a late or
+no-op step after it ended, while its record is still in the live root
+(awaiting its reports, or waiting in the queue). The step's outcome
+and the record of a participant it ends join the archive queue,
+`ResourceState::terminal_archive_waiting`, under the sequence each took when
+it settled. A completed participant whose reports wait joins the queue when
+the last report settles, so its record follows its completion's outcome; a
+released, expired, or rejected participant's record precedes the outcome of
+the step that ended it. A waiting record stays in the live root, where every
+reader finds it as it finds a hot one; it is not a hot terminal record and
+does not count against the candidate budget. It becomes a hot archive
+candidate under the same sequence, oldest first, while one fits beside the
+room local leases reserve: after each applied operation, a participant step
+of any outcome, and a production output batch, after report settlement, at
+the end of an expiry tick, and after an applied archive commit. Promotion
+stops at the first record that does not fit, so the order never changes.
+Prepare and `ConsumeExternalParticipant` add no other record: the
+participant's certificate lives in its record in the participant book. Only
+the live root's byte cap can still hold a participant step back
+(`root_limit`).
+
+Once a participant's record is a hot archive candidate, a late step on it is
+ordinary work: it is measured for room, and skipped (or, when a plugin
+scheduled it, deferred) while records wait. Such a step is an applied no-op
+or a refusal, so waiting loses nothing. A `CompleteExternalParticipant` sent
+after a resource `Consume` already completed the participant under the same
+operation key is such a no-op: applied, idempotent, and it adds no second
+record of the participant.
+
+A resource `Consume` that completes a participant is not such a step: it
+also records a consumption, a fulfillment, and possibly a demand closure,
+which only room can hold, so it is measured as ordinary work. A coordinator
+whose recipes reserve no reports (third-party coordinators may; production
+never does) and that completes its participant through that `Consume` takes
+this path. So does other work a participant's certificate covers, such as a
+production output batch's credits.
+
+Because promotion fills every slot that frees, **while records wait, all
+work that needs a free slot is skipped as `archive_backlog` until the queue
+drains**: accounts, demands, allocations, new local leases, transfers,
+observation heads, `ConsumeBatch`, credits, and new participant grants. Only
+participant steps, and work an admitted local lease certifies, still settle.
+Late steps of participants whose records are hot candidates are ordinary
+work too. The host should archive until `terminal_archive_waiting` is empty. For
+example, one expiry tick that ends 1,000 participants queues 1,001 records;
+at the canonical 256 candidates, one archive commit promotes at most 255 of
+them beside its receipt and the reservations, so clearing the queue takes
+about four to five commits.
+
+Reports are not held back for good. A completed participant awaiting a
+report reserves nothing, so it never keeps a head out. A reserved report
+settles from an observation head at or after the completion's revision, and
+recording a head (`RecordObservation`) is ordinary work, skipped while
+records wait; the queue drains as the host archives, since new participants
+stop at the bounds below and the ones already granted end only once. A head
+skipped this way is not deferred, whether a plugin's adapter or the host sent
+it: as for any host packet, its provider sends it again once the queue has
+drained, and that head then fits and the reports settle. Until then the
+reports wait, and their completed participants keep their places in the
+participant bound. A reserved report has no deadline: it
+waits for that head however long it takes, or is given up as described
+below, and its participant's record joins the queue either way.
+
+Back-pressure bounds the queue with two rules, each counting the new
+participant:
+
+- participants: live participants, completed ones awaiting a report, and
+  waiting participant records stay within the 1,024 participant bound
+  (`MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL`);
+- outcomes: every waiting outcome belongs to a granted participant's step,
+  and one participant can queue at most
+  `MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT` (5) outcomes over its life,
+  one each for its prepare, consume, completion, and release, whose keys its
+  acquisition alone derives, and one for the expiry that ends it. The
+  waiting outcomes plus 5 for each participant whose steps still queue
+  (live, completed and awaiting a report, or waiting in the queue: what the
+  live root holds) stay within `MAX_WAITING_RESOURCE_OUTCOMES`
+  (5 x 1,024 = 5,120). A participant whose record is a hot candidate is not
+  counted, since its late steps are ordinary work and queue nothing. A grant
+  fits only when nothing waits, so from each grant on the waiting outcomes
+  come from at most the participants counted then, and never pass the bound.
+
+A new participant grant that would break either rule is skipped:
+`archive_backlog` when archive commits alone make room (they archive the
+ended participants and drain the queue), `reserved_capacity` when completed
+participants' reports fill the participant bound, or when local leases
+reserve so much of the candidate budget (`max_archive_candidates - 1` or
+more) that a commit can promote nothing, in which case the queue drains only
+as those leases end, since no new lease starts while records wait. A host
+that keeps local leases reserving that much stops promotion until they end;
+they end by their own reserved work, so the queue still drains. The skip
+detail says which. A host that never archives stops getting new
+participants; no step of a granted one stalls. A root that breaks a bound
+does not validate: it fails its boundary as an invalid definition, which a
+valid run never reaches.
+
+The queue's cost is bounded in bytes too. The participant bound caps the
+participant bodies the live root holds at 1,024, some 1.5 MB, the same worst
+case as 1,024 live participants before the queue. The only new live-root
+bytes are the waiting outcomes, at most 5,120 of some 0.7 to 0.9 KB each
+plus their map entries: under 5 MB, against the 256 MiB state byte cap.
+Promotion moves a body from the live root to a hot bucket, so it costs no
+bytes. A participant step can still be skipped as `root_limit` when the
+live root's byte cap would be passed; the expiry tick then resumes at the
+next applied archive commit, which frees candidate bytes. An archive lookup
+that fails (a missing, forged, or unreadable archive object, never a miss)
+still fails the boundary.
 
 A lease leaves the root as soon as it finishes: once its operation completes
 it, or a `Release`, an expiry, or an abort ends it, and any report it reserved
@@ -616,7 +740,7 @@ same grant is served by the one report. When its grant has no observation head
 at all, or its holder is one the engine would refuse knowledge
 (`SimulationView::knowledge_holder_accepts_publication`), the report is given
 up at the boundary the completion makes it due, and the completed participant
-becomes an archive candidate without it; the report system does not wake
+joins the archive queue without it; the report system does not wake
 itself for it. An acquisition, a single-step lease, or an external participant
 grant that reserves reports for a holder the engine refuses now is the
 operation's recorded `invalid_authority` rejection, and `install_report_grant`
@@ -803,14 +927,33 @@ the run. The reasons (`ResourceIngressSkipReasonV1`):
   its ingress makes at settlement (its tracked command, provider binding,
   certificate, boundary time, current evidence, or a refused credit of a
   production output batch), or it is an account rescope or capacity change
-  another plugin scheduled;
+  another plugin scheduled. A late prepare, release, or consume of an
+  external completion participant that has ended and been archived is one:
+  the root no longer holds the participant, so the authorization check
+  fails and its message is the skip's detail; no outcome is recorded and the
+  operation key stays free. While the ended participant is still in the root
+  (hot, or waiting in the archive queue), the same late step settles as it
+  did while ended participants stayed in `grants` (a release whose coordinator
+  authorizes it is an applied no-op; a prepare or consume that reaches the
+  participant book is a recorded `version_conflict`, a prepare whether or
+  not its targets still attach). While the record awaits its reports or
+  waits in the archive queue, such a late step needs no room: its outcome
+  joins the queue, so it settles while records wait too. Once the record is
+  a hot candidate, the late step is ordinary work and is skipped for room
+  while records wait;
 - `archive_backlog`, `reserved_capacity`, `root_limit`: its result does not
   fit the root; the same request settles once room returns. The detail of a
   `reserved_capacity` skip says when no archive commit or lease release can
   ever make room: work that would not fit even with an empty backlog and
-  every reservation free. Room reserved for finished participants whose
-  reports wait returns once the reports publish and a commit clears them, for
-  work an admitted lease certifies as well. A production
+  every reservation free. Only local leases reserve room. An external
+  participant reserves none, and once it is granted none of its steps is
+  skipped for archive candidate or hot outcome room while its record is in
+  the live root: their records wait in the archive queue instead. While records wait, every other operation that
+  needs a free slot is skipped as `archive_backlog` until the queue drains. A
+  new participant grant is skipped as `archive_backlog` while the
+  participant or outcome bound is full and archive commits alone make room,
+  and as `reserved_capacity` when reports or local leases must settle or end
+  first; its detail names the participant bound. A production
   output batch settles every credit or none, and its room is measured for the
   whole batch. Operations may fill the state byte cap only up to
   `ResourceLimitsV1::operation_state_bytes`, which leaves
@@ -827,15 +970,18 @@ queue, due one minute later, the delay doubling with each further deferral
 up to 1,024 minutes, retimes a batch's credits to that instant, and emits the
 event with `deferred_until` set and the participant's holder named in its
 detail. Work waiting on an archive backlog or on room
-leases reserve (or finished participants whose reports wait) is retried until
-the commit, release, or publication that makes room; work
-waiting on the byte cap is skipped after the 1,024-minute retry; work no
+local leases reserve is retried until the commit or release that makes room;
+a participant step waits only on the byte cap, since it needs no other room
+(a late step of a participant whose record is a hot candidate waits like
+other work); work waiting on the byte cap is skipped after the 1,024-minute retry; work no
 commit or release can make room for, and steps bound to their boundary time
 (an acquisition, a grant, an activation, a consumption, an expiry, a single
 step), are skipped at once. While a deferral waits the queue is not empty, so
 the run cannot seal. Adapter packets a plugin scheduled are skipped, because
 their sender (the force-supply reference) dispatches again every consumption
-without an outcome. A batch skipped for room, or a deferred batch whose
+without an outcome. The same holds for an adapter's observation head skipped
+while records wait: it is skipped, not deferred, and its provider sends it
+again when room returns, as for any host packet. A batch skipped for room, or a deferred batch whose
 output account changed revision while it waited or whose output key another
 request took, leaves its execution pending. The acknowledgement the plugin
 schedules to the production plugin once a batch settles carries `settled_at`,
@@ -843,11 +989,19 @@ the instant the credits settled.
 
 A resend whose outcome is already recorded settles nothing and leaves no
 event. What a completion step sets in motion (the production plugin's
-acknowledgement, an expiry tick) follows only an applied outcome. An expiry
-skipped for room stops the plugin's expiry ticks, which would otherwise meet
-the same root at the same instant without end; the next applied archive
-commit schedules a tick while an expiry is due, and
+acknowledgement, an expiry tick) follows only an applied outcome. A local
+lease expiry skipped for room leaves the plugin's expiry ticks running for
+external participants only: a successor at the same instant whose payload
+carries `"external_only": true` expires participants and cleans up aborting
+leases, and never retries the local expiry, which would meet the same root
+and skip again at every boundary. An external participant expiry skipped as
+`root_limit` stops the ticks, for the same reason. The next applied archive
+commit schedules a tick of every kind while an expiry is due, and
 `enqueue_resource_completion_expiry_tick` queues one for a host application.
+The tick is a public ingress, so any sender may queue the `external_only`
+payload; it asks for a subset of the tick's work, which is harmless. A local
+expiry due later than a skipped one, or one a release has since unblocked,
+also waits for that commit, a grant, or a host tick.
 
 What still fails a resource boundary is an invalid record or an engine
 invariant: an archive object that is missing, forged, or unreadable during a
@@ -947,6 +1101,33 @@ it gains one (some 250 KB for 10,000 accounts). It declares the read of
 `whole_resource_root_in_view` reads every bucket. A consumption names the
 fulfillment it recorded (`ResourceConsumption::fulfillment`), so a reader
 attaches both by naming the consumption.
+
+An external completion participant leaves
+`ExternalCompletionParticipantBookV1::grants`, the live participants, in the
+operation that ends it (completed, released, expired, or rejected): it moves
+to `terminal_grants`, joins the archive queue
+(`ResourceState::terminal_archive_waiting`; a completed one once its reports
+settle), becomes a hot archive candidate when room allows, and leaves the
+root at a later archive commit. Each `terminal_grants` entry is exactly one of
+awaiting its report, a hot candidate, or waiting. `grants` therefore holds
+held, prepared, and consumed participants only, and a state with an ended
+participant in `grants` does not validate. The
+`MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL` bound (1,024) caps live participants;
+live participants, completed ones awaiting a report, and waiting participant
+records stay within it together, and waiting outcomes within
+`MAX_WAITING_RESOURCE_OUTCOMES` (see the archive queue above). `ExternalCompletionParticipantBookV1::participant` reads live,
+then terminal (hot or waiting) participants, and `ended_without_completion` an ended
+one that did not complete. A coordinating plugin reads its participant with
+`external_completion_participant_in_view` (view, acquisition): the live root,
+then the participant's hot terminal bucket, then the archive through the
+view's plugin archive provider. Its system or command declares the live
+root's read and `resource_hot_terminal_state_key()`; the archive objects
+need no declaration. An `Err` means the root or the archive could not be
+read (`invalid_archive` for an archive object that is missing, forged, or
+malformed), so the caller fails its boundary, never records a rejection. A
+host reads the same participant with
+`resource_external_completion_participant` (the run, its resource archive
+store, the acquisition).
 
 An archive commit never fails for capacity. A commit that went stale because
 another commit or an operation settled first is a terminal no-op: its receipt

@@ -316,8 +316,23 @@ package-owned archive protocol:
   execution, a completion lease released or expired without binding one once
   its participant grants ended, and any other outcome. Nothing a root settles
   stays in it for life. An expired lease leaves only once the host passes
-  the resource participant's expiry back (`AcknowledgeParticipantReleased`
-  carrying the expired grant), since its participant grant must have ended.
+  the resource participant's end back (`AcknowledgeParticipantReleased`
+  carrying the expired, released, or rejected grant), since its participant
+  grant must have ended. The resource plugin moves an ended participant out
+  of its live participants (`ExternalCompletionParticipantBookV1::grants`)
+  in the operation that ends it, to the resource archive queue (when the
+  candidate room is full), a hot terminal record, and then the resource
+  archive, so the host reads the grant with
+  `canwu_resource::resource_external_completion_participant` (the run, the
+  resource archive store, the acquisition), not from `grants`; the
+  acknowledgement applies from the queued or hot record or the archive
+  alike. The resource step that completes a participant (like every step of a
+  granted participant) never waits for archive room, so it is deferred only
+  for the live root's byte cap (`root_limit`); output batches that credit through
+  a participant's certificate are ordinary work, deferred while resource
+  records wait for the archive. A
+  rejected resource participant (its prepare found an exact resource target
+  moved) is acknowledged from `Held` like a released one.
   A re-sent operation whose outcome was archived is applied again: once a
   cancelled order's residue is archived, a re-sent `CreateWorkOrder`
   recreates the order.

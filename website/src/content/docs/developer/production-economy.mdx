@@ -308,7 +308,7 @@ enqueue_resource_account_capacity(
 
 ## 修订运行预算
 
-运行预算（`RunBudgetRevisionV1`）为完成租约定下全局总量（`total_completion_units`、`shared_pending_slots`），并为每个权限主体和操作命名空间各设一个[运行预算分区](/reference/terminology/)（`CompletionCapacityPartitionV1`，以 `CompletionPartitionKeyV1` 标识），分区按键严格升序排列。上层应用在运行开始前用 `install_run_budget` 安装预算；一旦租约账簿里有申请，或运行中有外部参与方授权，它就拒绝。政权更替、官署新设或裁撤时，上层应用通过[运行预算修订](/reference/terminology/)修订正在运行的根的预算：
+运行预算（`RunBudgetRevisionV1`）为完成租约定下全局总量（`total_completion_units`、`shared_pending_slots`），并为每个权限主体和操作命名空间各设一个[运行预算分区](/reference/terminology/)（`CompletionCapacityPartitionV1`，以 `CompletionPartitionKeyV1` 标识），分区按键严格升序排列。上层应用在运行开始前用 `install_run_budget` 安装预算；一旦租约账簿里有申请，或运行中有尚未结束（持有、已准备或已消耗）的外部参与方授权，它就拒绝；已结束的参与方不算在内。政权更替、官署新设或裁撤时，上层应用通过[运行预算修订](/reference/terminology/)修订正在运行的根的预算：
 
 ```rust
 enqueue_resource_run_budget_revision(

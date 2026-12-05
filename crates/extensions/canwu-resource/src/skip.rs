@@ -52,25 +52,39 @@ pub enum ResourceIngressSkipReasonV1 {
     /// makes at settlement: its binding to a tracked command, its provider
     /// and exact source, its certificate binding, its boundary time, the
     /// current version of the evidence it cites, or a credit of a production
-    /// output batch that the root refuses. The event's detail names the
-    /// check. Nothing was recorded, so a corrected request may use the same
-    /// operation key.
+    /// output batch that the root refuses. A late step (a release, prepare,
+    /// or consumption) of an external participant whose record the archive
+    /// has already taken is skipped this way too: the root no longer holds
+    /// the participant. The event's detail names the check. Nothing was
+    /// recorded, so a corrected request may use the same operation key.
     FailedSettlementChecks,
-    /// What the operation would leave does not fit the archive-candidate or
-    /// hot-outcome budget of the root, and an archive commit of every hot
-    /// candidate would make room. Nothing was recorded; send the same request
-    /// again once a commit has applied.
+    /// The archive backlog holds the work back, and archive commits make
+    /// room. Either what the operation would leave does not fit the
+    /// archive-candidate or hot-outcome budget of the root, and an archive
+    /// commit of every hot candidate would make room; this is also the case
+    /// for all work that needs a free slot while terminal records wait in
+    /// the archive queue, since they take every slot that frees. Or a new
+    /// external participant would break the participant bound or the
+    /// outcome bound, which live participants, ended ones not yet archived,
+    /// and the records waiting in the archive queue fill, although the
+    /// candidate room may have slots free; archive commits that drain the
+    /// queue make room. No later step of a granted participant is ever
+    /// skipped this way. The event's detail says
+    /// which. Nothing was recorded; send the same request again once a
+    /// commit has applied.
     ArchiveBacklog,
     /// What the operation would leave does not fit even beside an empty
     /// backlog: the room is reserved by admitted completion leases, or the
     /// budget is smaller than the operation. Room returns when leases
-    /// complete, are released, or expire, or with a larger budget; an
-    /// archive commit does not help until they do. For work an admitted
-    /// lease certifies, such as a production output batch, the room is held
-    /// by finished participants whose reports wait to publish; once they
-    /// publish, an archive commit makes room. The detail says when the work
-    /// would not fit even with an empty backlog and every reservation free:
-    /// work a plugin scheduled is then skipped, not deferred.
+    /// complete, are released, or expire, or with a larger budget; an archive
+    /// commit does not help until they do. A new external
+    /// participant is skipped this way too when the participant bound is
+    /// full and archive commits alone cannot drain it: completed
+    /// participants' reports fill it, or local leases reserve so much of the
+    /// candidate budget that a commit can promote no waiting record. The
+    /// detail says which, and when the work would not fit even with an
+    /// empty backlog and every reservation free: work a plugin scheduled is
+    /// then skipped, not deferred.
     ReservedCapacity,
     /// What the operation would leave passes another limit of the root, in
     /// practice its state byte cap. Work a plugin scheduled waits for room
