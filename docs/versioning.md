@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.28.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.29.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,383 @@ The workspace version is `0.28.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.29.0 is a pre-1.0 minor release with one package: a movement whose
+first leg starts part-way along its connection, with places typed as a node
+or a point on a connection, and a hold that now stops a leg under way where
+it stands (`canwu-routing`, `canwu-transport`, `canwu-movement`, `canwu-api`:
+downstream gap G-133). No persisted format number changes. One behaviour
+changes for every movement, with or without a start point: a `DelayLeg` hold
+of a leg under way now delays
+the leg's arrival by the time held, so a held leg can arrive later than it did
+under 0.28.0 (see "The semantic change" below). The plugin
+semantic hash of `canwu-movement` and the hash of its movement report
+knowledge schema change, so every checkpoint hash of a run that registers
+`MovementPlugin` changes. `TRANSPORT_SEMANTIC_VERSION` moves to
+`canwu-transport.v7`, a label that nothing hashes. The release is
+source-incompatible. `RoutingRequest` gains the public field `start`,
+`RouteLeg` the public field `start_bp`, `MovementLegHoldV1` the public fields
+`frozen_bp` and `remaining`, and `MovementOrderRecordV1` the public field
+`stopped_bp`, so a struct literal of any of them no longer compiles.
+`TransportExecution::current_endpoint` is now an `Option<RoutePlace>` (it was
+an `Option<String>`), and the movement report's places
+(`MovementReportV1::origin` and `last_known_endpoint`, and
+`MovementLegObservationV1::from`) are now typed as `RoutePlace`. So pin
+`=0.29.0` and write fresh saves;
+nothing written by 0.28.0 loads.
+
+**A movement whose first leg starts mid-connection, places typed as a node or
+a point on a connection, and a hold that stops a leg under way
+(`canwu-routing`, `canwu-transport`, `canwu-movement`, `canwu-api`: downstream
+gap G-133).** The proposal `docs/proposals/mid-connection-leg-start.md`, this
+entry, the rustdoc, and the `DelayLeg` bullet and "Starting mid-connection"
+section of the `canwu-movement` README are the contract.
+
+The semantic change, which applies to every held leg under way:
+
+- **Under 0.28.0** a `DelayLeg` hold of a leg already under way replaced the
+  leg's arrival with the hold's `until`. A hold whose `until` was before the
+  leg's scheduled due (its actual departure plus its planned duration, the
+  arrival planned for it) was refused, so it changed nothing.
+- **From 0.29.0** the same hold stops the leg at its present point when it
+  settles. The leg stands there until `until`, then walks the rest at the
+  planned pace: arrival = `until` + (planned minutes − minutes walked before
+  the hold). The minutes left are never prorated again from the point.
+- **Every leg, not only mid-connection starts.** The rule applies to any
+  departed leg on any connection, whether or not its plan has a start point.
+- **A hold now delays the arrival by the time held**, which is `until` minus
+  the time the hold settled. A host that sized a hold as "until the new
+  arrival" now sees the leg arrive later, by the planned minutes the leg had
+  left. Example: a 10-minute leg departs at 10 and is held at 12 until 40.
+  Under 0.28.0 it arrived at 40. Now it stands at 2,000 basis points until 40
+  and arrives at 48.
+- **`until` may be any time from the settling boundary on**, also before the
+  scheduled due. Such a hold is now applied; 0.28.0 refused it.
+- **Later holds.** A hold set while the leg stands keeps the point and the
+  minutes left. A hold set after an earlier hold's `until` has passed, while
+  the leg walks again, stops it where it has walked to.
+- **A hold that reaches the node applies at the node.** A hold set once the
+  leg has walked all its planned minutes holds it at the connection's `to`
+  node until `until`. `MovementState::present_place` reads that node, never
+  9,999. Such a hold must settle in the boundary of the arrival, before it.
+  An operation acts before a due packet admitted in the same boundary, but a
+  command's operation settles in the boundary after the command's own, so a
+  command sent for the arrival's instant acts after the leg has arrived and
+  is rejected. An incident queued for that instant acts before the arrival.
+- **A hold of a leg that has not departed is unchanged**, in behaviour and in
+  bytes.
+
+The hold's new persisted fields are optional and omitted from JSON when
+absent, so every existing record keeps its bytes:
+
+- `MovementLegHoldV1::frozen_bp: Option<u32>`: the point the hold stops the
+  leg at, in basis points of the leg's connection from the connection's own
+  `from` node (10,000 when the leg had reached its node).
+- `MovementLegHoldV1::remaining: Option<SimDuration>`: the planned minutes the
+  leg walks after `until`.
+- `MovementOrderRecordV1::stopped_bp: Option<u32>`: the point the current leg
+  had reached when it failed while it carried a hold under way. The hold ends
+  at the failure, so without this field the point would be lost. A reroute or
+  the close of the execution clears it.
+
+A hold of a leg under way carries both hold fields; a departure hold carries
+neither. The new `MovementLegHoldV1::held_due()` is the due a hold sets:
+`until` plus `remaining`. On an arrival hold `until` is therefore when the leg
+walks on, not when it arrives. `extension()` now measures from `held_due()`,
+so with `retime_later_legs` it is the arrival's delay that moves
+`schedule_shift` and the later legs' booking windows.
+
+The rest of the package is the start point. Before 0.29.0 every route leg ran
+node to node. A traveller who had to leave from part-way along a connection
+was planned from one of the connection's nodes, so every reader placed it at
+that node from departure, and a reroute before any failure restarted there.
+
+What changed:
+
+- **A plan's first leg may carry a start point.** `RouteLeg::start_bp` counts
+  basis points along the leg's own connection from the connection's `from`
+  node; `CONNECTION_BASIS_POINTS` (10,000) is its `to` node. A `start_bp` of 0
+  is an ordinary leg and is omitted from JSON. Only the first leg of a plan
+  may carry one. `RouteLeg::from` still names the connection's node, not where
+  the traveller stands; `RouteLeg::start_place()` gives that.
+- **The planner prorates once.** A host plans with `RoutingRequest::start`, a
+  `RouteStart { connection, start_bp }` whose connection must leave the
+  request's `origin`, and with the network's full minutes. The first leg takes
+  `ceil(full × (10,000 − start_bp) / 10,000)` minutes, where `full` is the
+  connection's whole traversal at the leg's departure, after any edge
+  condition adjusts it. The arithmetic is exact integers in `u128`, and a
+  part-minute rounds up. The search then continues from the connection's `to`
+  node at that leg's arrival, so `FifoDijkstraV1`, `BoundedLabelCorrectingV1`,
+  and a compiled `RoutingIndex` plan alike. Nothing downstream prorates again:
+  transport and movement time a leg by its planned duration, as before.
+- **A start at 0 is no start.** `RoutingRequest::effective_start()` reads a
+  `RouteStart` whose `start_bp` is 0 as `None`. `plan_route`,
+  `RoutingIndex::plan_route`, and both `RoutingCache` keys use it, so such a
+  request has the plan, the plan digest, and the cache key of a request
+  without `start`. The connection it names is neither pinned nor checked, even
+  when it is unknown or does not leave the origin.
+- **The execution's endpoint is the point from installation.**
+  `TransportExecution::current_endpoint` is an `Option<RoutePlace>`.
+  Installing an itinerary sets it to the first leg's `start_place()`. So an
+  execution whose first leg starts mid-connection reads `OnConnection {
+  connection, bp }` from installation, also while it waits for its planned
+  departure, until the leg arrives; then it reads `Node(to)`. The endpoint
+  never reads either node before that. The movement itself waits at the point
+  until the leg departs and then walks on (see "The present point").
+- **Reports name the point.** `MovementReportV1::origin` and
+  `last_known_endpoint` and `MovementLegObservationV1::from` are `RoutePlace`.
+  `origin` keeps the point for the movement's life. `last_known_endpoint` is
+  the node of the latest arrival the observer sees, or else the origin. Once
+  any itinerary revision the observer sees has started mid-connection, the
+  place where the latest revision it sees starts replaces that node when the
+  revision was installed after the latest visible arrival. That place is the
+  point, or the node a later reroute leaves from. A movement that never stood
+  on a connection keeps the node-only reading and its bytes.
+- **A node place keeps its bytes.** `RoutePlace` is an untagged enum. `Node`
+  encodes as the bare id string, exactly as the `String` and `RoutingNodeRef`
+  fields did. `OnConnection` encodes as `{"connection": .., "bp": ..}`, with
+  `bp` in the connection's own frame, and refuses any other field, so strict
+  loading cannot read a mixed object as either arm.
+- **The present point.** `MovementState::present_place(execution, at)` says
+  where a movement stands at `at`, a time no earlier than the latest operation
+  on it:
+  - until its current leg departs, the execution's endpoint;
+  - while the leg is under way, `start_bp + floor((10,000 − start_bp) ×
+    walked / D)`, where `D` is the leg's planned (prorated) duration and
+    `walked` is the minutes walked, clamped to `0..=D`: the time since the
+    actual departure, or, after a hold's `until` has passed, the minutes
+    walked before the hold plus those since its `until`. Progress floors, so
+    the point is never ahead of the traveller;
+  - from when a hold under way settles until its `until`, the point the hold
+    stopped the leg at;
+  - short of arrival the point is capped at 9,999, one basis point from the
+    node, except under a hold at the node, which reads the node;
+  - after the leg failed under way, the point it had reached at the failure:
+    `stopped_bp` when the leg carried a hold under way, else the point at the
+    failure time.
+
+  A point of 0 reads as the leg's `from` node and 10,000 as its `to` node.
+- **A reroute leaves from where the movement stands**, as `present_place`
+  reads it at the reroute:
+  - A departed leg must still arrive or fail before a reroute. A leg under
+    way is therefore rerouted in two steps at the same instant: `FailLeg`,
+    which carries the host's cause, then `Reroute`. No instant is spent at a
+    node.
+  - Standing at a node with no leg failed on the way, the replacement's first
+    leg leaves that node with no start point, as before.
+  - Standing mid-connection, the replacement's first leg starts on the same
+    connection at the same point, or on the reversed connection (the one
+    whose `from` and `to` are swapped) at 10,000 minus it. This holds for a
+    movement that still waits at its start point, and for a mid-connection
+    start after a leg failed on the way, where the point is the one the
+    failed leg reached.
+  - After a leg failed on the way, a replacement may still start at any
+    node, as before.
+  - Anything else is refused as `start_point_mismatch` (below).
+- **A reroute moves the endpoint.** A reroute whose first leg starts
+  mid-connection moves `current_endpoint` to that point. One whose first leg
+  leaves a node moves the endpoint to that node when the movement has stood
+  on a connection: it stands on one, or an earlier itinerary started
+  mid-connection, also when that itinerary's first leg has since reached a
+  node. The movement then stands at the node, `present_place` and the
+  reports' `last_known_endpoint` read it, and a further reroute from that node
+  is accepted. An execution that never stood on a connection keeps its
+  endpoint, as before 0.29.0, and its bytes.
+- **Refused start points are recorded rejections.** At order admission the
+  movement lifecycle checks the start points before the order's other
+  validation, and a reroute checks them with the replacement's plan. Each
+  refusal is a `Rejected` outcome of the operation key with its own code
+  (below). The command is accepted and the boundary settles; none fails a
+  boundary or produces `InvalidDomainRecord`.
+- **Routing and transport refuse with typed values, not text.**
+  `plan_route` returns `RoutingError::StartRefused(LegStartRefusal)` for a
+  `start_bp` at or above 10,000, and
+  `RoutingError::InvalidStart(InvalidRouteStart)` for a start on a connection
+  the network does not hold (`UnknownConnection(id)`) or one that does not
+  leave the origin (`NotFromOrigin(id)`). `install_initial_itinerary` and
+  `reroute` return `TransportError::LegStart(LegStartRefusal)`, and
+  `MovementOrder::validate` returns
+  `MovementOrderError::LegStart(LegStartRefusal)`.
+- **Restore re-checks every point.** The runtime validator, which phase 8 and
+  restore both run, now checks:
+  - the start points of every persisted itinerary revision;
+  - an `OnConnection` endpoint: `bp` within 1..=9,999, equal to the active
+    revision's first-leg start place, with that leg not yet arrived and
+    `current_leg_index` 0;
+  - a hold of a departed leg: an arrival hold with both `frozen_bp` and
+    `remaining` (one without them is refused), `remaining` between 0 and the
+    leg's planned duration, `frozen_bp` equal to `point_on_leg` after the
+    planned minutes less `remaining`, and the pending arrival due equal to
+    `until` plus `remaining`;
+  - a departure hold: neither field, and `until` no earlier than the
+    departure it replaced;
+  - `stopped_bp`: only on the current leg, failed after departing, between
+    the leg's `start_bp` and the point it would have reached unheld at the
+    failure, and never above 10,000.
+
+  Each failure is a corrupt record, not a refused operation: a
+  `MovementErrorCode::InvalidState` error, which reads as
+  `ErrorCode::InvalidDomainRecord`.
+- **Correspondence is unchanged.** `canwu-correspondence` reroutes a carrier
+  from its execution's endpoint node. Its requests never set a start, so the
+  endpoint is always a node; an `OnConnection` endpoint is reported as an
+  invalid record, never misread as a node. Its semantic hash does not move.
+
+What keeps its bytes:
+
+- A `RoutingRequest` without a start and its `RoutingCache` key; a `RouteLeg`
+  and a `RoutePlan` whose `start_bp` values are all 0, and their plan digests.
+  `ROUTING_ALGORITHM_VERSION` stays `canwu-routing.v2`: a plan without a start
+  is the same plan.
+- A `TransportExecution` whose endpoint is a node, so every existing
+  correspondence and movement runtime record. A node-start reroute of an
+  execution that never stood on a connection leaves the endpoint as it was.
+- A departure hold, and an order record without a stopped point.
+- A movement report whose places are all nodes and whose hold, if any, is a
+  departure hold. The report knowledge schema id stays at version 1.
+- Snapshot, continuation checkpoint, and journal formats: no format number
+  moves.
+- Within one build, a run planned with a start at 0 has the same checkpoint
+  hash as the same run planned without a start.
+
+What moves besides the two hashes: the arrival time of any leg held under
+way, and the bytes of a hold under way and of an order record with a stopped
+point, which carry the new fields.
+
+New public items:
+
+- `canwu-routing`: `RoutingRequest::start`,
+  `RoutingRequest::effective_start()`, and `RouteStart`;
+  `RouteLeg::start_bp` and `RouteLeg::start_place()`;
+  `RoutePlace` (`Node`, `OnConnection`) with `node()` and `on_connection()`;
+  `ConnectionPoint`; `CONNECTION_BASIS_POINTS`; `LegStartRefusal` (`EmptyLeg`,
+  `OutOfRange`, `NotFirstLeg`) with `as_str()`; `InvalidRouteStart`
+  (`UnknownConnection`, `NotFromOrigin`); `check_start_bp`,
+  `check_leg_starts`, `prorated_leg_duration`, and `point_on_leg`;
+  `RoutingError::StartRefused(LegStartRefusal)` and
+  `RoutingError::InvalidStart(InvalidRouteStart)`.
+- `canwu-transport`: `current_endpoint: Option<RoutePlace>`;
+  `TransportError::LegStart(LegStartRefusal)` and
+  `MovementOrderError::LegStart(LegStartRefusal)`.
+- `canwu-movement`: `MovementState::present_place`; the four
+  `MovementErrorCode` variants below; the report places as `RoutePlace`;
+  `MovementLegHoldV1::frozen_bp`, `remaining`, and `held_due()`;
+  `MovementOrderRecordV1::stopped_bp`.
+- `canwu-api` re-exports every `canwu-routing` item above.
+
+The four refusal codes (`MovementErrorCode`, with the wire name and the
+`ErrorCode` each maps to through `From<MovementError> for CanwuError`):
+
+- `StartPointEmptyLeg`, `start_point_empty_leg`, `ValueOutOfRange`: the first
+  leg's `start_bp` is exactly 10,000, so the leg would be empty
+  (`LegStartRefusal::EmptyLeg`).
+- `StartPointOutOfRange`, `start_point_out_of_range`, `ValueOutOfRange`: the
+  first leg's `start_bp` is above 10,000 (`LegStartRefusal::OutOfRange`).
+- `StartPointNotFirstLeg`, `start_point_not_first_leg`, `InvalidPayload`: a
+  leg other than the plan's first has a `start_bp` above 0
+  (`LegStartRefusal::NotFirstLeg`). A range refusal on the first leg comes
+  first.
+- `StartPointMismatch`, `start_point_mismatch`, `InvalidPayload`: a reroute's
+  first leg does not start where the movement stands. With no leg failed on
+  the way, that is a movement standing mid-connection whose replacement
+  leaves a node or another point, and a movement standing at a node whose
+  replacement starts mid-connection. After a leg failed on the way, it is a
+  mid-connection start that is not the point the failed leg reached. A
+  replacement that leaves the wrong node, for a movement standing at a node
+  with no failed leg, keeps its old code, `invalid_operation`.
+
+Upgrade notes:
+
+- **Re-size every `DelayLeg` on a leg under way.** `until` is now when the
+  leg walks on, not when it arrives. To delay an arrival by some minutes, hold
+  for that many minutes: `until` = now + the delay. A host that passed the
+  wanted arrival as `until` now passes the wanted arrival minus the planned
+  minutes the leg has left; otherwise the leg arrives that much later.
+- **Lift a hold under way with `until` = now.** The leg walks on at once and
+  arrives after the minutes it had left. Under 0.28.0 the lift was `until` =
+  the scheduled due, which is still how a departure hold is lifted.
+- **Read a held arrival from `MovementLegHoldV1::held_due()`**, not from
+  `until`.
+- A hold of a leg under way whose `until` is before the scheduled due is no
+  longer refused. Code that relied on that rejection checks the time itself.
+- Add `frozen_bp: None, remaining: None` to every `MovementLegHoldV1` literal
+  and `stopped_bp: None` to every `MovementOrderRecordV1` literal.
+- Add `start: None` to every `RoutingRequest` literal and `start_bp: 0` to
+  every `RouteLeg` literal. Neither struct has a `Default`.
+- An exhaustive match on `MovementErrorCode`, `RoutingError`,
+  `TransportError`, or `MovementOrderError` adds the new arms.
+- Code that read `current_endpoint` as a string reads
+  `.as_ref().and_then(RoutePlace::node)`, and decides what an `OnConnection`
+  endpoint means for it if its plans can start mid-connection.
+- Code that reads a movement report handles both arms of `origin`,
+  `last_known_endpoint`, and a leg's `from`. In JSON a node is still a string;
+  a point is an object.
+- To start a movement mid-connection, plan with `RoutingRequest::start` and
+  the network's full minutes. Do not shorten the connection yourself: the
+  planner prorates. A hand-built plan prorates its first leg with
+  `prorated_leg_duration`.
+- To reroute a leg under way, read `MovementState::present_place` at that
+  instant, plan with a `RouteStart` on the same connection at the same `bp`
+  or on the reversed connection at `10,000 − bp`, then send `FailLeg` and the
+  `Reroute` at that same instant. Take the point from `present_place`, not
+  from your own progress arithmetic: the reroute check compares it exactly.
+- For a start at a node, leave `start` as `None`. A `start` with `start_bp` 0
+  is the same request.
+- A run that registers `MovementPlugin` gets new checkpoint hashes. Records
+  without points, holds under way, or stopped points keep their bytes.
+
+Known limits:
+
+- A hand-built plan must prorate its first leg itself. The executors have no
+  network, so they check only the start point's range and position, not that
+  the planned times were prorated.
+- The first leg carries the connection's whole risk and resource cost; they
+  are not prorated.
+- A start mid-connection still obeys the connection's timetable: `Departures`
+  slots, `Recurring` offsets, closures, and the availability window apply as
+  for a whole traversal, so a traveller already on the connection waits at
+  its point for the next slot or for a closure to end.
+- Under an edge condition the per-mille adjustment rounds up first and the
+  proration rounds up after it, which can be one minute above a single exact
+  rounding.
+- The movement plugin does not hold the network, so the reversed connection
+  is the one whose `from` and `to` are swapped among the execution's planned
+  legs. A second connection between the same two nodes in that direction
+  matches as well.
+- A failed leg leaves `current_endpoint` where it was (the itinerary's start
+  point, or the last node); only `present_place` gives the failure point. A
+  report's `last_known_endpoint` likewise names a start point, a reroute's
+  start, or an arrival, and does not follow a point a hold stopped the leg at.
+- An ordinary leg of zero minutes reads `OnConnection` at 9,999 between its
+  departure and its arrival at the same instant.
+- `RoutePlace` is the workspace's first untagged enum. It needs a
+  self-describing format, `serde_json::from_str` fails on `bp` when
+  `arbitrary_precision` is enabled by feature unification, and a mismatch
+  reports serde's generic "did not match any variant".
+- A plan-chain error on restore still maps through `InvalidOperation`
+  (`InvalidPayload`), as before; only the point checks above are
+  `InvalidState`.
+- The search's step record grows from 48 to 56 bytes for the start point. No
+  before-and-after figure from `examples/routing_scale.rs` was taken.
+
+Semantic hashes (BLAKE3, lowercase hex, of one line, with one space after each
+comma, colon, and semicolon).
+
+- `canwu-movement` plugin semantic hash (`MOVEMENT_SEMANTIC_HASH`):
+  `e01d702b…826f` →
+  `e9a010dbb723fd69e5ed15ffefacd84924b3e108d485193da3d4204bd4bf18b8`, of `canwu-movement plugin semantic hash
+  0.29.0: a plan's first leg may start at a point on its connection, refused
+  at its far end, beyond it, or on a later leg with its own code; a movement
+  stands at that point from installation; a reroute leaves from where the
+  movement stands, a point on a connection included, and once it has stood on
+  a connection a node-start reroute moves it to that node; a hold of a leg
+  under way freezes it at its present point until the hold ends and delays
+  its arrival by the minutes held, on every leg`.
+- `canwu-movement` movement report knowledge schema hash: `33d6f3ab…ed28` →
+  `6b8c8a038640b5d9bb927e6348c02c5ea17d56cebcd4c8c3b5968dcc49b2088a`, of `canwu-movement movement_report knowledge schema 0.29.0:
+  MovementReportV1 origin and last_known_endpoint and MovementLegObservationV1
+  from are RoutePlace, a node id or a point on a connection; MovementLegHoldV1
+  frozen_bp and remaining`.
 
 Version 0.28.0 is a pre-1.0 minor release. Its changes come from two engine
 findings, each described below under its own lead: ended external completion

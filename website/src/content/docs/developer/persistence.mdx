@@ -187,17 +187,20 @@ assert_eq!(continued.checkpoint_hash(), canwu.checkpoint_hash());
 ## 版本与存档兼容
 
 :::note
-参伍 0.28.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 4。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.28.0 引擎只能加载 0.28.0 写出的存档。0.27.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
+参伍 0.29.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 4。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.29.0 引擎只能加载 0.29.0 写出的存档。0.28.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
 :::
 
-参伍 0.28.0 是次版本，没有改变任何引擎格式编号。资源插件改变了它为外部参与方保存的内容；资源插件、生产插件和 `canwu-force-supply-reference` 参考整合包改变了语义哈希，所以注册了其中任何一个的运行，其每个检查点哈希都会改变；请固定 `=0.28.0` 并重新写出存档，0.27.0 写出的存档都不能加载：
+参伍 0.29.0 是次版本，没有改变任何引擎格式编号。移动插件改变了它为从连接中途出发的移动、以及在途而被滞留的路段保存的内容；它的语义哈希和移动报告知识 schema 的哈希都改变了，所以注册了 `MovementPlugin` 的运行，其每个检查点哈希都会改变。引擎还更换了内存状态所用的集合库，存档字节不因此改变。请固定 `=0.29.0` 并重新写出存档，0.28.0 写出的存档都不能加载：
 
-- **已结束的外部参与方离开资源根。** 外部参与方结束时（完成、被释放、过期，或准备被拒绝），会在结束它的那次操作里离开存活列表 `grants`，并像已完成的参与方一样归档，键和记录形状不变。1,024 个外部参与方的上限现在计算存活的参与方、等待报告的已完成参与方和在归档队列中等待的参与方记录；已归档的参与方不再计入，长期运行不会再被已结束的参与方占满。参与方不再预留归档空间，参与方一旦获得授权，它的步骤也不会因归档空间而被跳过或推迟：归档候选已满时，它的记录和结果在新的、会存入存档的归档队列 `ResourceState::terminal_archive_waiting` 里等待，直到归档提交腾出空间。需要等待的是新的授权：归档队列或参与方上限已满时，它会以 `archive_backlog` 或 `reserved_capacity` 被跳过（见[完成租约](/developer/production-economy/#完成租约)）。
-- **归档队列不空时继续归档。** 只要 `terminal_archive_waiting` 不为空，上层应用就必须继续提交归档，而不是只在常驻记录超过某个阈值时才提交，否则新的授权会一直被挡住；`hot_terminal_records()` 不包含排队中的记录。要查找之前的参与方，请用 `external_completion_participant_in_view` 或 `resource_external_completion_participant` 读取，它们也会查找归档：参与方的归档提交之后，`ExternalCompletionParticipantBookV1::participant` 就找不到它了。
-- **租约的其他授权随之过期。** 一个有多个参与方的完成租约中，只要有一项授权到期，同一租约中其他持有或已准备的授权现在会在同一个边界过期，并退回预留的数量。0.28.0 之前，这个边界会失败。
-- **需要修改的代码。** `ResourceState` 新增了一个公开字段，所以对它使用结构体字面量或穷尽模式的代码不能再编译。从 `grants` 读取已结束参与方的代码，要改为读取 `terminal_grants` 或上面的读取函数。生产插件现在会确认准备被拒绝的参与方，力量补给参考整合包会确认已完成的参与方。参与方的归档提交之后，迟到的 `CompleteExternalParticipant` 现在记为一条 `not_found` 拒绝并占用它的操作键（0.27.0 总是生效）。
+- **在途路段的滞留现在会推迟到达。** 0.29.0 之前，对已出发的路段发送 `DelayLeg`，是把到达时刻改为 `until`。现在路段停在原地直到 `until`，之后再走完剩下的计划分钟数，所以会比 `until` 晚到这么多分钟。每个在途而被滞留的路段都是如此，不只是从连接中途出发的移动。原来把期望的到达时刻写进 `until` 的上层应用，现在要按想推迟多久来设置滞留。尚未出发的路段，滞留的效果不变（见[路段计时](/architecture/routing-movement/#路段计时)）。
+- **新增的可选字段，不存在时省略。** 在途路段的滞留会保存它停下的点和剩余的分钟数（`MovementLegHoldV1::frozen_bp` 和 `remaining`）；路段带着这种滞留失败时，移动命令的记录会保存 `stopped_bp`。计划的第一个路段可以保存起始点（`RouteLeg::start_bp`，为 0 时省略），路由请求可以带可选的 `start`。没有用到这些字段的记录，字节与以前完全相同。
+- **位置是一个节点，或连接上的一点。** 运输执行的 `current_endpoint`，以及移动报告的 `origin`、`last_known_endpoint` 和各路段的 `from`，现在都是 `RoutePlace`：`Node`，或带有连接和基点的 `OnConnection`。节点仍然编码为它的 ID 字符串，与以前完全相同；只有连接上的点是新的编码，是一个对象，例如 `{"connection": "b-a", "bp": 5761}`。`RoutePlace` 是不带标签的枚举，需要 JSON 这类自描述格式；如果 Cargo 的特性统一（feature unification）打开了 `serde_json` 的 `arbitrary_precision`，读取 `bp` 会失败。`TRANSPORT_SEMANTIC_VERSION` 现在是 `canwu-transport.v7`，这个标签不参与任何哈希（见[从连接中途出发](/architecture/routing-movement/#从连接中途出发)）。
+- **恢复时检查新字段。** 存档里的起始点、连接上的端点、滞留让路段停下的点或路段失败时停下的点如果前后不一致，存档会以 `InvalidDomainRecord` 被拒绝。
+- **需要修改的代码。** `RoutingRequest`、`RouteLeg`、`MovementLegHoldV1` 和 `MovementOrderRecordV1` 新增了公开字段，所以它们的结构体字面量要分别补上 `start: None`、`start_bp: 0`、`frozen_bp: None` 和 `remaining: None`、`stopped_bp: None`。把 `current_endpoint` 当作字符串读取的代码，或把报告中的位置当作节点 ID 读取的代码，要处理 `RoutePlace` 的两个分支。对 `MovementErrorCode`、`RoutingError`、`TransportError` 或 `MovementOrderError` 的穷尽匹配要补上新分支。被滞留路段的到达时刻请从 `MovementLegHoldV1::held_due()` 读取，不要读 `until`。要解除在途路段的滞留，请把 `until` 设为当前时刻。
 
-存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.28.0 条目。
+存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.29.0 条目。
+
+0.29.0 之前的次版本参伍 0.28.0 没有改变任何引擎格式编号。资源插件改变了它为外部参与方保存的内容；资源插件、生产插件和 `canwu-force-supply-reference` 参考整合包改变了语义哈希，所以注册了其中任何一个的运行，即使引擎版本相同，也不能加载 0.27.0 的存档。外部参与方结束时（完成、被释放、过期，或准备被拒绝），会在结束它的那次操作里离开存活列表 `grants`，并像已完成的参与方一样归档；1,024 个外部参与方的上限不再计入已归档的参与方。归档候选已满时，已结束参与方的记录和结果在新的、会存入存档的归档队列 `ResourceState::terminal_archive_waiting` 里等待，新的授权则以 `archive_backlog` 或 `reserved_capacity` 被跳过，直到归档提交腾出空间，所以只要这个队列不为空，上层应用就必须继续提交归档。一个有多个参与方的完成租约中，只要有一项授权到期，同一租约中其他持有或已准备的授权就在同一个边界过期，而此前这个边界会失败。`ResourceState` 新增了一个公开字段；从 `grants` 读取已结束参与方的代码，当时要改为读取 `terminal_grants`，或使用 `external_completion_participant_in_view` 和 `resource_external_completion_participant` 这两个读取函数；参与方的归档提交之后，迟到的 `CompleteExternalParticipant` 记为一条 `not_found` 拒绝。存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.28.0 条目。
 
 0.28.0 之前的次版本参伍 0.27.0 没有改变任何引擎格式编号，也没有改变任何插件的语义哈希。删除任何种类的领域记录后，留下的墓碑从此不带载荷，载荷读出来是 JSON `null`；墓碑仍带有载荷的存档或初始场景会被拒绝。拥有只可创建记录种类的插件可以让记录退役（不指定后继记录），之后再删除它。`CanwuRun` 新增了必须实现的方法 `kept_domain_record_version`，逐条解码所读记录的代码要跳过已删除的记录。资源插件中，准备被拒绝的参与方被释放时结算为 `Applied`，被释放或过期的参与方只释放它自己的锁，另一个申请下存活的参与方正在使用的授权 ID 会以 `idempotency_conflict` 被拒绝。存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.27.0 条目。
 

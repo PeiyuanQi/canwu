@@ -27,6 +27,7 @@ fn plan(stops: &[&str]) -> RoutePlan {
             mode: TransferMode::Foot,
             planned_departure_at: SimTime::from_minutes(index * 10),
             planned_arrival_at: SimTime::from_minutes(index * 10 + 10),
+            start_bp: 0,
         })
         .collect::<Vec<_>>();
     let arrival = legs.last().unwrap().planned_arrival_at;

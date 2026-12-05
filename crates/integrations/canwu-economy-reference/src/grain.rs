@@ -3972,6 +3972,7 @@ fn route_plan(at: SimTime, month: u16, alternate: bool) -> Result<RoutePlan, Gra
             destination,
             departure_at: at,
             policy: RoutingPolicy::default(),
+            start: None,
         },
     )
     .map_err(|error| GrainLoopError::Routing(format!("{error:?}")))

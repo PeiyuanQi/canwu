@@ -78,6 +78,7 @@ fn routing_index_plans_as_plan_route_and_keeps_leg_order_on_ties() {
                 algorithm,
                 ..RoutingPolicy::default()
             },
+            start: None,
         };
         let cold = plan_route(&snapshot, &request).unwrap();
         assert_eq!(

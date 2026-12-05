@@ -99,6 +99,7 @@ fn chain() -> Result<(), Box<dyn std::error::Error>> {
         destination: RoutingNodeRef::new(format!("node/{}", NODE_COUNT - 1)),
         departure_at: SimTime::EPOCH,
         policy,
+        start: None,
     };
 
     let started = Instant::now();
@@ -248,6 +249,7 @@ fn grid_requests() -> Vec<RoutingRequest> {
             destination: node(to_row, to_column),
             departure_at: SimTime::EPOCH,
             policy: policy.clone(),
+            start: None,
         },
     )
     .collect()

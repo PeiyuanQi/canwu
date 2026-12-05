@@ -35,7 +35,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "canwu-api"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "canwu-core",
  "canwu-decision",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "canwu-core"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "imbl",
  "serde",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "canwu-decision"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "blake3",
  "canwu-core",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "canwu-event"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "canwu-core",
  "canwu-time",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "canwu-knowledge"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "blake3",
  "canwu-core",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "canwu-routing"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "blake3",
  "canwu-core",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "canwu-sim"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "blake3",
  "canwu-core",
@@ -128,14 +128,14 @@ dependencies = [
 
 [[package]]
 name = "canwu-time"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "canwu-transport"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "blake3",
  "canwu-core",

@@ -68,6 +68,7 @@ fn request(origin: &str, destination: &str, at: i64) -> RoutingRequest {
         destination: RoutingNodeRef::new(destination),
         departure_at: minutes(at),
         policy: RoutingPolicy::default(),
+        start: None,
     }
 }
 

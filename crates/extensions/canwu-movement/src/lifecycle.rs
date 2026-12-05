@@ -6,17 +6,18 @@ use crate::model::{
     MovementBookingBindingV1, MovementBookingRequestV1, MovementError, MovementErrorCode,
     MovementLegDueKind, MovementLegDueV1, MovementLegHoldV1, MovementLimitsV1,
     MovementObserverGrant, MovementObserverRole, MovementOperation, MovementOrderRecordV1,
-    MovementOrderRequestV1, MovementPoolOfferV1, MovementState, execution_keeps_booking, is_label,
-    planned_duration, route_leg, scheduled_arrival, validate_plan, within_time_bound,
+    MovementOrderRequestV1, MovementPoolOfferV1, MovementState, connection_ends,
+    execution_keeps_booking, freeze_under_way, is_label, planned_duration, point_under_way,
+    present_place, route_leg, scheduled_arrival, validate_plan, within_time_bound,
 };
 use canwu_api::{
     BoundaryId, CanwuError, CapacityBookingId, CapacityBookingRequestV1, CapacityBookingStatus,
     DomainRecord, DomainRecordRef, DomainRecordVersionRef, DomainReferenceTarget, EntityRef,
     EvidenceRef, Handoff, ItineraryRevision, ItineraryRevisionId, ItineraryRevisionReason,
     KnowledgeHolderRef, LegExecutionId, LegExecutionStatus, MovementInitiative,
-    MovementSubjectRole, PersonId, ReconciliationOutcome, SagaState, SimDuration, SimTime,
-    TransportCapacityPoolV1, TransportExecution, TransportExecutionId, TransportExecutionState,
-    allocate_capacity_bookings, delivery_completion_operation_key,
+    MovementSubjectRole, PersonId, ReconciliationOutcome, RouteLeg, RoutePlace, SagaState,
+    SimDuration, SimTime, TransportCapacityPoolV1, TransportExecution, TransportExecutionId,
+    TransportExecutionState, allocate_capacity_bookings, delivery_completion_operation_key,
 };
 
 /// Read access the lifecycle needs from the settlement view. Every answer is
@@ -309,6 +310,9 @@ impl MovementState {
     ) -> Result<(), MovementError> {
         let limits = MovementLimitsV1::CURRENT;
         let order = &request.order;
+        // A refused start point is refused with its own code before the
+        // order's structural check, which would refuse it untyped.
+        canwu_api::check_leg_starts(&order.plan.legs)?;
         order
             .validate()
             .map_err(|error| MovementError::invalid(format!("{error:?}")))?;
@@ -417,6 +421,7 @@ impl MovementState {
                 admitted_at: at,
                 pending_due: None,
                 hold: None,
+                stopped_bp: None,
                 schedule_shift: SimDuration::ZERO,
                 closed_at: None,
             },
@@ -911,21 +916,40 @@ impl MovementState {
                 "the named leg is not the current open leg",
             ));
         }
+        // A leg frozen by a hold under way keeps the point it stopped at;
+        // without one, the point follows from the failure time.
+        let stopped = match self.order_for_execution(execution_id) {
+            Some(record)
+                if status == LegExecutionStatus::Departed
+                    && record
+                        .hold
+                        .as_ref()
+                        .is_some_and(|hold| hold.leg == leg && hold.frozen_bp.is_some()) =>
+            {
+                point_under_way(execution, record, at)?.map(|(_, bp)| bp)
+            }
+            _ => None,
+        };
         self.execution_mut(execution_id)?
             .fail_current_leg(reason.to_owned(), at)?;
         self.release_leg_bookings(execution_id, |binding| binding.leg == leg, at)?;
-        self.clear_due(execution_id)
+        self.clear_due(execution_id)?;
+        self.order_mut(execution_id)?.stopped_bp = stopped;
+        Ok(())
     }
 
-    /// Holds the current leg until `until`: a departed leg's arrival due, or
-    /// the departure due of a leg that has not departed, moves to `until`,
-    /// and the order keeps this hold in place of any earlier one. `until` may
-    /// not precede the settling boundary, which would schedule due work in
-    /// the past, nor the due the hold replaced (the arrival scheduled when the
-    /// leg departed, or the departure pending when the leg was first held), so
-    /// a hold never makes a leg earlier than planned. No itinerary revision is
-    /// created. The latest hold's `retime_later_legs` decides whether the whole
-    /// time elapsed since the first bound is re-timed when the hold ends.
+    /// Holds the current leg until `until`, with no itinerary revision. A
+    /// leg that has not departed has its departure due moved to `until`, no
+    /// earlier than the departure pending when it was first held. A departed
+    /// leg stops at its present point from `at` until `until` and then walks
+    /// the planned minutes it had left: its arrival due moves to `until` plus
+    /// those minutes. A later hold while the leg is stopped keeps the point
+    /// and minutes; one after an earlier hold ended stops it where its walk
+    /// has reached. `until` may not precede the settling boundary, which
+    /// would schedule due work in the past. The order keeps this hold in
+    /// place of any earlier one, and the latest hold's `retime_later_legs`
+    /// decides whether the whole time elapsed since the first bound is
+    /// re-timed when the hold ends.
     fn delay_leg(
         &mut self,
         execution_id: TransportExecutionId,
@@ -952,12 +976,27 @@ impl MovementState {
             .iter()
             .find(|item| item.id == leg)
             .map(|item| item.status);
-        let (revision, kind, scheduled_at) = match (current, status) {
-            (Some((_, revision, _)), Some(LegExecutionStatus::Departed)) => (
-                revision,
-                MovementLegDueKind::Arrival,
-                scheduled_arrival(execution, leg)?,
-            ),
+        let (revision, kind, scheduled_at, frozen) = match (current, status) {
+            (Some((_, revision, index)), Some(LegExecutionStatus::Departed)) => {
+                // A leg under way stops where it stands until `until`, then
+                // walks the rest at the planned pace.
+                let departed_at = execution
+                    .legs
+                    .iter()
+                    .find(|item| item.id == leg)
+                    .and_then(|item| item.actual_departure_at)
+                    .ok_or_else(|| MovementError::state("the leg has not departed"))?;
+                let earlier = order.hold.as_ref().filter(|earlier| {
+                    earlier.leg == leg && earlier.kind == MovementLegDueKind::Arrival
+                });
+                let planned = route_leg(execution, revision, index)?;
+                (
+                    revision,
+                    MovementLegDueKind::Arrival,
+                    scheduled_arrival(execution, leg)?,
+                    Some(freeze_under_way(planned, departed_at, earlier, at)),
+                )
+            }
             (
                 Some((_, revision, _)),
                 Some(
@@ -985,7 +1024,7 @@ impl MovementState {
                         "the current leg has no departure due to hold",
                     ));
                 };
-                (revision, MovementLegDueKind::Departure, scheduled_at)
+                (revision, MovementLegDueKind::Departure, scheduled_at, None)
             }
             _ => {
                 return Err(MovementError::state(
@@ -993,9 +1032,31 @@ impl MovementState {
                 ));
             }
         };
-        if hold.until < at || hold.until < scheduled_at {
+        // A departure hold never ends before the departure it holds; a hold
+        // under way may end at any time from now, as the leg walks on after.
+        if hold.until < at || (frozen.is_none() && hold.until < scheduled_at) {
             return Err(MovementError::invalid(
                 "a delay holds a leg until no earlier than now and the due it holds",
+            ));
+        }
+        let record = MovementLegHoldV1 {
+            leg,
+            kind,
+            scheduled_at,
+            until: hold.until,
+            reason: hold.reason.to_owned(),
+            held_at: at,
+            retime_later_legs: hold.retime_later_legs,
+            frozen_bp: frozen.map(|(point, _)| point),
+            remaining: frozen.map(|(_, remaining)| remaining),
+        };
+        let due_at = record.held_due();
+        if frozen.is_some_and(|(_, remaining)| record.until.checked_add(remaining).is_none())
+            || !within_time_bound(due_at)
+        {
+            return Err(MovementError::new(
+                MovementErrorCode::LimitExceeded,
+                "a held arrival exceeds the supported time bound",
             ));
         }
         self.schedule(
@@ -1004,19 +1065,11 @@ impl MovementState {
                 revision,
                 leg,
                 kind,
-                due_at: hold.until,
+                due_at,
             },
             scheduled,
         )?;
-        self.order_mut(execution_id)?.hold = Some(MovementLegHoldV1 {
-            leg,
-            kind,
-            scheduled_at,
-            until: hold.until,
-            reason: hold.reason.to_owned(),
-            held_at: at,
-            retime_later_legs: hold.retime_later_legs,
-        });
+        self.order_mut(execution_id)?.hold = Some(record);
         Ok(())
     }
 
@@ -1066,6 +1119,7 @@ impl MovementState {
         let order = self.order_mut(execution_id)?;
         order.pending_due = None;
         order.hold = None;
+        order.stopped_bp = None;
         Ok(())
     }
 
@@ -1099,8 +1153,9 @@ impl MovementState {
             .iter()
             .filter(|leg| leg.itinerary_revision == active);
         // A leg that failed after departing leaves the subject somewhere on
-        // the way, so its replacement may start anywhere; otherwise the
-        // replacement starts where the movement stands.
+        // the way, so its replacement may start at any node, or at the point
+        // the leg had reached; otherwise the replacement starts where the
+        // movement stands, at a node or at its point on a connection.
         let mut failed_on_the_way = false;
         for leg in active_legs {
             match leg.status {
@@ -1124,11 +1179,31 @@ impl MovementState {
             ));
         }
         validate_plan(&revision.plan, None, &destination)?;
-        if !failed_on_the_way
-            && execution.current_endpoint.as_deref() != Some(revision.plan.origin.as_str())
-        {
-            return Err(MovementError::invalid(
-                "a reroute without a failed leg starts where the movement stands",
+        let first = revision
+            .plan
+            .legs
+            .first()
+            .ok_or_else(|| MovementError::invalid("a movement plan needs at least one leg"))?;
+        let record = self
+            .order_for_execution(execution_id)
+            .ok_or_else(|| MovementError::new(MovementErrorCode::NotFound, "unknown execution"))?;
+        let standing = present_place(execution, record, at)?;
+        if failed_on_the_way {
+            if first.start_bp != 0 && !starts_at(execution, first, &standing) {
+                return Err(MovementError::new(
+                    MovementErrorCode::StartPointMismatch,
+                    "a reroute that leaves mid-connection leaves from the point the failed leg reached",
+                ));
+            }
+        } else if !starts_at(execution, first, &standing) {
+            if first.start_bp == 0 && matches!(standing, RoutePlace::Node(_)) {
+                return Err(MovementError::invalid(
+                    "a reroute without a failed leg starts where the movement stands",
+                ));
+            }
+            return Err(MovementError::new(
+                MovementErrorCode::StartPointMismatch,
+                "a reroute without a failed leg starts where the movement stands, mid-connection included",
             ));
         }
         if revision.planned_at > at
@@ -1158,6 +1233,7 @@ impl MovementState {
         // superseded one and the shift it accumulated end here.
         let order = self.order_mut(execution_id)?;
         order.hold = None;
+        order.stopped_bp = None;
         order.schedule_shift = SimDuration::ZERO;
         let execution = self
             .executions
@@ -1811,6 +1887,36 @@ impl MovementState {
             MovementLegDueKind::Arrival => self.arrive(due.execution, Some(due.leg), at, scheduled),
         }?;
         self.remove_closed_bookings(due.execution)
+    }
+}
+
+/// Whether `first`, a replacement itinerary's first leg, starts at `place`: at
+/// the node, from the node with no start point; at a point on a connection,
+/// from that point on the same connection (the same `bp`) or on the reversed
+/// connection, the one that runs between the same nodes the other way
+/// (`10,000 - bp`).
+fn starts_at(execution: &TransportExecution, first: &RouteLeg, place: &RoutePlace) -> bool {
+    match place {
+        RoutePlace::Node(node) => first.start_bp == 0 && first.from == *node,
+        RoutePlace::OnConnection(point) => {
+            if first.start_bp == 0 {
+                return false;
+            }
+            // The ends the movement's own plans give the point's connection.
+            // The network is not at hand, so the reversed connection is the
+            // one whose ends are those swapped; a parallel reversed
+            // connection between the same two nodes matches as well (a
+            // documented limit).
+            let Some((from, to)) = connection_ends(execution, &point.connection) else {
+                return false;
+            };
+            if first.connection == point.connection {
+                return first.start_bp == point.bp && first.from == *from && first.to == *to;
+            }
+            first.from == *to
+                && first.to == *from
+                && first.start_bp == canwu_api::CONNECTION_BASIS_POINTS - point.bp
+        }
     }
 }
 
