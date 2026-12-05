@@ -406,22 +406,15 @@ No new operation and no new ingress kind.
   participant must now be awaiting a report, hot, or waiting.
 - **Plugin semantic hashes change** (the lines are assumed for 0.28.0 and
   must be re-hashed if the release takes another number):
-  - `canwu-resource`: `5df028797edaa80121892518219728bda488c4902cf28b6279ccc009c7fc6eb7`
+  - `canwu-resource`: `b80ec39c40ed150550605ba7f48c66bcc33f60d0af9d4c7068b926dabd178dee`
     ("canwu-resource plugin semantic hash 0.28.0: ended external completion
-    participants retire to the archive, live participants reserve their
-    terminal archive slot"). Fix round 5 changes the line to "canwu-resource
-    plugin semantic hash 0.28.0: ended external completion participants
-    retire to the archive, endings wait in an archive queue while the
+    participants retire to the archive, steps of participants the live root
+    holds never wait and their records wait in an archive queue while the
     candidate room is full, participants reserve no room, new participants
-    wait at the participant bound", and fix round 6 to "canwu-resource plugin
-    semantic hash 0.28.0: ended external completion participants retire to
-    the archive, steps of granted participants never wait and their records
-    wait in an archive queue while the candidate room is full, participants
-    reserve no room, new participants wait at the participant and outcome
-    bounds, a local expiry skipped for room leaves external expiries
-    running", and fix round 7 to the same line with "steps of participants
-    the live root holds never wait" for "steps of granted participants never
-    wait"; the value is recomputed when the release is assembled;
+    wait at the participant and outcome bounds, a local expiry skipped for
+    room leaves external expiries running, an expiring lease's other external
+    grants expire with it"; the last clause is E-70, released with this
+    change);
   - `canwu-production`: `540260536f51ee0cfed6de0a63e6bdf59a51355eda743c9a936f3c6357d2567f`
     ("canwu-production 0.28.0 semantics: an ended resource participant is
     acknowledged from its terminal record, a rejected resource participant is

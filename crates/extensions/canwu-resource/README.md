@@ -46,7 +46,7 @@ resource simulation:
 
 ```toml
 [dependencies]
-canwu-resource = { version = "=0.27.0", optional = true }
+canwu-resource = { version = "=0.28.0", optional = true }
 
 [features]
 resource = ["dep:canwu-resource"]

@@ -63,14 +63,13 @@ pub const RESOURCE_REPORT_KNOWLEDGE: &str = "resource_report";
 /// participants the live root holds never wait and their records wait in an
 /// archive queue while the candidate room is full, participants reserve no room, new
 /// participants wait at the participant and outcome bounds, a local expiry
-/// skipped for room leaves external expiries running` (one line, one space
-/// after each comma and colon). The value below still hashes
-/// an earlier line (`..., live participants reserve their terminal archive
-/// slot`) and is recomputed when the release is assembled. 0.26.0 hashed
+/// skipped for room leaves external expiries running, an expiring lease's
+/// other external grants expire with it` (one line, one space after each
+/// comma and colon). 0.26.0 hashed
 /// `canwu-resource plugin semantic hash 0.26.0: run budget partitions in live
 /// buckets, host run budget revision`.
 pub const RESOURCE_SEMANTIC_HASH: &str =
-    "5df028797edaa80121892518219728bda488c4902cf28b6279ccc009c7fc6eb7";
+    "b80ec39c40ed150550605ba7f48c66bcc33f60d0af9d4c7068b926dabd178dee";
 
 const RESOURCE_REPORT_SCHEMA_HASH: &str =
     "2e271b9ea79404e662ba51360ce8061421ae896c1e70b09e99feb8d0de01a007";

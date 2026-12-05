@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.27.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.28.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,190 @@ The workspace version is `0.27.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.28.0 is a pre-1.0 minor release. Its changes come from two engine
+findings, each described below under its own lead: ended external completion
+participants retire to the archive, through an archive queue when the archive
+candidates are full (`canwu-resource`, `canwu-production`,
+`canwu-force-supply-reference`: engine finding E-50); and a completion lease's
+other grants expire with it (`canwu-resource`: engine finding E-70). No
+persisted format number changes. The plugin semantic hashes of
+`canwu-resource`, `canwu-production`, and `canwu-force-supply-reference`
+change, so every checkpoint hash of a run that registers one of them changes.
+The release is source-incompatible: `ResourceState` gains the public field
+`terminal_archive_waiting`, and `ExternalCompletionParticipantBookV1::grants`
+now holds live participants only. So pin `=0.28.0` and write fresh saves;
+nothing written by 0.27.0 loads.
+
+**Ended external participants retire to the archive, through an archive queue
+(`canwu-resource`, `canwu-production`, `canwu-force-supply-reference`: engine
+finding E-50).** The proposal
+`docs/proposals/external-participant-retirement.md`, this entry, the rustdoc,
+and the "The archive queue" and "For hosts" sections of the `canwu-resource`
+README are the contract.
+
+What changed:
+
+- **An ended participant leaves the live book.** The operation that ends a
+  participant (a completion, a release, an expiry, or a rejected prepare)
+  moves it from `ExternalCompletionParticipantBookV1::grants`, which now holds
+  live participants only (held, prepared, consumed), to `terminal_grants`, and
+  it is archived as a completed one is, under the unchanged key
+  `ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition)`
+  and the unchanged record `ResourceTerminalArchiveRecordV1` with payload
+  `ExternalCompletionParticipant(ExternalCompletionParticipantGrantV1)`.
+  Released, expired, and rejected participants now add one archive record
+  each, and so does a participant completed by a resource `Consume` with no
+  report reservation, which 0.27.0 left in `terminal_grants` for good.
+  0.27.0's cap of 1,024 ended participants is gone.
+- **Endings never wait for room.** When the archive candidates are full, the
+  ended participant's record and the outcome of its step wait in the new
+  persisted queue `ResourceState::terminal_archive_waiting` (serde default,
+  omitted when empty), and archive commits promote them oldest first. A queued
+  record archives under the same key, with the `terminal_sequence` taken at
+  its end. Back-pressure applies at entry only: once granted, no participant
+  step is skipped or deferred for candidate or hot-outcome room; only
+  `root_limit` can skip one.
+- **Participants reserve no room.** 0.27.0 reserved `recipe.receipts`
+  hot-outcome slots for each live participant, an effective limit of about 512
+  live participants at the canonical limits. Now only active local leases
+  reserve room (their recipe's receipts, as candidate and hot-outcome slots),
+  and a completed participant awaiting a report reserves nothing.
+- **New grants wait at two bounds.** Live participants, completed participants
+  awaiting a report, and waiting participant records together stay at most
+  1,024 (`MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL`), and that count plus one,
+  times 5, plus the waiting outcomes stays at most 5,120. A grant stopped at a
+  bound is skipped `archive_backlog` when archive commits alone make room, and
+  `reserved_capacity` when reports must settle or local leases end first.
+  While records wait, every other operation that needs a free slot,
+  observation heads included, is skipped `archive_backlog` (or deferred) until
+  commits drain the queue; an observation head is skipped, not deferred, and
+  its provider sends it again when room returns.
+- **A resource `Consume` that completes a participant is ordinary work**, not
+  an ending: it adds consumption, fulfilment, and demand-closure records and
+  is measured for room. A `CompleteExternalParticipant` sent after it under
+  the same operation key, as the grain reference does, is an applied no-op.
+- **External expiries no longer wait behind a local one.** A local lease
+  expiry skipped for room no longer holds back the external expiries due at
+  the same instant: the expiry tick schedules a successor carrying
+  `"external_only": true`, and the next applied archive commit retries the
+  local expiry. `resource_completion_expiry_tick_v1` is a public ingress, so
+  any sender may queue such a tick; it only asks for part of the tick's work.
+- **Late steps.** After the archive commit, a late release, prepare, or
+  consume is an ingress skip `failed_settlement_checks` with no outcome, and
+  its key stays free. A late `CompleteExternalParticipant` after the archive
+  commit has no ingress check: it is a recorded `not_found` refusal that
+  spends its key (in 0.27.0 it always applied). While the record waits or
+  awaits its reports, a late step needs no room and its outcome queues: a
+  release is an applied no-op; a prepare of a participant never prepared is
+  `version_conflict`, and of one that was prepared `IdempotencyConflict`
+  (`operation_key_taken` at ingress). A resend of a step whose outcome waits
+  returns that outcome.
+- **Direct book calls on an ended participant.** `grant` returns
+  `IdempotencyConflict` ("already terminal"; 0.27.0 returned the participant).
+  `complete` on a released, expired, or rejected participant returns
+  `IdempotencyConflict` with another key and `InvalidLifecycle` with the same
+  key; on a completed one it returns `Ok` with the same key. `release` is a
+  no-op. `install_run_budget` refuses only while live participants exist.
+- **Production and force supply.** `canwu-production`'s
+  `AcknowledgeParticipantReleased` accepts a `Rejected` participant from
+  `Held`, and its acknowledgements read the participant through the resolver
+  (queue, hot record, then archive). `canwu-force-supply-reference` reads
+  through the resolver too and can acknowledge a `Completed` participant.
+
+New public items:
+
+- `external_completion_participant_in_view(view, acquisition)` and the host
+  reader `resource_external_completion_participant(run, store, acquisition)`,
+  which read the live root (queued records included), the hot bucket, then the
+  archive; an `Err` (`invalid_archive`) fails the caller's boundary.
+-
+  `ExternalCompletionParticipantBookV1::ended_without_completion(acquisition)`.
+- `ResourceState::terminal_archive_waiting`.
+- `MAX_QUEUED_OUTCOMES_PER_EXTERNAL_PARTICIPANT` (5) and
+  `MAX_WAITING_RESOURCE_OUTCOMES` (5,120).
+- `computed_identity_evidence` also declares the exact evidence of waiting
+  outcomes.
+
+New validation rules: an ended participant in `grants` is invalid; each
+`terminal_grants` entry is exactly one of awaiting its reports, an archive
+candidate, or waiting for archive room; the queue holds only participant and
+outcome keys, unique, never candidates, at most 1,024 + 5,120 entries; waiting
+participants stay within 1,024 and waiting outcomes within 5,120
+(`InvalidDefinition`). A 0.27.0 root that holds an ended participant in
+`grants`, or a participant completed by a `Consume` with no report
+reservation, does not load.
+
+Upgrade notes:
+
+- `ExternalCompletionParticipantBookV1::participant(acquisition)` reads live,
+  then waiting or hot terminal records, never the archive: after an archive
+  commit it returns `None` for that participant. A host or plugin that checks
+  for an earlier participant uses `external_completion_participant_in_view` or
+  `resource_external_completion_participant`; otherwise a new grant is refused
+  for its spent key (`IdempotencyConflict`).
+- Commit the archive while `ResourceState::terminal_archive_waiting` is not
+  empty, not only on a hot-record threshold, or the `archive_backlog`
+  back-pressure on new grants never lifts. `hot_terminal_records()` leaves
+  queued records out, so a host that schedules commits from it alone never
+  sees the queue. 1,000 endings make 1,001 records: about four or five commits
+  at 256 candidates.
+- `ResourceState` is not `#[non_exhaustive]`: a struct literal or an
+  exhaustive pattern over it no longer compiles.
+- Code that read ended participants from `grants` reads `terminal_grants` or
+  the readers above.
+
+Known limits: the economy reference's own book still grows; production keeps
+`completion_acquisitions`; the archive grows with every ended participant; no
+end-to-end test covers a rejected acknowledgement, or promotion after a
+production output batch; a participant step can still skip as `root_limit`; a
+local lease expiry is still measured and can skip for room; a late step on a
+participant whose record is a hot candidate can be skipped or deferred for
+room.
+
+**A completion lease's other grants expire with it (`canwu-resource`: engine
+finding E-70).** E-70 was among the 0.27.0 known limits. This entry, the
+rustdoc of `CompletionLeaseBookV1::expire_capacity`, and the test
+`resource_lease_sibling_expiry.rs` are the contract.
+
+- When one grant of a completion lease with several participants falls due,
+  every other held or prepared grant of that lease expires at the same
+  boundary. Their reserved units return and count in the acquisition's
+  `refunded_units`; a prepared sibling frees only its own target locks. The
+  boundary that 0.27.0 failed with "completion lease reserved totals do not
+  reconcile" now settles.
+- In effect a lease's deadline is its earliest grant's expiry. That was
+  already so, since an `Expired` lease could not activate.
+- The `Expire` outcome and its one receipt are unchanged.
+- `CompletionLeaseBookV1::expire_capacity` now also returns those siblings,
+  after the due grants (in due order; then lease by lease in acquisition id
+  order, and participant order within a lease). Direct callers of the book see
+  this; the force-supply reference's receipts do not change, since its book
+  holds one grant per acquisition.
+- E-70 changes no committed history: every affected run failed under 0.27.0.
+  Its rule is named in the 0.28.0 resource semantic hash line.
+
+Plugin semantic hashes (BLAKE3, lowercase hex, of one line, with one space
+after each comma and colon):
+
+- `canwu-resource`: `94e4ce5a…ebb2` →
+  `b80ec39c40ed150550605ba7f48c66bcc33f60d0af9d4c7068b926dabd178dee`, of
+  `canwu-resource plugin semantic hash 0.28.0: ended external completion
+  participants retire to the archive, steps of participants the live root
+  holds never wait and their records wait in an archive queue while the
+  candidate room is full, participants reserve no room, new participants wait
+  at the participant and outcome bounds, a local expiry skipped for room
+  leaves external expiries running, an expiring lease's other external grants
+  expire with it`.
+- `canwu-production`: `2d49d7b5…30d0` →
+  `540260536f51ee0cfed6de0a63e6bdf59a51355eda743c9a936f3c6357d2567f`, of
+  `canwu-production 0.28.0 semantics: an ended resource participant is
+  acknowledged from its terminal record, a rejected resource participant is
+  acknowledged like a released one`.
+- `canwu-force-supply-reference`: `2130b3d4…6548` →
+  `002a18a5eb4fc0d2c8fd1fb0236b0d78c3159229ccbbdd8df24737beec837c67`, of
+  `canwu-force-supply-reference 0.28.0 semantics: an ended resource
+  participant is acknowledged from its terminal record`.
 
 Version 0.27.0 is a pre-1.0 minor release. Its changes come from three
 packages, each described below under its own lead: retiring and deleting
