@@ -8,6 +8,11 @@
 //! leg, and the schedule shift of re-timed legs); a remote observer sees
 //! coarse progress and learns of a hold only from the leg's departure or
 //! arrival time.
+//!
+//! A movement whose first leg starts at a point on its connection (downstream
+//! gap G-133) is reported there: its `origin`, the leg's `from`, and its
+//! `last_known_endpoint` until it first reaches a node all read
+//! [`RoutePlace::OnConnection`], never the connection's far node.
 
 use crate::PLUGIN_NAMESPACE;
 use crate::model::{
@@ -17,7 +22,7 @@ use crate::model::{
 use canwu_api::{
     CapacityBooking, Handoff, ItineraryRevisionId, ItineraryRevisionReason, KnowledgeHolderRef,
     KnowledgeRecordKind, KnowledgeSchemaId, LegExecutionId, LegExecutionStatus, MovementOrderId,
-    MovementSubject, RoutingNodeRef, SimDuration, SimTime, TransportExecution,
+    MovementSubject, RoutePlace, RoutingNodeRef, SimDuration, SimTime, TransportExecution,
     TransportExecutionId, TransportExecutionState, canonical_hash,
 };
 use serde::{Deserialize, Serialize};
@@ -54,7 +59,9 @@ pub struct MovementLegObservationV1 {
     pub leg: LegExecutionId,
     pub revision: ItineraryRevisionId,
     pub leg_index: usize,
-    pub from: RoutingNodeRef,
+    /// Where the leg starts: its `from` node, or the point on its connection
+    /// for a leg that starts mid-connection. A node encodes as its bare id.
+    pub from: RoutePlace,
     pub to: RoutingNodeRef,
     pub status: LegExecutionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,10 +129,21 @@ pub struct MovementReportV1 {
     pub role: MovementObserverRole,
     pub observed_as_of: SimTime,
     pub subjects: Vec<MovementSubject>,
-    pub origin: RoutingNodeRef,
+    /// Where the movement started: the order's origin node, or, when its
+    /// first leg starts mid-connection, that point on the connection
+    /// (`bp` in the connection's own frame) for the movement's whole life.
+    /// A node encodes as its bare id.
+    pub origin: RoutePlace,
     pub destination: RoutingNodeRef,
     pub phase: MovementPhaseV1,
-    pub last_known_endpoint: String,
+    /// The last place the movement is known to have stood at the observer's
+    /// cut: the node its latest visible arrival reached, or else its origin.
+    /// Once any visible itinerary revision has started mid-connection, the
+    /// place where the latest visible revision starts (that point, or the
+    /// node a later reroute leaves from) replaces it when that revision was
+    /// installed after the latest visible arrival. A node encodes as its
+    /// bare id.
+    pub last_known_endpoint: RoutePlace,
     pub legs: Vec<MovementLegObservationV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<MovementReportDetailV1>,
@@ -173,11 +191,20 @@ pub(crate) fn project(
     let closed = record.closed_at.filter(|closed| *closed <= cut);
     let mut legs = Vec::new();
     let mut visible_revision = None;
+    // Where the latest visible revision starts, with the time it took
+    // effect, and whether any visible revision started mid-connection.
+    let mut latest_start: Option<(SimTime, RoutePlace)> = None;
+    let mut on_connection_seen = false;
     for revision in &execution.revisions {
-        if installed_at(record, execution, revision.id)? > cut {
+        let installed = installed_at(record, execution, revision.id)?;
+        if installed > cut {
             continue;
         }
         visible_revision = Some(revision.id);
+        if let Some(first) = revision.plan.legs.first() {
+            on_connection_seen |= first.start_bp != 0;
+            latest_start = Some((installed, first.start_place()));
+        }
         for leg in execution
             .legs
             .iter()
@@ -205,7 +232,7 @@ pub(crate) fn project(
                 leg: leg.id,
                 revision: revision.id,
                 leg_index: leg.leg_index,
-                from: planned.from.clone(),
+                from: planned.start_place(),
                 to: planned.to.clone(),
                 status,
                 departed_at,
@@ -245,14 +272,35 @@ pub(crate) fn project(
             MovementPhaseV1::Waiting
         }
     };
-    let last_known_endpoint = legs
+    let origin = record
+        .order
+        .plan
+        .legs
+        .first()
+        .filter(|leg| leg.start_bp != 0)
+        .map_or_else(
+            || RoutePlace::Node(record.order.origin.clone()),
+            canwu_api::RouteLeg::start_place,
+        );
+    let arrived = legs
         .iter()
         .filter_map(|leg| leg.arrived_at.map(|time| (time, leg.leg, &leg.to)))
-        .max()
-        .map_or_else(
-            || record.order.origin.as_str().to_owned(),
-            |(_, _, to)| to.as_str().to_owned(),
-        );
+        .max();
+    // Once the movement has stood on a connection, where its latest visible
+    // revision starts is a place it stood at: the point, or the node a later
+    // reroute left from. A movement that never stood on a connection keeps
+    // the node-only reading, and its bytes. An arrival at the instant a
+    // revision took effect is the later fact: a revision is installed only
+    // where the movement stands.
+    let started = latest_start.filter(|_| on_connection_seen);
+    let last_known_endpoint = match (arrived, started) {
+        (Some((arrived_at, _, to)), Some((installed, _))) if arrived_at >= installed => {
+            RoutePlace::Node(to.clone())
+        }
+        (_, Some((_, point))) => point,
+        (Some((_, _, to)), None) => RoutePlace::Node(to.clone()),
+        (None, None) => origin.clone(),
+    };
     let detail = match grant.role {
         MovementObserverRole::DelayedRemote => None,
         MovementObserverRole::Operator | MovementObserverRole::Owner => {
@@ -277,7 +325,7 @@ pub(crate) fn project(
         .max()
         .unwrap_or(record.admitted_at),
         subjects: record.order.subjects.clone(),
-        origin: record.order.origin.clone(),
+        origin,
         destination: record.order.destination.clone(),
         phase,
         last_known_endpoint,

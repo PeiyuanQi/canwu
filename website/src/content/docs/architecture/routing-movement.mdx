@@ -73,8 +73,9 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 | `PlanningSnapshot` | 某个观察者在某一时刻所知的网络：`observer`、`observed_at`、可选的 `valid_until`、`knowledge_cut`、`topology_version`、可选的 `timetable_version`，以及 `RoutingNetwork` |
 | `RoutingNetwork` | 带版本的 `RoutingEndpoint` 与 `RoutingConnection` 列表。`RoutingNetwork::new` 会排序，并拒绝重复项和无效连接。 |
 | `RoutingConnection` | 一条有向连接，带 `TransferMode`、`TraversalModel`（`Fixed`、`Departures`、`Recurring` 或 `Piecewise`）、可选的可用时间窗口、`risk_per_mille` 和 `resource_cost` |
-| `RoutingRequest`、`RoutingPolicy` | 起点、终点和出发时间。策略选择 `FifoDijkstraV1` 或 `BoundedLabelCorrectingV1`，并规定允许的交通方式和搜索上限。 |
+| `RoutingRequest`、`RoutingPolicy` | 起点、终点、出发时间，以及可选的 `start`（从第一条连接的中途出发，见[从连接中途出发](#从连接中途出发)）。策略选择 `FifoDijkstraV1` 或 `BoundedLabelCorrectingV1`，并规定允许的交通方式和搜索上限。 |
 | `RoutePlan` | 选中的 `RouteLeg` 列表及其计划时间、`RouteCost`、预计到达时间、算法与策略版本、快照摘要，以及计划自身的摘要 |
+| `RoutePlace`、`ConnectionPoint` | 网络上的一处位置：一个节点，或某条连接上的一点，以基点（万分之一）计，从该连接的 `from` 节点量起 |
 | `RoutingCache` | 可选的上层应用缓存，以快照摘要和请求为键保存计划 |
 
 执行记录（`canwu-transport`）：
@@ -82,7 +83,7 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 | 类型 | 表示什么 |
 | --- | --- |
 | `MovementOrder` | 已准入的移动意图：按实体排序的 `MovementSubject`（各带一个 `MovementSubjectRole`）、起点和终点、`RoutePlan`、`MovementInitiative`、下令时间，以及预期的位置修订号 |
-| `TransportExecution` | 一次进行中的行程：`TransportExecutionState`、各次行程修订、路段、交接、预订，以及可选的投递 saga |
+| `TransportExecution` | 一次进行中的行程：`TransportExecutionState`、各次行程修订、路段、交接、预订、可选的投递 saga，以及 `current_endpoint`，即它最后所在的 `RoutePlace` |
 | `ItineraryRevision` | 一份不可变的行程，带计划、前驱修订、`ItineraryRevisionReason` 和被取代的时间。改道会追加一份新修订。 |
 | `LegExecution` | 某个计划路段的实际情况：`LegExecutionStatus`，以及实际出发、到达或失败的时间 |
 | `Handoff` | 路段之间的保管权交接，类型为 `HandoffKind::Planned` 或 `HandoffKind::Seizure { by }` |
@@ -139,11 +140,111 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 
 路段靠内部调度输入推进。移动命令在计划出发时间安排第一次出发；准入时如果已经过了这个时间，就在准入时出发。出发后，按路段的计划时长安排到达；到达后，再安排下一段出发。每条移动命令在 `pending_due` 中只记下自己等待的那一条输入，其他到期输入都已过时，不起作用。所以显式的 `StartLeg`、`FailLeg`、`DelayLeg` 或 `Reroute` 会取代旧的计时；被取代而尚未到期的输入由插件撤回（见下）。
 
-移动命令的所有者或操作者，或者应用报告的事故，可以对当前路段发送 `DelayLeg`，为它设置**路段滞留**（leg hold）：路段已出发时滞留它的到达，尚未出发（`Planned`、`Booked` 或 `Waiting`，带待处理的出发到期）时滞留它的出发，都不产生行程修订。`until` 是一个绝对时刻，不早于结算它的边界，也不早于该路段的**排定时刻**（scheduled due）：已出发的路段是实际出发时间加计划时长，尚未出发的路段是它首次被滞留时待处理的出发时刻，所以反复滞留不会让路段比首次滞留时更早出发。要延长或缩短滞留，再发送一次 `DelayLeg`；把 `until` 设为排定时刻，就解除了滞留。只保留最新的一次滞留。带 `retime_later_legs` 的滞留在结束时把实际经过的部分（最多为滞留的延长量）加到移动命令的**行程顺延量**（schedule shift，`schedule_shift`）上，后续路段的计划出发和预订窗口随之顺延，保持原有间隔；不带它时后续路段保持计划时间，紧随到达出发。改道会把顺延量清零。滞留在它的到期结算、`StartLeg` 或 `CompleteLeg` 显式作用于该路段、路段失败，或修订被改道或取消关闭时结束：`CompleteLeg` 仍会让滞留中的路段立即到达，`FailLeg` 仍会让它失败。路段已出发时，`Reroute` 仍会被拒绝。几种边界情况：滞留与它所取代的到期在同一个边界中结算时，以滞留为准；未通过检查的 `DelayLeg` 会被拒绝，并记下一条结果；滞留期间预订过期的后续路段，到出发时以 `capacity_unavailable` 失败，除非先被替换。
+移动命令的所有者或操作者，或者应用报告的事故，可以对当前路段发送 `DelayLeg`，为它设置**路段滞留**（leg hold），不产生行程修订。`until` 是一个绝对时刻，不早于结算它的边界。滞留的效果取决于路段是否已经出发：
+
+- **尚未出发的路段**（`Planned`、`Booked` 或 `Waiting`，带待处理的出发到期）：出发推迟到 `until`。这时 `until` 也不早于该路段的**排定时刻**（scheduled due），即它首次被滞留时待处理的出发时刻，所以反复滞留不会让路段比首次滞留时更早出发。把 `until` 设回排定时刻，就解除了滞留。
+- **在途的路段**：滞留结算时，路段停在它的[当前位置](#从连接中途出发)，一直停到 `until`，之后再走完剩下的计划分钟数。所以到达时刻是 `until` 加上这些分钟数，到达推迟的时间正好等于停留的时间。
+  - 它的排定时刻是实际出发时间加计划时长，`until` 可以早于这个时刻。
+  - 路段停着时再设置的滞留，沿用原来的点和剩余分钟数；前一次滞留的 `until` 已过、路段重新上路之后再设置的滞留，让路段停在它已经走到的地方。
+  - 在路段到达的那个边界里、先于到达结算的滞留，让路段停在节点上。为到达时刻排队的事故可以做到；为这一时刻发送的命令要到到达之后才起作用（见下文的边界情况）。
+  - 要解除滞留，把 `until` 设为当前时刻，路段立即继续前进。
+  - 滞留记下路段停下的点和剩余分钟数（`MovementLegHoldV1::frozen_bp` 和 `remaining`），`held_due()` 给出到达时刻。
+
+:::caution[0.29.0 起的变化]
+0.29.0 之前，在途路段的滞留把到达时刻改为 `until`，早于排定时刻的 `until` 会被拒绝。现在 `until` 是路段继续前进的时刻，所以路段会比 `until` 晚到，晚的时间就是它剩下的计划分钟数。每个路段都是如此，不只是从连接中途出发的路段。如果你的上层应用原来把期望的到达时刻写进 `until`，现在要按想推迟多久来设置：`until` = 当前时刻 + 推迟的时间。
+:::
+
+要延长或缩短滞留，再发送一次 `DelayLeg`。只保留最新的一次滞留。
+
+带 `retime_later_legs` 的滞留会顺延它之后的路段：
+
+- 滞留结束时，实际经过的部分加到移动命令的**行程顺延量**（schedule shift，`schedule_shift`）上。这一部分最多为滞留的延长量；对在途的路段，延长量就是到达推迟的时间。
+- 后续路段的计划出发和预订窗口随顺延量后移，保持原有间隔。
+- 不带 `retime_later_legs` 时，后续路段保持计划时间，紧随到达出发。
+- 改道会把顺延量清零。
+
+滞留在下列情况下结束：
+
+- 它的到期结算；
+- `StartLeg` 或 `CompleteLeg` 显式作用于该路段（`CompleteLeg` 仍会让滞留中的路段立即到达）；
+- 路段失败（`FailLeg` 仍会让滞留中的路段失败）；
+- 修订被改道或取消关闭。
+
+路段已出发时，`Reroute` 仍会被拒绝；要为在途的路段改道，先让它失败（见[从连接中途出发](#从连接中途出发)）。
+
+几种边界情况：
+
+- 操作先于同一边界中准入的到期输入起作用。但命令的操作要到命令所在边界的下一个边界才结算，所以为某个到期时刻发送的命令在该到期之后才起作用；为这一时刻排队的事故则在它之前起作用。
+- 未通过检查的 `DelayLeg` 会被拒绝，并记下一条结果。
+- 滞留期间预订过期的后续路段，到出发时以 `capacity_unavailable` 失败，除非先被替换。
 
 一次操作或滞留取代的到期输入如果尚未到期，插件会在同一边界里用 `CancelPluginIngress` 撤回它（撤回是该边界的一条 `PluginCancellation` 输入记录），所以被取代的输入不会累积，不会唤醒本来为空的边界，`pending_ingress` 也不再列出它们；在到期当刻被取代的输入照旧作为过时输入被跳过。
 
 到期工作从不让边界失败。到期的出发或到达无法应用时，当前路段以 `due_settlement_failed` 为原因失败，所有者或操作者可以改道或取消。最后一段到达时，没有投递尝试的运输执行直接结算；带有 `delivery_attempt` 的运输执行进入 `ArrivalPending`，等待一条引用该投递尝试记录的 `Reconcile` 事故。
+
+### 从连接中途出发
+
+行程不一定从节点开始。在半路掉头的军队，或者场景里放在两座城镇之间的信使，都是从一条连接的中途出发的。自 0.29.0 起，计划的第一个路段可以带一个**起始点**（start point）：`RouteLeg::start_bp`，以基点（万分之一）计，从该路段所在连接自己的 `from` 节点量起。0 就是这个节点，10,000（`CONNECTION_BASIS_POINTS`）是 `to` 节点。只有第一个路段可以带起始点。
+
+用 `RoutingRequest::start` 规划：
+
+```rust
+let request = RoutingRequest {
+    origin: RoutingNodeRef::new("b"),
+    destination: RoutingNodeRef::new("c"),
+    departure_at,
+    policy: RoutingPolicy::default(),
+    // 在从 b 到 a 的道路上，离 b 5,761 个基点处。
+    start: Some(RouteStart {
+        connection: RoutingConnectionRef::new("b-a"),
+        start_bp: 5_761,
+    }),
+};
+```
+
+这条连接必须从请求的 `origin` 出发。网络里仍然写连接的全程分钟数：路由器只把第一个路段按比例折算一次，取 `ceil(full × (10,000 − start_bp) / 10,000)` 分钟，其中 `full` 是连接条件调整之后的全程时长。后面的每个路段都从这一段的到达时刻接着排。全程 4,321 分钟的道路，从 5,761 基点处出发，要走 1,832 分钟。`canwu-transport` 和 `canwu-movement` 按路段的计划时长计时，不会再折算一次。手工拼装计划时，请用 `prorated_leg_duration` 折算第一个路段。
+
+移动所在的地方用**路线位置**（route place，`RoutePlace`）表示：`Node(id)`，或 `OnConnection { connection, bp }`。从行程安装的那一刻起，运输执行的 `current_endpoint`、报告的 `origin` 和 `last_known_endpoint`，以及报告中第一个路段的 `from`，读到的都是连接上的这个点，所以在该路段到达之前，它们都不会把旅行者显示在两端的任何一个节点上。计划本身不变：`RouteLeg::from` 仍然是连接的 `from` 节点，`RouteLeg::start_place()` 给出这个点。`origin` 在移动的整个过程中都保留这个点。观察者看到路段到达某个节点后，`last_known_endpoint` 变为这个节点；之后再改道，它读到的是新行程出发的地方，可以是连接上的点，也可以是节点。在 JSON 中，节点仍然是它的 ID 字符串，连接上的点则是一个对象，例如 `{"connection": "b-a", "bp": 5761}`。
+
+`MovementState::present_place(execution, at)` 返回移动在 `at` 时刻的**当前位置**（present point），`at` 不得早于对这次移动的最近一次操作。它读取的是真值，不是某个角色的知识，所以只应在受信任的上层应用代码中使用。这个点是：
+
+- 当前路段出发之前，是运输执行的端点；
+- 路段在途时，是 `start_bp + floor((10,000 − start_bp) × 已走分钟数 / 计划时长)`，到达之前最多到 9,999，即离节点还差一个基点；
+- 在途路段处于[路段滞留](#路段计时)期间，是滞留让路段停下的点；路段已经走到节点之后才设置的滞留，则是这个节点；
+- 路段失败之后，是失败时已经走到的点。
+
+`Reroute` 从当前位置出发，检查时要求完全一致，所以请从 `present_place` 读取这个点，不要自己计算：
+
+- **在途的路段**必须先到达或失败，才能改道。要让旅行者在半路掉头，请在同一时刻先发送 `FailLeg`（带上你的原因），再发送 `Reroute`；替换行程的 `RouteStart` 取 `present_place` 在这一时刻给出的点。旅行者不会在任何节点上停留。
+- **移动位于连接中途时**，替换行程的第一个路段要么在同一条连接上取同一个 `bp`，要么在反向连接（`from` 和 `to` 对调的那条连接）上取 10,000 减去这个值。
+- **路段在途中失败之后**，替换的行程仍然可以从任意节点出发，和以前一样。如果移动曾经位于连接上（现在就在连接上，或者之前某份行程从连接中途出发，即使那份行程的第一个路段已经到达节点），移动就改为位于替换行程出发的那个节点：`current_endpoint`、`present_place` 和报告的 `last_known_endpoint` 读到的都是这个节点，之后从这个节点再次改道也会被接受。始终只位于节点上的移动保持原来的端点，和以前一样。
+
+对从连接中途出发的路段，`DelayLeg` 的效果和其他路段一样：出发之前，移动在起始点等待；在途时，它停在当前位置（见[路段计时](#路段计时)）。
+
+被拒绝的起始点会记为一条 `Rejected` 结果，边界照常结算：
+
+| 代码 | 何时出现 |
+| --- | --- |
+| `start_point_empty_leg` | 第一个路段的起始点正好是 10,000，这一段成了空路段 |
+| `start_point_out_of_range` | 第一个路段的起始点大于 10,000 |
+| `start_point_not_first_leg` | 后面的路段带了起始点 |
+| `start_point_mismatch` | 改道的第一个路段没有从移动所在的地方出发 |
+
+前两个代码作为 `CanwuError` 出现时读作 `ErrorCode::ValueOutOfRange`，后两个读作 `ErrorCode::InvalidPayload`。
+
+`plan_route` 以 `RoutingError::StartRefused(LegStartRefusal)` 拒绝等于或大于 10,000 的起始点，以 `RoutingError::InvalidStart(InvalidRouteStart)` 拒绝网络中不存在的连接，以及不从 `origin` 出发的连接。`canwu-transport` 以 `TransportError::LegStart` 和 `MovementOrderError::LegStart` 拒绝等于或超过连接远端的起始点，以及后面路段上的起始点。这四种错误都带有类型化的值，请按这个值匹配，不要匹配错误消息的文字。
+
+需要留意的限制和规则：
+
+- 第一个路段承担所在连接的全部风险和资源成本，这两项不折算。
+- 从连接中途出发仍然要遵守这条连接的时刻表，所以已经在定时连接上的旅行者，要在所在的点等到下一个出发班次，或等到封闭结束。
+- `start_bp` 为 0 的 `start` 等于没有 `start`：规划结果和缓存键都与 `None` 完全相同，它指明的连接也不会被检查。
+- 恢复时，插件会重新检查存档里的每一个起始点、连接上的端点、滞留让路段停下的点和路段失败时停下的点；其中任何一个不对，存档就会被拒绝（`InvalidDomainRecord`）。
+- 手工拼装的计划必须自己折算第一个路段。执行层没有网络数据，只检查起始点的范围和位置，不检查计划时长是否已经折算。
+- 有连接条件时，条件的调整先向上取整，折算再向上取整一次，所以路段时长可能比只取整一次多 1 分钟。
+- 移动插件不持有网络，所以反向连接指运输执行的计划路段中 `from` 和 `to` 对调的那条连接；同一方向、连接同样两个节点的另一条连接也会被接受。
+- 路段失败后，`current_endpoint` 保持原样（起始点或最后到达的节点）；报告的 `last_known_endpoint` 也只记起始点、改道的出发处或到达的节点。两者都不跟随滞留让路段停下的点或失败时的点，只有 `present_place` 给出这个点。
+- `RoutePlace` 是不带标签的枚举，需要 JSON 这类自描述格式。如果 Cargo 的特性统一（feature unification）打开了 `serde_json` 的 `arbitrary_precision`，读取 `bp` 会失败；形状不符时，报错只有 serde 笼统的 "did not match any variant"。
 
 ### 运力池
 
@@ -180,7 +281,7 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 
 | 持有人 | 角色 | 报告内容 |
 | --- | --- | --- |
-| 下令的持有人（须为人物） | `Owner` | 当前阶段和各路段，外加详情：运输执行状态、修订原因、失败、交接、在持的预订，当前路段上的滞留（`MovementLegHoldV1`：种类、排定时刻、`until`、原因、设置时间和是否顺延后续路段）、行程顺延量，以及各预订的撤销时间和原因 |
+| 下令的持有人（须为人物） | `Owner` | 当前阶段和各路段，外加详情：运输执行状态、修订原因、失败、交接、在持的预订，当前路段上的滞留（`MovementLegHoldV1`：种类、排定时刻、`until`、原因、设置时间、是否顺延后续路段，以及在途路段被滞留时停下的点和剩余分钟数）、行程顺延量，以及各预订的撤销时间和原因 |
 | 移动命令中的 `operator` | `Operator` | 与所有者相同 |
 | `remote_observers` 中的每一项 | `DelayedRemote` | 按授权延迟回溯后的阶段、路段和最后已知端点，不含详情 |
 | 其他人 | 无 | 收不到任何报告 |
@@ -195,10 +296,11 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 
 持久化的内容：
 
-- `MovementState` 是一条领域记录，种类为 `canwu.movement/runtime`，ID 为 `canwu.movement:runtime`。`MovementState::into_initial_record` 可以为场景生成这条记录，例如在运行开始前装好运力池。激活时，插件最多接受一个规范编码的运行时根记录。根记录中已出发的路段，到达的到期时间必须是它的排定时刻（出发时间加计划时长），或者带一个 `until` 等于该到期时间的滞留；尚未出发而被滞留的路段按同样的方式检查：待处理的出发到期必须等于滞留的 `until`，`until` 不早于滞留记下的排定时刻。不满足这一点的根记录在载入时被拒绝，违反这条规则的恢复后运行时也一样。
+- `MovementState` 是一条领域记录，种类为 `canwu.movement/runtime`，ID 为 `canwu.movement:runtime`。`MovementState::into_initial_record` 可以为场景生成这条记录，例如在运行开始前装好运力池。激活时，插件最多接受一个规范编码的运行时根记录。根记录中已出发的路段，到达的到期时间必须是它的排定时刻（出发时间加计划时长）；带滞留时，则必须是滞留的 `held_due()`（`until` 加剩余分钟数），而且滞留记下的点要与路段已走的分钟数相符。尚未出发而被滞留的路段按同样的方式检查：待处理的出发到期必须等于滞留的 `until`，`until` 不早于滞留记下的排定时刻。不满足这一点的根记录在载入时被拒绝，违反这条规则的恢复后运行时也一样。
 - 待处理的路段到期输入和报告唤醒都是排队中的规范化输入，所以快照会带上它们，载入后的运行可以从行程中途继续。
 - 已关闭的运输执行会从运行时退休。它的移动命令和运输执行标识仍然保留、不会复用，已消耗的运力也仍计入运力池。已发布的报告留在持有人的知识中，领域记录历史保留运行时的旧版本。
-- 运输值是 serde 数据，保存在其所有者的记录中。`TRANSPORT_SEMANTIC_VERSION` 为 `canwu-transport.v5`。`HandoffKind::Planned` 类型的交接在 JSON 中省略类型字段，所以旧的交接记录保持原有编码。
+- 自 0.29.0 起，在途路段的滞留多保存两个字段 `frozen_bp` 和 `remaining`；路段带着这种滞留失败时，移动命令的记录多保存 `stopped_bp`。这三个字段都是可选的，不存在时在编码中省略，所以尚未出发路段的滞留，以及没有停下点的移动命令记录，都保持原有编码。
+- 运输值是 serde 数据，保存在其所有者的记录中。`TRANSPORT_SEMANTIC_VERSION` 为 `canwu-transport.v7`。`HandoffKind::Planned` 类型的交接在 JSON 中省略类型字段，所以旧的交接记录保持原有编码。节点端点编码为它的 ID 字符串，为 0 的 `start_bp` 在编码时省略，所以从不在连接中途出发的运输执行也保持原有编码。
 - `RoutePlan` 记录 `ROUTING_ALGORITHM_VERSION`（`canwu-routing.v2`：对每个有效网络，路线、成本和拒绝结果与 v1 相同，但快照摘要和计划摘要由 `RoutingNetwork::digest` 组合而成，与 v1 不同）、策略版本、快照摘要，以及所应用的连接条件的摘要。`RoutingCache` 是派生数据，随时可以丢弃重建，重放也用不到它。
 
 精确重放把记录下来的命令、事故和到期输入重新送入同样的系统，得到同样的运行时。恢复和重放都要求插件名称、版本和语义哈希（`MOVEMENT_SEMANTIC_HASH`）一致。
@@ -262,6 +364,12 @@ cargo test -p canwu-movement --test gap_g19_movement_lifecycle_plugin
 
 ```shell
 cargo test -p canwu-movement --test gap_g64_movement_delay_leg
+```
+
+让一次移动从道路中途出发，读取它的当前位置，从这个点改道，并让它滞留在那里：
+
+```shell
+cargo test -p canwu-movement --test gap_g133_movement_mid_connection_start
 ```
 
 单独检查运输记录：纯函数运力分配、人员群体、扣押交接和外部条件：

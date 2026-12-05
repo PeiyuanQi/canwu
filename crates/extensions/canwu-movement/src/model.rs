@@ -4,10 +4,10 @@ use canwu_api::{
     CapacityBookingStatus, CommandId, DomainRecord, DomainRecordClass, DomainRecordDraft,
     DomainRecordKind, DomainRecordLifecycle, DomainRecordType, DomainRecordVersionRef,
     DomainValueKindClass, ErrorCode, Handoff, IngressId, ItineraryRevision, ItineraryRevisionId,
-    KnowledgeHolderRef, LegExecution, LegExecutionId, LegExecutionStatus, MovementOrder,
-    MovementOrderId, ReconciliationOutcome, RoutePlan, RoutingNodeRef, SimDuration, SimTime,
-    TransportCapacityPoolV1, TransportError, TransportExecution, TransportExecutionId,
-    TransportExecutionState, TypedDomainRecordRef,
+    KnowledgeHolderRef, LegExecution, LegExecutionId, LegExecutionStatus, LegStartRefusal,
+    MovementOrder, MovementOrderId, ReconciliationOutcome, RoutePlace, RoutePlan, RoutingNodeRef,
+    SimDuration, SimTime, TransportCapacityPoolV1, TransportError, TransportExecution,
+    TransportExecutionId, TransportExecutionState, TypedDomainRecordRef,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,6 +96,19 @@ pub enum MovementErrorCode {
     LimitExceeded,
     Transport,
     Evidence,
+    /// A leg starts at its connection's far end ([`LegStartRefusal::EmptyLeg`],
+    /// downstream gap G-133).
+    StartPointEmptyLeg,
+    /// A leg's start point lies beyond its connection
+    /// ([`LegStartRefusal::OutOfRange`]).
+    StartPointOutOfRange,
+    /// A leg other than a plan's first starts mid-connection
+    /// ([`LegStartRefusal::NotFirstLeg`]).
+    StartPointNotFirstLeg,
+    /// A reroute's first leg does not start where the movement stands: a
+    /// movement on a connection must leave from its point there, and a
+    /// mid-connection start must be that point.
+    StartPointMismatch,
 }
 
 impl MovementErrorCode {
@@ -110,6 +123,10 @@ impl MovementErrorCode {
             Self::LimitExceeded => "limit_exceeded",
             Self::Transport => "transport",
             Self::Evidence => "evidence",
+            Self::StartPointEmptyLeg => "start_point_empty_leg",
+            Self::StartPointOutOfRange => "start_point_out_of_range",
+            Self::StartPointNotFirstLeg => "start_point_not_first_leg",
+            Self::StartPointMismatch => "start_point_mismatch",
         }
     }
 }
@@ -151,10 +168,26 @@ impl From<TransportError> for MovementError {
     }
 }
 
+impl From<LegStartRefusal> for MovementError {
+    fn from(refusal: LegStartRefusal) -> Self {
+        let code = match refusal {
+            LegStartRefusal::EmptyLeg => MovementErrorCode::StartPointEmptyLeg,
+            LegStartRefusal::OutOfRange => MovementErrorCode::StartPointOutOfRange,
+            LegStartRefusal::NotFirstLeg => MovementErrorCode::StartPointNotFirstLeg,
+        };
+        Self::new(code, refusal.as_str())
+    }
+}
+
 impl From<MovementError> for CanwuError {
     fn from(error: MovementError) -> Self {
         let code = match error.code {
-            MovementErrorCode::InvalidOperation => ErrorCode::InvalidPayload,
+            MovementErrorCode::InvalidOperation
+            | MovementErrorCode::StartPointNotFirstLeg
+            | MovementErrorCode::StartPointMismatch => ErrorCode::InvalidPayload,
+            MovementErrorCode::StartPointEmptyLeg | MovementErrorCode::StartPointOutOfRange => {
+                ErrorCode::ValueOutOfRange
+            }
             MovementErrorCode::InvalidState | MovementErrorCode::Transport => {
                 ErrorCode::InvalidDomainRecord
             }
@@ -222,14 +255,18 @@ pub enum MovementOperation {
         leg: LegExecutionId,
         reason: String,
     },
-    /// Hold the current leg until `until`: the arrival of a departed leg, or
-    /// the departure of a leg that has not departed. The hold replaces that
-    /// due and creates no itinerary revision. `until` is absolute and no
-    /// earlier than the settling boundary or the due it holds (the arrival
-    /// scheduled when the leg departed, or the departure pending when the
-    /// leg was first held), so a later delay can lengthen, shorten, or lift
-    /// a hold but never make the leg earlier. Only the latest hold is kept
-    /// ([`MovementOrderRecordV1::hold`]).
+    /// Hold the current leg until `until`: a departed leg, or the departure
+    /// of a leg that has not departed. The hold replaces that due and
+    /// creates no itinerary revision. `until` is absolute and no earlier than
+    /// the settling boundary. A departure hold ends no earlier than the
+    /// departure pending when the leg was first held. A departed leg stops
+    /// where it stands from the hold's settlement until `until` and then
+    /// walks the planned minutes it had left, so it arrives at `until` plus
+    /// those minutes ([`MovementLegHoldV1::frozen_bp`],
+    /// [`MovementLegHoldV1::remaining`]); a later hold while it is stopped
+    /// keeps the point and minutes. A later delay can lengthen, shorten, or
+    /// lift a hold but never make the leg earlier than its unheld schedule.
+    /// Only the latest hold is kept ([`MovementOrderRecordV1::hold`]).
     ///
     /// With `retime_later_legs`, the legs after the held one keep their
     /// planned spacing: when the hold ends, the part of it that elapsed is
@@ -425,11 +462,18 @@ pub struct MovementOrderRecordV1 {
     pub admitted_at: SimTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_due: Option<MovementLegDueV1>,
-    /// The latest hold on the current leg; its `until` is the pending due it
-    /// holds. Cleared when the held departure or arrival settles, or the leg
-    /// departs, arrives, or fails, or the execution is rerouted or closes.
+    /// The latest hold on the current leg; its
+    /// [`MovementLegHoldV1::held_due`] is the pending due it holds. Cleared
+    /// when the held departure or arrival settles, or the leg departs,
+    /// arrives, or fails, or the execution is rerouted or closes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<MovementLegHoldV1>,
+    /// Where the current leg stopped, in basis points of its connection,
+    /// when it failed under a hold under way (which froze its walk); omitted
+    /// otherwise, when [`MovementState::present_place`] reads the point from
+    /// the failure time. Cleared by a reroute or when the execution closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_bp: Option<u32>,
     /// How far behind their planned times the legs of the active revision
     /// that have not departed run, by the holds that re-timed them. A leg's
     /// scheduled departure after the previous leg arrives is no earlier than
@@ -459,26 +503,50 @@ pub struct MovementLegHoldV1 {
     /// The due the hold moves: the departure of a leg that has not departed,
     /// or the arrival of the departed leg.
     pub kind: MovementLegDueKind,
-    /// The due the hold replaced, which it never ends before: for an
-    /// arrival, the leg's actual departure plus its planned duration; for a
-    /// departure, the departure that was pending when the leg was first
-    /// held.
+    /// The due the hold replaced: for an arrival, the leg's actual
+    /// departure plus its planned duration; for a departure, the departure
+    /// that was pending when the leg was first held, which a departure hold
+    /// never ends before.
     pub scheduled_at: SimTime,
-    /// The held departure or arrival, the pending due; equal to
-    /// `scheduled_at` once a hold is lifted.
+    /// For a departure, the held departure, the pending due; equal to
+    /// `scheduled_at` once a hold is lifted. For an arrival, when the frozen
+    /// leg walks on: it arrives `remaining` minutes later.
     pub until: SimTime,
     pub reason: String,
     /// When the latest delay settled.
     pub held_at: SimTime,
     /// Whether the hold re-times the legs after the held one.
     pub retime_later_legs: bool,
+    /// For a hold of a leg under way: the point the leg is frozen at from
+    /// the hold's start until `until`, in basis points of its connection from
+    /// the connection's own `from` node ([`canwu_api::point_on_leg`] after
+    /// the minutes walked before the hold; 10,000 when the leg had reached
+    /// its node). A later hold of a leg still frozen keeps it. Omitted for a
+    /// departure hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_bp: Option<u32>,
+    /// For a hold of a leg under way: the planned minutes the leg still
+    /// walks after `until`, so it arrives at `until` plus these. Omitted for
+    /// a departure hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<SimDuration>,
 }
 
 impl MovementLegHoldV1 {
-    /// How far the hold moves its due: `until` minus `scheduled_at`.
+    /// The due the hold sets: `until`, plus `remaining` for a hold of a leg
+    /// under way.
+    #[must_use]
+    pub fn held_due(&self) -> SimTime {
+        self.remaining
+            .and_then(|remaining| self.until.checked_add(remaining))
+            .unwrap_or(self.until)
+    }
+
+    /// How far the hold moves its due: [`Self::held_due`] minus
+    /// `scheduled_at`, never negative.
     #[must_use]
     pub fn extension(&self) -> SimDuration {
-        self.until
+        self.held_due()
             .checked_sub(self.scheduled_at)
             .filter(|extension| !extension.is_negative())
             .unwrap_or(SimDuration::ZERO)
@@ -1105,6 +1173,14 @@ fn validate_execution(
                 "itinerary revisions must chain to exactly one active revision",
             ));
         }
+        // A persisted start point that admission would refuse is a corrupt
+        // record, not a refused operation.
+        canwu_api::check_leg_starts(&revision.plan.legs).map_err(|refusal| {
+            MovementError::state(format!(
+                "persisted itinerary revision has a refused start point: {}",
+                refusal.as_str()
+            ))
+        })?;
         validate_plan(
             &revision.plan,
             if position == 0 {
@@ -1134,6 +1210,32 @@ fn validate_execution(
     let mut leg_ids = BTreeSet::new();
     if execution.legs.iter().any(|leg| !leg_ids.insert(leg.id)) {
         return Err(MovementError::state("leg identities must be unique"));
+    }
+    // A movement stands mid-connection strictly between the two nodes, and
+    // only at the point its active itinerary starts from, until that
+    // itinerary's first leg arrives.
+    if let Some(endpoint @ RoutePlace::OnConnection(point)) = &execution.current_endpoint {
+        if point.bp == 0 || canwu_api::check_start_bp(point.bp).is_err() {
+            return Err(MovementError::state(
+                "a movement on a connection stands strictly between its nodes",
+            ));
+        }
+        let starts_there = execution
+            .revisions
+            .iter()
+            .find(|revision| revision.id == active)
+            .and_then(|revision| revision.plan.legs.first())
+            .is_some_and(|first| first.start_place() == *endpoint);
+        let first_arrived = execution.legs.iter().any(|leg| {
+            leg.itinerary_revision == active
+                && leg.leg_index == 0
+                && (leg.status == LegExecutionStatus::Arrived || leg.actual_arrival_at.is_some())
+        });
+        if !starts_there || first_arrived || execution.current_leg_index != 0 {
+            return Err(MovementError::state(
+                "a movement stands on a connection only at its active itinerary's start point, until the first leg arrives",
+            ));
+        }
     }
     // Leg continuity of the active revision around the current leg.
     let active_legs = execution
@@ -1180,6 +1282,37 @@ fn validate_execution(
             ));
         }
     }
+    // A stopped point names the current leg, failed under way, at or past
+    // its start point.
+    if let Some(stopped) = record.stopped_bp {
+        let failed = active_legs
+            .iter()
+            .find(|leg| leg.leg_index == execution.current_leg_index)
+            .filter(|leg| {
+                leg.status == LegExecutionStatus::Failed && leg.actual_departure_at.is_some()
+            })
+            .ok_or_else(|| {
+                MovementError::state("a stopped point needs a leg that failed under way")
+            })?;
+        let planned = route_leg(execution, active, failed.leg_index)?;
+        // A leg never stops ahead of where it would have stood unheld.
+        let unheld = match (failed.actual_departure_at, failed.failed_at) {
+            (Some(departed_at), Some(failed_at)) => {
+                let duration = planned_duration(planned);
+                let walked = walked_minutes(duration, departed_at, None, failed_at);
+                canwu_api::point_on_leg(planned.start_bp, duration, walked)
+            }
+            _ => canwu_api::CONNECTION_BASIS_POINTS,
+        };
+        if stopped < planned.start_bp
+            || stopped > canwu_api::CONNECTION_BASIS_POINTS
+            || stopped > unheld
+        {
+            return Err(MovementError::state(
+                "a stopped point lies on its leg, from its start point to where it would have stood unheld",
+            ));
+        }
+    }
     // Pending due work names the current leg in the matching status.
     if let Some(due) = &record.pending_due {
         let leg = active_legs
@@ -1204,26 +1337,49 @@ fn validate_execution(
     } else if !departed.is_empty() {
         return Err(MovementError::state("a departed leg needs its arrival due"));
     }
-    // A hold moves the pending due of the current leg to its `until`, never
-    // before the due it replaced; a departed leg without a hold arrives at
-    // its scheduled arrival.
+    // A hold moves the pending due of the current leg to its held due. A
+    // departure hold never ends before the due it replaced; a hold of a leg
+    // under way freezes it at a point and moves its arrival by the minutes
+    // held. A departed leg without a hold arrives at its scheduled arrival.
     match (&record.hold, &record.pending_due) {
         (Some(hold), Some(due)) => {
+            let under_way = hold.frozen_bp.is_some() || hold.remaining.is_some();
+            // The held due, checked here rather than read from
+            // `held_due()`, which falls back to `until` on overflow.
+            let held_due = match hold.remaining {
+                Some(remaining) => hold.until.checked_add(remaining),
+                None => Some(hold.until),
+            };
             if hold.leg != due.leg
                 || hold.kind != due.kind
-                || due.due_at != hold.until
-                || hold.until < hold.scheduled_at
+                || held_due != Some(due.due_at)
                 || hold.held_at > hold.until
                 || !is_label(&hold.reason, limits.text_bytes)
             {
                 return Err(MovementError::state(
-                    "a hold names the leg and due it moves and never ends before the due it replaced",
+                    "a hold names the leg it holds and moves that leg's pending due to its held due",
                 ));
             }
+            match hold.kind {
+                MovementLegDueKind::Departure if under_way || hold.until < hold.scheduled_at => {
+                    return Err(MovementError::state(
+                        "a departure hold freezes no point and never ends before the departure it replaced",
+                    ));
+                }
+                // Since 0.29.0 every hold of a departed leg freezes it.
+                MovementLegDueKind::Arrival if !under_way => {
+                    return Err(MovementError::state(
+                        "a held arrival freezes its leg under way at a point",
+                    ));
+                }
+                _ => {}
+            }
             if hold.kind == MovementLegDueKind::Arrival {
-                let departed_at = departed
+                let departed_leg = departed
                     .first()
-                    .and_then(|leg| leg.actual_departure_at)
+                    .ok_or_else(|| MovementError::state("a held arrival needs a departed leg"))?;
+                let departed_at = departed_leg
+                    .actual_departure_at
                     .ok_or_else(|| MovementError::state("a held arrival needs a departed leg"))?;
                 if hold.scheduled_at != scheduled_arrival(execution, due.leg)?
                     || hold.held_at < departed_at
@@ -1231,6 +1387,32 @@ fn validate_execution(
                     return Err(MovementError::state(
                         "a held arrival replaces the arrival scheduled at departure",
                     ));
+                }
+                if under_way {
+                    // The frozen point is where the minutes walked before
+                    // the hold reach, in the connection's own frame.
+                    let planned = route_leg(
+                        execution,
+                        departed_leg.itinerary_revision,
+                        departed_leg.leg_index,
+                    )?;
+                    let duration = planned_duration(planned);
+                    let consistent = match (hold.frozen_bp, hold.remaining) {
+                        (Some(frozen), Some(remaining)) => {
+                            !remaining.is_negative()
+                                && remaining <= duration
+                                && minutes_between(duration, remaining).is_some_and(|walked| {
+                                    canwu_api::point_on_leg(planned.start_bp, duration, walked)
+                                        == frozen
+                                })
+                        }
+                        _ => false,
+                    };
+                    if !consistent {
+                        return Err(MovementError::state(
+                            "a hold under way freezes its leg at the point its walked minutes reach",
+                        ));
+                    }
                 }
             }
         }
@@ -1294,12 +1476,16 @@ fn validate_execution(
     Ok(())
 }
 
-/// Checks that a plan chains its legs from its origin to its destination.
+/// Checks that a plan chains its legs from its origin to its destination and
+/// that only its first leg starts mid-connection, short of the far end
+/// ([`canwu_api::check_leg_starts`], refused with its own
+/// [`MovementErrorCode`]).
 pub(crate) fn validate_plan(
     plan: &RoutePlan,
     origin: Option<&RoutingNodeRef>,
     destination: &RoutingNodeRef,
 ) -> Result<(), MovementError> {
+    canwu_api::check_leg_starts(&plan.legs)?;
     let (Some(first), Some(last)) = (plan.legs.first(), plan.legs.last()) else {
         return Err(MovementError::invalid(
             "a movement plan needs at least one leg",
@@ -1382,6 +1568,205 @@ pub(crate) fn scheduled_arrival(
             leg.leg_index,
         )?))
         .ok_or_else(|| MovementError::invalid("leg arrival time overflows"))
+}
+
+/// The highest point a movement that has not arrived can stand at: one basis
+/// point short of the connection's `to` node, so a movement that has not
+/// arrived is never reported at the node.
+pub(crate) const LAST_POINT_SHORT_OF_NODE: u32 = canwu_api::CONNECTION_BASIS_POINTS - 1;
+
+impl MovementState {
+    /// Where the movement of `execution` stands at `at` (downstream gap
+    /// G-133), for `at` no earlier than the latest operation on it.
+    ///
+    /// - Before its current leg departs: the execution's `current_endpoint`,
+    ///   the node it last reached or where its itinerary starts,
+    ///   mid-connection included.
+    /// - While its current leg is under way: the point reached after the
+    ///   minutes walked, [`canwu_api::point_on_leg`] over the leg's planned
+    ///   duration from its `start_bp` (progress floors). A `DelayLeg` hold
+    ///   under way freezes the walk from the hold's start to its `until`
+    ///   ([`MovementLegHoldV1::frozen_bp`]); the walk then resumes at the
+    ///   planned pace. Short of arrival the point stops at 9,999, except that
+    ///   a hold set once the leg had reached its node holds it at that node.
+    /// - After its current leg failed under way: the point it had reached
+    ///   when it failed ([`MovementOrderRecordV1::stopped_bp`] when a hold
+    ///   under way had frozen it, else the point at `failed_at`).
+    ///
+    /// A point of 0 is the leg's `from` node and 10,000 its `to` node.
+    ///
+    /// A host plans a replacement itinerary from this place: from a point on
+    /// a connection with [`canwu_api::RouteStart`] on the same connection at
+    /// the same `bp`, or on the reversed connection at `10,000 - bp`.
+    pub fn present_place(
+        &self,
+        execution: TransportExecutionId,
+        at: SimTime,
+    ) -> Result<RoutePlace, MovementError> {
+        let not_known = || {
+            MovementError::new(
+                MovementErrorCode::NotFound,
+                "movement execution is not known",
+            )
+        };
+        let record = self.order_for_execution(execution).ok_or_else(not_known)?;
+        let execution = self.executions.get(&execution).ok_or_else(not_known)?;
+        present_place(execution, record, at)
+    }
+}
+
+/// The minutes of a departed leg still to walk when a hold set at `at`
+/// freezes it, and the point it freezes at (10,000 once the leg has reached
+/// its node). A later hold of a leg already frozen keeps the frozen point and
+/// minutes; a hold set after an earlier one ended resumes from it at the
+/// planned pace; otherwise the leg has walked since its departure.
+pub(crate) fn freeze_under_way(
+    planned: &canwu_api::RouteLeg,
+    departed_at: SimTime,
+    earlier: Option<&MovementLegHoldV1>,
+    at: SimTime,
+) -> (u32, SimDuration) {
+    let duration = planned_duration(planned);
+    if let Some((frozen, remaining, until)) =
+        earlier.and_then(|hold| Some((hold.frozen_bp?, hold.remaining?, hold.until)))
+        && at < until
+    {
+        return (frozen, remaining);
+    }
+    let walked = walked_minutes(duration, departed_at, earlier, at);
+    let remaining = minutes_between(duration, walked).unwrap_or(SimDuration::ZERO);
+    (
+        canwu_api::point_on_leg(planned.start_bp, duration, walked),
+        remaining,
+    )
+}
+
+/// `longer` minus `shorter`, or `None` on overflow.
+fn minutes_between(longer: SimDuration, shorter: SimDuration) -> Option<SimDuration> {
+    longer
+        .as_minutes()
+        .checked_sub(shorter.as_minutes())
+        .map(SimDuration::minutes)
+}
+
+/// The minutes of a leg of `duration` walked by `at`: since `departed_at`,
+/// or, after a hold under way ended at its `until`, the minutes walked
+/// before it plus those since; at most `duration`.
+fn walked_minutes(
+    duration: SimDuration,
+    departed_at: SimTime,
+    hold: Option<&MovementLegHoldV1>,
+    at: SimTime,
+) -> SimDuration {
+    let positive = |value: Option<SimDuration>| {
+        value
+            .filter(|value| !value.is_negative())
+            .unwrap_or(SimDuration::ZERO)
+    };
+    let walked = match hold.and_then(|hold| Some((hold.remaining?, hold.until))) {
+        Some((remaining, until)) => positive(minutes_between(duration, remaining))
+            .checked_add(positive(at.checked_sub(until)))
+            .unwrap_or(duration),
+        None => positive(at.checked_sub(departed_at)),
+    };
+    walked.min(duration)
+}
+
+/// The place `bp` basis points along `planned`'s connection: its `from`
+/// node at 0, its `to` node at 10,000, else the point.
+pub(crate) fn place_on_leg(planned: &canwu_api::RouteLeg, bp: u32) -> RoutePlace {
+    if bp == 0 {
+        RoutePlace::Node(planned.from.clone())
+    } else if bp >= canwu_api::CONNECTION_BASIS_POINTS {
+        RoutePlace::Node(planned.to.clone())
+    } else {
+        RoutePlace::OnConnection(canwu_api::ConnectionPoint {
+            connection: planned.connection.clone(),
+            bp,
+        })
+    }
+}
+
+/// See [`MovementState::present_place`].
+pub(crate) fn present_place(
+    execution: &TransportExecution,
+    record: &MovementOrderRecordV1,
+    at: SimTime,
+) -> Result<RoutePlace, MovementError> {
+    match point_under_way(execution, record, at)? {
+        Some((planned, bp)) => Ok(place_on_leg(planned, bp)),
+        None => execution
+            .current_endpoint
+            .clone()
+            .ok_or_else(|| MovementError::state("execution has no endpoint")),
+    }
+}
+
+/// The current leg and the point on it, in basis points of its connection,
+/// where a movement whose current leg departed stands at `at`; `None` when
+/// the current leg has not departed (the movement stands at its endpoint).
+/// See [`MovementState::present_place`].
+pub(crate) fn point_under_way<'a>(
+    execution: &'a TransportExecution,
+    record: &MovementOrderRecordV1,
+    at: SimTime,
+) -> Result<Option<(&'a canwu_api::RouteLeg, u32)>, MovementError> {
+    let Some(active) = execution.active_itinerary_revision else {
+        return Ok(None);
+    };
+    let Some(leg) = execution.legs.iter().find(|leg| {
+        leg.itinerary_revision == active && leg.leg_index == execution.current_leg_index
+    }) else {
+        return Ok(None);
+    };
+    let Some(departed_at) = leg.actual_departure_at else {
+        return Ok(None);
+    };
+    let planned = route_leg(execution, active, leg.leg_index)?;
+    let duration = planned_duration(planned);
+    let hold = record.hold.as_ref().filter(|hold| {
+        hold.leg == leg.id && hold.kind == MovementLegDueKind::Arrival && hold.frozen_bp.is_some()
+    });
+    let bp = match leg.status {
+        LegExecutionStatus::Departed => match hold {
+            Some(hold) if at < hold.until => hold.frozen_bp.unwrap_or_default(),
+            // A hold at the node keeps the leg there until it arrives.
+            Some(hold) if hold.frozen_bp >= Some(canwu_api::CONNECTION_BASIS_POINTS) => {
+                canwu_api::CONNECTION_BASIS_POINTS
+            }
+            _ => canwu_api::point_on_leg(
+                planned.start_bp,
+                duration,
+                walked_minutes(duration, departed_at, hold, at),
+            )
+            .min(LAST_POINT_SHORT_OF_NODE),
+        },
+        LegExecutionStatus::Failed => match record.stopped_bp {
+            Some(bp) => bp,
+            None => canwu_api::point_on_leg(
+                planned.start_bp,
+                duration,
+                walked_minutes(duration, departed_at, None, leg.failed_at.unwrap_or(at)),
+            )
+            .min(LAST_POINT_SHORT_OF_NODE),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some((planned, bp)))
+}
+
+/// The `from` and `to` nodes of `connection`, read from any planned leg of
+/// the execution that runs on it.
+pub(crate) fn connection_ends<'a>(
+    execution: &'a TransportExecution,
+    connection: &canwu_api::RoutingConnectionRef,
+) -> Option<(&'a RoutingNodeRef, &'a RoutingNodeRef)> {
+    execution
+        .revisions
+        .iter()
+        .flat_map(|revision| &revision.plan.legs)
+        .find(|leg| leg.connection == *connection)
+        .map(|leg| (&leg.from, &leg.to))
 }
 
 /// Whether an execution keeps a booking of `leg` in `status`: one that asks

@@ -873,6 +873,7 @@ fn settle_start(
             destination: address.destination.clone(),
             departure_at: context.at,
             policy: admitted.request.routing_policy.clone(),
+            start: None,
         },
     )
     .map_err(|error| invalid_record(error.to_string()))?;
@@ -1943,11 +1944,15 @@ fn install_replanned_route(
         .network
         .connections
         .retain(|connection| !excluded_connections.contains(&connection.id));
+    // Correspondence plans only node-to-node routes, so its executions never
+    // stand mid-connection.
     let origin = operation
         .execution
         .current_endpoint
-        .clone()
-        .ok_or_else(|| invalid_record("reroute has no current endpoint"))?;
+        .as_ref()
+        .and_then(canwu_api::RoutePlace::node)
+        .map(|node| node.as_str().to_owned())
+        .ok_or_else(|| invalid_record("reroute has no current endpoint node"))?;
     let planned = plan_route(
         &snapshot,
         &RoutingRequest {
@@ -1955,6 +1960,7 @@ fn install_replanned_route(
             destination: address.destination.clone(),
             departure_at: context.at,
             policy: operation.intent.routing_policy.clone(),
+            start: None,
         },
     );
     let Ok(plan) = planned else {
@@ -2415,6 +2421,7 @@ fn begin_retry(
             destination: address.destination.clone(),
             departure_at: context.at,
             policy: operation.intent.routing_policy.clone(),
+            start: None,
         },
     );
     let Ok(plan) = planned else {

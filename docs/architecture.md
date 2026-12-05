@@ -2424,9 +2424,32 @@ with a non-empty label and is validated for both the initial itinerary and a
 reroute before mutation. Transport records these facts; incidents, hostility,
 hazards, and their authority stay in application systems.
 
+A place on the network is a `RoutePlace`: `Node(id)`, or
+`OnConnection { connection, bp }`, a point `bp` basis points along one
+connection from that connection's own `from` node (`CONNECTION_BASIS_POINTS`,
+10,000, is its `to` node). `TransportExecution::current_endpoint` is an
+`Option<RoutePlace>`. Installing an itinerary sets it to the first leg's
+`start_place()`: the leg's `from` node, or, when the leg has a non-zero
+`RouteLeg::start_bp`, that point on the leg's connection. An execution whose
+first leg starts mid-connection therefore has that point as its endpoint from
+installation until the leg arrives, never either node. Completing a leg or
+settling an arrival sets `Node(to)`. A
+reroute whose first leg starts mid-connection moves the endpoint to that
+point. One whose first leg leaves a node moves the endpoint to that node when
+the execution has stood on a connection (its endpoint is a point, or an
+earlier revision's first leg started mid-connection), and otherwise leaves it
+as it was, so an execution that never stood on a connection keeps its
+bytes. Only a plan's first leg may
+start mid-connection, and short of the far end: `check_leg_starts` refuses
+anything else with a typed `LegStartRefusal`, which
+`install_initial_itinerary` and `reroute` return as
+`TransportError::LegStart` and `MovementOrder::validate` as
+`MovementOrderError::LegStart`. The encoding is untagged, so a node place is
+the bare id string it always was, and only a point is an object.
+
 Transport also records capacity pools, and a terminal seizure closes an
 execution to further progress (`TRANSPORT_SEMANTIC_VERSION` is
-`canwu-transport.v6`). A `TransportCapacityPoolV1` offers a windowed quantity
+`canwu-transport.v7`). A `TransportCapacityPoolV1` offers a windowed quantity
 of one interchangeable resource held by a custodian; confirmed bookings hold
 `booked`, consumed bookings hold `consumed`, and the pool revision advances with
 every change. `allocate_capacity_bookings` is a pure function over one pool
@@ -2470,10 +2493,17 @@ and incidents in admission order, runs one allocation pass per pool, applies
 due legs from the internal `movement_leg_due_v1` ingress, and retires closed
 executions; phase 8 validates the candidate runtime, and phase 13 publishes
 `canwu.movement/movement_report` knowledge. `DelayLeg` holds the current
-leg: the arrival of a departed leg, or the departure of a leg that has not
-departed, without an itinerary revision. It replaces that due with an
-absolute `until` no earlier than the boundary or the due it holds, so a hold
-can be lengthened, shortened, or lifted but never makes the leg earlier.
+leg until an absolute `until`, no earlier than the boundary, without an
+itinerary revision: a departed leg, or the departure of a leg that has not
+departed. A departure hold moves the departure due to `until`, no earlier
+than the departure pending when the leg was first held. A hold of a leg under
+way stops the leg at its present point from the hold's settlement until
+`until`; the leg then walks the planned minutes it had left, so it arrives at
+`until` plus those minutes (`MovementLegHoldV1::held_due()`, from the hold's
+`frozen_bp` and `remaining`). Since 0.29.0 such a hold therefore delays the
+arrival by the time held, on every leg; before, it moved the arrival to
+`until`. A hold can be lengthened, shortened, or lifted but never makes the
+leg earlier than its unheld schedule.
 With `retime_later_legs`, the part of the hold that elapsed is added to the
 order's `schedule_shift`, which moves the planned departures and booking
 windows of the later legs so they keep their planned spacing; a reroute
@@ -2503,6 +2533,41 @@ most 365 days after it closed; `MovementLimitsV1` bounds orders, pools,
 kept bookings, outcomes, and reports with per-owner and per-holder quotas. The plugin never
 draws randomness.
 
+A movement's first leg may start mid-connection (since 0.29.0, downstream gap
+G-133). The plugin times that leg by its planned duration, like any other
+leg: the planner already prorated it, and nothing in transport or movement
+prorates again. From admission the report's `origin` and
+`last_known_endpoint` and the leg observation's `from`, each a `RoutePlace`,
+read the point on the connection. `origin` keeps the point for the movement's
+life. `last_known_endpoint` becomes a node at the first node the observer
+sees the movement reach; once a visible revision has started mid-connection,
+it reads the place where the latest visible revision starts (that point, or
+the node a later reroute leaves from) when that revision was installed after
+the latest visible arrival. `MovementState::present_place(execution, at)`
+gives the present point: the execution's endpoint until the current leg
+departs; then `start_bp + floor((10,000 − start_bp) × walked / D)` over the
+leg's planned duration `D` and the minutes it has walked, capped at 9,999
+until the leg arrives; the point a hold under way stopped it at, from when
+the hold settles until its `until` (the `to` node for a hold that settles
+once the leg has reached it); and, once
+the leg fails, the point it had reached (`MovementOrderRecordV1::stopped_bp`
+when it carried a hold under way). A `Reroute` leaves from that place. A
+departed leg must arrive or fail first, so a leg under way is rerouted in two
+steps at the same instant, `FailLeg` and then `Reroute`, with no instant at a
+node. A movement that stands mid-connection must leave from its point: on the
+same connection at the same `bp`, or on the reversed connection (the one
+whose `from` and `to` are swapped) at 10,000 minus it. After a leg failed on
+the way, a replacement may still start at any node, and when the movement has
+stood on a connection (also before an earlier arrival) it then stands at that
+node: the endpoint, `present_place`, and the reports read it. A start point at or beyond the connection's far end,
+a start point on a later leg, and a reroute that does not leave from where
+the movement stands are recorded rejections with their own codes
+(`start_point_empty_leg`, `start_point_out_of_range`,
+`start_point_not_first_leg`, `start_point_mismatch`); none fails a boundary.
+On restore the runtime validator re-checks every persisted start point,
+`OnConnection` endpoint, frozen point, and stopped point, and a bad one is an
+`InvalidState` error (`ErrorCode::InvalidDomainRecord`).
+
 The router supports fixed, scheduled, recurring, and piecewise traversal.
 Historical content can therefore express foot, horse, road, river, sea,
 1900/1940 rail, air, telegraph, or other signal systems as data: a ferry
@@ -2522,7 +2587,23 @@ signature and compiles a borrowed index per call. **Edge conditions**
 that is `Closed` or `Adjusted` in duration, resource cost, and risk) apply
 by departure instant through `plan_route_with_conditions` without rebuilding
 the network, and a plan records the set's digest in
-`RoutePlan.edge_conditions_digest`. Capacity is a persistent transport
+`RoutePlan.edge_conditions_digest`. A route may start part-way along its
+first connection: `RoutingRequest::start` names a connection that leaves the
+origin and a `start_bp` in basis points from that connection's `from` node.
+The planner gives that leg `ceil(full × (10,000 − start_bp) / 10,000)`
+minutes, where `full` is the connection's whole traversal at the leg's
+departure after any edge condition, in exact integer arithmetic. It records
+the point in `RouteLeg::start_bp` and continues the search from the
+connection's `to` node at that leg's arrival, so both algorithms and a
+`RoutingIndex` plan alike. A start at 10,000 or beyond is refused
+(`RoutingError::StartRefused`, carrying a `LegStartRefusal`), as is a start
+on an unknown connection or one that does not leave the origin
+(`RoutingError::InvalidStart`, carrying an `InvalidRouteStart`). A start at 0
+is no start: `RoutingRequest::effective_start()` reads it as `None`, so the
+request plans and keys exactly as one without `start`. A request without a
+start, and a plan whose legs all start at 0, keep their bytes, digest, and
+cache key, so `ROUTING_ALGORITHM_VERSION` stays `canwu-routing.v2`. Capacity
+is a persistent transport
 booking, not hidden mutable state in a route cache. `RoutingCache` is
 derived, digest-keyed (`index_key` keys plans without hashing the network),
 rebuildable, and excluded from authoritative commitments.

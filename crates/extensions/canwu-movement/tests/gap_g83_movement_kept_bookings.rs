@@ -51,6 +51,7 @@ fn journey() -> MovementOperation {
             mode: TransferMode::Foot,
             planned_departure_at: t(departure),
             planned_arrival_at: t(departure + 10),
+            start_bp: 0,
         })
         .collect::<Vec<_>>();
     let plan = RoutePlan {

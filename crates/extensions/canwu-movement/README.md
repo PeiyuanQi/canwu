@@ -41,25 +41,35 @@ otherwise). Operations are:
   the final leg settles the execution.
 - `StartLeg`, `CompleteLeg`, `FailLeg`: act on the named current leg now.
 - `DelayLeg`: hold the named current leg until `until`, with a bounded
-  reason: the arrival of a departed leg, or the departure of a leg that has
-  not departed. The hold replaces that due and creates no itinerary
-  revision, so a journey can be held at a stop any number of times; later
-  delays lengthen, shorten, or lift it. `until` may not precede the settling
-  boundary or the due it holds (the arrival scheduled when the leg departed,
-  its departure plus its planned duration, or the departure pending when the
-  leg was first held), so a hold never makes a leg earlier. Only the latest
-  hold is kept, and it ends when the held due settles, when the leg departs,
-  arrives, or fails, or when the execution is rerouted or cancelled. With `retime_later_legs`, the part of the hold that
-  elapsed is added to the order's `schedule_shift`, which moves the planned
-  departures and booking windows of the legs after it, so they keep their
-  planned spacing; without it they keep their planned times, and a leg after
-  a held arrival departs no earlier than that arrival. A later leg whose
+  reason: a departed leg, or the departure of a leg that has not departed.
+  The hold replaces that due and creates no itinerary revision, so a journey
+  can be held any number of times; later delays lengthen, shorten, or lift
+  it. `until` may not precede the settling boundary. A departure hold may
+  not end before the departure pending when the leg was first held. A
+  departed leg stops at its present point from the hold until `until`, then
+  walks the planned minutes it had left: it arrives at `until` plus those
+  minutes (`MovementLegHoldV1::frozen_bp` and `remaining`, omitted for a
+  departure hold). A later hold while the leg is stopped keeps the point and
+  minutes; one set after an earlier hold's `until` has passed, while the leg
+  walks again, stops it where its walk has reached. A hold that settles in the boundary of the leg's arrival,
+  before the arrival, holds it at the node; an incident queued for the
+  arrival's instant does, while a command sent for that instant settles in
+  the next boundary, after the leg has arrived (see Settlement). So a hold
+  never makes a leg earlier than its unheld schedule. Only the latest hold is kept, and it ends when
+  the held due settles, when the leg departs, arrives, or fails, or when the
+  execution is rerouted or cancelled. With `retime_later_legs`, the part of
+  the hold that elapsed is added to the order's `schedule_shift`, which moves
+  the planned departures and booking windows of the legs after it, so they
+  keep their planned spacing; without it they keep their planned times, and
+  a leg after a held arrival departs no earlier than that arrival. A later leg whose
   booking expires meanwhile fails with `capacity_unavailable` when it is due
   to depart, unless the booking was replaced.
 - `Reroute`: install a successor itinerary revision. It starts where the
   movement stands unless a leg failed after departing; a departed leg must
   arrive or fail first. An `ExternalCondition` reason must cite an existing
-  version of a declared record kind.
+  version of a declared record kind. A replacement whose first leg starts
+  mid-connection must start at the point the movement stands (see
+  "Starting mid-connection").
 - `RecordHandoff`: record a planned handoff into a leg of the active itinerary.
 - `RequestBooking`: request pool capacity for one unstarted leg; the booking
   window must lie inside the leg's planned window moved by the holds that
@@ -97,6 +107,50 @@ reuses a key with different input is refused at admission with
 `Conflict` rejection. Malformed packets that carry no authority are ignored
 rather than failing the boundary.
 
+## Starting mid-connection
+
+A plan's first leg may start part-way along its connection: `start_bp` on the
+first `RouteLeg`, in basis points of the connection from its own `from` node
+(1 to 9,999; 0, the default, is the node and is omitted on the wire). Plan it
+with `canwu_routing::plan_route` and a `RoutingRequest::start`, which prorates
+the leg once from the connection's full minutes, rounding up; a hand-built
+plan prorates with `prorated_leg_duration`. The plugin times the leg by its
+planned duration, as for any leg, and never prorates again.
+
+From admission the execution's `current_endpoint`, the report's `origin` and
+`last_known_endpoint`, and the leg observation's `from` read the point
+(`{"connection", "bp"}`) rather than the leg's `from` node, until the leg
+arrives; `origin` keeps it. A start at 10,000 or beyond, or on a later leg, is
+a recorded rejection (`start_point_empty_leg`, `start_point_out_of_range`,
+`start_point_not_first_leg`), at order admission and at a reroute.
+
+`MovementState::present_place` says where a movement stands at a time:
+
+- its endpoint until its current leg departs;
+- then the point that leg has reached after the minutes it walked,
+  `start_bp + floor((10,000 − start_bp) × walked / planned duration)`, held
+  at 9,999 short of arrival;
+- during a `DelayLeg` hold, the point the hold froze it at (the node, when
+  the hold came once the leg had reached it);
+- once the leg fails, the point it had reached at the failure, also when a
+  hold had frozen it (`MovementOrderRecordV1::stopped_bp`).
+
+A host takes the point from `present_place`, not from its own progress
+arithmetic, because the reroute check compares it exactly. A leg under way is
+rerouted in two steps at the same instant: `FailLeg`, then the `Reroute`.
+
+A `Reroute` whose first leg starts mid-connection must start there: on the
+same connection at the same point, or on the reversed connection (the
+connection whose ends are swapped) at 10,000 minus it; anything else is the
+recorded rejection `start_point_mismatch`. Before any leg fails, a reroute of
+a movement that stands mid-connection must leave from that point too. After a
+failure a replacement may still start at a node, as before. A movement that
+has stood on a connection (it stands on one, or any of its itineraries
+started mid-connection) then stands at that node: its endpoint,
+`present_place`, and its reports' `last_known_endpoint` move there, and a
+further reroute from that node is accepted. A movement that only ever stood
+at nodes keeps its endpoint, and its bytes, as before.
+
 ## Settlement
 
 - Phase 7, `movement_lifecycle_apply_v1`: applies admitted operations and
@@ -109,10 +163,14 @@ Leg timing uses the internal scheduled ingress `movement_leg_due_v1`. An order
 schedules its first departure at the planned departure time; a departure
 schedules the arrival after the leg's planned duration; an arrival schedules
 the next departure, no earlier than its planned departure plus the
-order's `schedule_shift`; a hold moves the departure or arrival to its
-`until`. A due packet acts only when it matches the order's persisted
-`pending_due`, and an operation settled in the same boundary as a due packet
-acts first. When an operation or hold replaces a due that is not yet due, the
+order's `schedule_shift`; a departure hold moves the departure to its
+`until`, and a hold of a leg under way moves the arrival to `until` plus the
+minutes the leg had left (`MovementLegHoldV1::held_due`). A due packet acts
+only when it matches the order's persisted `pending_due`. An operation acts
+before a due packet admitted in the same boundary. A command's operation
+settles in the boundary after the command's own, so a command sent for a
+due's instant acts after that due; an incident queued for that instant acts
+before it. When an operation or hold replaces a due that is not yet due, the
 plugin withdraws its queued packet (`CancelPluginIngress`), so superseded
 packets neither wait in the queue nor wake a boundary. Due work never fails a
 boundary: if it cannot be applied, the current leg fails with
@@ -150,7 +208,8 @@ projected for one holder. The owner and operator see the current execution,
 including its state, revision reasons, handoffs, the bookings it keeps and
 their revocations, failure reasons, the hold on the current leg
 (`MovementLegHoldV1`: which due it holds, the due it replaced, `until`,
-reason, whether it re-times the later legs, and when it was set), and the
+reason, whether it re-times the later legs, when it was set, and for a
+leg under way the point it froze and the minutes left), and the
 schedule shift. A delayed remote observer sees only coarse progress as it
 stood the grant delay earlier, published by the internal
 `movement_report_wake_v1` ingress when that delay elapses; it learns of a

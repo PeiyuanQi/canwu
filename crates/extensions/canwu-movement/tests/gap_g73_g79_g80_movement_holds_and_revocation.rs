@@ -123,6 +123,7 @@ fn plan(stops: &[&str], start: i64, minutes: i64, gap: i64) -> RoutePlan {
                 mode: TransferMode::Foot,
                 planned_departure_at: t(departure),
                 planned_arrival_at: t(departure + minutes),
+                start_bp: 0,
             }
         })
         .collect::<Vec<_>>();
@@ -448,10 +449,11 @@ fn gap_g73_g80_holds_retime_later_legs_without_a_revision() {
     assert_eq!(host.order(1).schedule_shift, SimDuration::minutes(5));
     assert_eq!(host.order(1).hold, None);
 
-    // The second journey's first leg is held under way until 32 without
-    // re-timing: its next leg keeps its planned time and departs at the held
-    // arrival.
-    host.accept(6, "hold-2", hold(2, 1, 32, false));
+    // The second journey's first leg is held under way from 16 until 28
+    // without re-timing. It stops where it stands, six minutes along, and
+    // walks its last four minutes from 28, arriving at 32. Its next leg
+    // keeps its planned time and departs at the held arrival.
+    host.accept(6, "hold-2", hold(2, 1, 28, false));
     applied(&host.outcome(6, "hold-2"));
 
     // The first journey arrives at 25 and waits its planned ten minutes: the
@@ -463,12 +465,14 @@ fn gap_g73_g80_holds_retime_later_legs_without_a_revision() {
         (MovementLegDueKind::Departure, t(35))
     );
 
-    // G-73: the second leg, under way from 35, is held until 52 with
-    // re-timing. A booking for the third leg must use its re-timed window:
-    // the planned one (50 to 60) is refused, the window moved by the five
-    // minutes already re-timed and the seven of the pending hold is admitted.
+    // G-73: the second leg, under way from 35, is held at 36 until 43 with
+    // re-timing: one minute walked, it walks its last nine from 43 and
+    // arrives at 52, seven minutes late. A booking for the third leg must
+    // use its re-timed window: the planned one (50 to 60) is refused, the
+    // window moved by the five minutes already re-timed and the seven of the
+    // pending hold is admitted.
     host.run_until(36);
-    host.accept(5, "hold-under-way", hold(1, 2, 52, true));
+    host.accept(5, "hold-under-way", hold(1, 2, 43, true));
     applied(&host.outcome(5, "hold-under-way"));
     host.accept(
         5,

@@ -458,11 +458,17 @@ with a machine-validated payload and declared core/component access.
   retime_later_legs }` from its owner, its operator, or an incident citing
   the current version of its evidence (incident evidence and an order's
   `delivery_attempt` must be current, so resubmit an order whose
-  delivery-attempt record was revised before it settled). The hold moves a
-  departed leg's arrival, or the departure of a leg that has not departed,
-  to the absolute `until`, no earlier than the boundary or the due it
-  replaces (`MovementLegHoldV1::scheduled_at`), without spending an
-  itinerary revision; later delays lengthen, shorten, or lift it. Pass
+  delivery-attempt record was revised before it settled). On a leg that has
+  not departed, the hold moves the departure to the absolute `until`, no
+  earlier than the boundary or the departure it replaces
+  (`MovementLegHoldV1::scheduled_at`). Since 0.29.0, on a departed leg
+  `until` is when the leg walks on: the hold stops the leg at its present
+  point until `until`, and the leg then walks the planned minutes it had
+  left, so it arrives at `MovementLegHoldV1::held_due()` (`until` plus
+  `remaining`). Size such a hold by the delay (`until` = now + the delay),
+  not by the wanted arrival, read the arrival from `held_due()`, and lift
+  it with `until` = now. Neither kind spends an itinerary revision; later
+  delays lengthen, shorten, or lift it. Pass
   `retime_later_legs: true` to move the later legs' planned departures and
   booking windows by the part of the hold that elapsed
   (`MovementOrderRecordV1::schedule_shift`, reset by a reroute); without it

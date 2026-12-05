@@ -244,6 +244,7 @@ fn gap_g07_correspondence_holder_planning_snapshot() {
             destination: RoutingNodeRef::new("c"),
             departure_at: canwu.time(),
             policy: RoutingPolicy::default(),
+            start: None,
         },
     )
     .unwrap();

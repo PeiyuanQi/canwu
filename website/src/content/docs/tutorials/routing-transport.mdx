@@ -71,10 +71,13 @@ let request = RoutingRequest {
             .collect(),
         ..RoutingPolicy::default()
     },
+    start: None,
 };
 
 let plan = plan_route(&planning_snapshot, &request)?;
 ```
+
+`start: None` 表示从起点（`origin`）出发。旅行者已经走在一条道路的中途时，把 `start` 设为一个 `RouteStart`：一条从 `origin` 出发的连接，加上以基点（连接长度的万分之一）计的起始点。路由器会按比例折算第一个路段。在该路段到达之前，运输执行的端点和移动报告都记为这个点，不会记为道路两端的任何一个节点。见[从连接中途出发](/architecture/routing-movement/#从连接中途出发)。
 
 `PlanningSnapshot` 是某位观察者在某一时刻所知道的网络，记录了 `observer`、`observed_at`、`knowledge_cut`、`topology_version`、可选的 `timetable_version` 和可选的过期时间 `valid_until`。手握最新铁路时刻表的人和只听过驿站传闻的人会得到不同的计划，而这两份计划都符合各自掌握的信息。有两个辅助函数可以构建规划快照：
 

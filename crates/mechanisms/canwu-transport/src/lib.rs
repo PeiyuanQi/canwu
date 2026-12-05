@@ -3,13 +3,28 @@
 //! The crate owns transport semantics, not the simulation scheduler or the
 //! information lifecycle. Applications persist these values through their
 //! domain-record schemas and drive transitions through canonical ingress.
+//!
+//! A [`TransportExecution`] whose first leg starts part-way along its
+//! connection (a non-zero `start_bp` on the plan's first leg) stands at that
+//! point from installation until the leg arrives: its
+//! [`TransportExecution::current_endpoint`] is a
+//! [`RoutePlace::OnConnection`], encoded as `{"connection", "bp"}`, while a
+//! node endpoint keeps its bare-id encoding. Installation, reroute, and
+//! [`MovementOrder::validate`] refuse a start point on a later leg or at or
+//! beyond the far end ([`TransportError::LegStart`],
+//! [`MovementOrderError::LegStart`]). A reroute whose first leg starts
+//! mid-connection moves the endpoint to that point; one that leaves a node
+//! moves it to that node when the execution has stood on a connection (it
+//! stands on one, or an earlier revision started mid-connection).
 
 #![allow(clippy::missing_errors_doc)]
 
 use canwu_core::{
     DomainRecordRef, DomainRecordVersionRef, EntityRef, EvidenceRef, KnowledgeHolderRef,
 };
-use canwu_routing::{RoutePlan, RoutingNodeRef};
+use canwu_routing::{
+    LegStartRefusal, RouteLeg, RoutePlace, RoutePlan, RoutingNodeRef, check_leg_starts,
+};
 use canwu_time::SimTime;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -22,7 +37,11 @@ use std::cmp::Ordering;
 /// the booking window opens. `v6` adds the revocation of a confirmed booking
 /// by its pool's custodian ([`CapacityBooking::revoke`], status
 /// [`CapacityBookingStatus::Revoked`], [`CapacityBooking::revocation`]).
-pub const TRANSPORT_SEMANTIC_VERSION: &str = "canwu-transport.v6";
+/// `v7` (downstream gap G-133) lets a plan's first leg start at a point on
+/// its connection ([`canwu_routing::RouteLeg::start_bp`]) and makes
+/// [`TransportExecution::current_endpoint`] a [`RoutePlace`], which reads that
+/// point from installation until the leg arrives.
+pub const TRANSPORT_SEMANTIC_VERSION: &str = "canwu-transport.v7";
 
 /// Hash domain of [`CapacityBookingAllocationEvidenceV1::semantic_digest`].
 pub const CAPACITY_BOOKING_ALLOCATION_DIGEST_DOMAIN: &str =
@@ -124,6 +143,9 @@ pub struct MovementOrder {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum MovementOrderError {
     Invalid(String),
+    /// A leg's start point is refused ([`check_leg_starts`]): at or beyond
+    /// its connection's far end, or on a leg other than the first.
+    LegStart(LegStartRefusal),
 }
 
 impl MovementOrder {
@@ -162,6 +184,9 @@ impl MovementOrder {
                         .to_owned(),
                 ));
             }
+        }
+        if let Err(refusal) = check_leg_starts(&self.plan.legs) {
+            return Err(MovementOrderError::LegStart(refusal));
         }
         if self.plan.origin != self.origin
             || self.plan.destination != self.destination
@@ -962,7 +987,17 @@ pub struct TransportExecution {
     pub active_itinerary_revision: Option<ItineraryRevisionId>,
     pub current_leg_index: usize,
     pub estimated_arrival_at: Option<SimTime>,
-    pub current_endpoint: Option<String>,
+    /// Where the execution last stood: the node its last leg arrived at, or,
+    /// before that, where its itinerary starts. An itinerary whose first leg
+    /// starts mid-connection (downstream gap G-133) stands at that point on
+    /// the connection from installation until the leg arrives, never at
+    /// either node. A reroute whose first leg starts mid-connection moves it
+    /// to that point; one whose first leg leaves a node moves it to that node
+    /// when the execution has stood on a connection (it stands on one, or an
+    /// earlier revision started mid-connection), and otherwise leaves it as
+    /// it was, so node-only executions keep their bytes. A
+    /// node encodes as its bare id, as before [`RoutePlace`] existed.
+    pub current_endpoint: Option<RoutePlace>,
     pub revisions: Vec<ItineraryRevision>,
     pub legs: Vec<LegExecution>,
     pub handoffs: Vec<Handoff>,
@@ -999,9 +1034,13 @@ impl TransportExecution {
             ));
         }
         revision.reason.validate()?;
+        validate_leg_starts(&revision)?;
         self.estimated_arrival_at = Some(revision.plan.estimated_arrival_at);
         self.active_itinerary_revision = Some(revision.id);
-        self.current_endpoint = Some(revision.plan.origin.as_str().to_owned());
+        self.current_endpoint = Some(revision.plan.legs.first().map_or_else(
+            || RoutePlace::Node(revision.plan.origin.clone()),
+            RouteLeg::start_place,
+        ));
         self.legs = revision
             .plan
             .legs
@@ -1043,17 +1082,38 @@ impl TransportExecution {
             return Err(TransportError::InvalidRevision("reroute must reference the active revision and start no earlier than the reroute time".to_owned()));
         }
         revision.reason.validate()?;
+        validate_leg_starts(&revision)?;
         if self.revisions.iter().any(|item| item.id == revision.id) {
             return Err(TransportError::InvalidRevision(
                 "itinerary revision identity must be unique within an execution".to_owned(),
             ));
         }
+        // Whether the execution has ever stood on a connection: an earlier
+        // revision whose first leg started mid-connection.
+        let stood_on_connection = self
+            .revisions
+            .iter()
+            .any(|item| item.plan.legs.first().is_some_and(|leg| leg.start_bp != 0));
         if let Some(previous) = self.revisions.iter_mut().find(|item| item.id == active) {
             previous.superseded_at = Some(at);
         }
         self.estimated_arrival_at = Some(revision.plan.estimated_arrival_at);
         self.active_itinerary_revision = Some(revision.id);
         self.current_leg_index = 0;
+        // A replacement that leaves mid-connection stands at its start point.
+        // One that leaves a node stands at that node when the execution has
+        // stood on a connection: it stands on one now, or an earlier revision
+        // started mid-connection. Otherwise it keeps the endpoint it had, so
+        // node-only executions keep their bytes.
+        if let Some(first) = revision.plan.legs.first() {
+            if first.start_bp != 0 {
+                self.current_endpoint = Some(first.start_place());
+            } else if stood_on_connection
+                || matches!(self.current_endpoint, Some(RoutePlace::OnConnection(_)))
+            {
+                self.current_endpoint = Some(RoutePlace::Node(first.from.clone()));
+            }
+        }
         let next_leg_id = self
             .legs
             .iter()
@@ -1193,7 +1253,7 @@ impl TransportExecution {
         }
         leg.status = LegExecutionStatus::Arrived;
         leg.actual_arrival_at = Some(at);
-        self.current_endpoint = Some(endpoint);
+        self.current_endpoint = Some(RoutePlace::Node(RoutingNodeRef::new(endpoint)));
         self.current_leg_index = next_leg_index;
         if self.current_leg_index >= active_leg_count {
             self.state = TransportExecutionState::ArrivalPending;
@@ -1424,7 +1484,7 @@ impl TransportExecution {
         }
         leg.status = LegExecutionStatus::Arrived;
         leg.actual_arrival_at = Some(at);
-        self.current_endpoint = Some(endpoint);
+        self.current_endpoint = Some(RoutePlace::Node(RoutingNodeRef::new(endpoint)));
         self.current_leg_index = next_leg_index;
         self.state = TransportExecutionState::Settled;
         Ok(())
@@ -1536,9 +1596,19 @@ impl TransportExecution {
     }
 }
 
+/// Refuses a revision whose legs start mid-connection anywhere but the first
+/// leg, or at or beyond the connection's far end
+/// ([`canwu_routing::check_leg_starts`]).
+fn validate_leg_starts(revision: &ItineraryRevision) -> Result<(), TransportError> {
+    check_leg_starts(&revision.plan.legs).map_err(TransportError::LegStart)
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TransportError {
     InvalidRevision(String),
+    /// A revision's leg start point is refused ([`check_leg_starts`]): at or
+    /// beyond its connection's far end, or on a leg other than the first.
+    LegStart(LegStartRefusal),
     MissingItinerary,
     MissingSaga,
     SagaAlreadyExists,
@@ -1584,6 +1654,7 @@ mod tests {
                 mode: TransferMode::Horse,
                 planned_departure_at: canwu_time::SimTime::EPOCH,
                 planned_arrival_at: canwu_time::SimTime::from_minutes(10),
+                start_bp: 0,
             }],
             digest: "route".to_owned(),
         }
@@ -1823,6 +1894,7 @@ mod tests {
             mode: TransferMode::Rail,
             planned_departure_at: SimTime::from_minutes(10),
             planned_arrival_at: SimTime::from_minutes(20),
+            start_bp: 0,
         });
         route.destination = RoutingNodeRef::new("c");
         route.estimated_arrival_at = SimTime::from_minutes(20);
