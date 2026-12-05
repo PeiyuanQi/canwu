@@ -8,12 +8,12 @@ use crate::{
     HolderEntry, KnowledgeBodyDigest, KnowledgeLedgerError, KnowledgeQueryError, KnowledgeRecord,
     KnowledgeRecordBody, KnowledgeRecordView, KnowledgeSubject,
 };
+use canwu_core::collections::{PersistentOrdMap, PersistentOrdSet, ord_map, ord_set};
 use canwu_core::{
     HolderKnowledgeRecordId, KnowledgeHolderRef, KnowledgeRecordId, KnowledgeRecordKind,
     KnowledgeSchemaId,
 };
 use canwu_time::SimTime;
-use im::{OrdMap, OrdSet};
 use serde::de::Error as _;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -25,10 +25,11 @@ use std::ops::{Bound, Index};
 use std::sync::Arc;
 
 /// A current-record set, keyed newest first so that the newest-first walk is
-/// a forward iteration. `im` 15.1's ordered collections drop elements when
-/// iterated in reverse once a tree is three levels deep (from about 2,177
-/// entries), so nothing in this module iterates one backwards.
-type NewestFirst = OrdSet<Reverse<KnowledgeRecordId>>;
+/// a forward iteration. The ordered collections of
+/// `canwu_core::collections` are forward only: `im` 15.1, their earlier
+/// backend, dropped elements when iterated in reverse once a tree was three
+/// levels deep (from about 2,177 entries).
+type NewestFirst = PersistentOrdSet<Reverse<KnowledgeRecordId>>;
 
 /// The current records filed under one index key, with the exact kind or
 /// subject first filed under it. Until two different values share a key in
@@ -71,7 +72,7 @@ struct Projection {
     /// the global ID of that view, newest first so that the checkpoint below
     /// an ID is a forward seek. Those at or above `stale_from` are stale.
     /// `None` until the first checkpoint, so a small holder allocates none.
-    checkpoints: Option<OrdMap<Reverse<KnowledgeRecordId>, Arc<ProjectionState>>>,
+    checkpoints: Option<PersistentOrdMap<Reverse<KnowledgeRecordId>, Arc<ProjectionState>>>,
     /// The state after every entry's view; valid while `stale_from` is
     /// `None`.
     tip: Arc<ProjectionState>,
@@ -95,7 +96,7 @@ impl Projection {
 
     fn keep_checkpoint(&mut self, id: KnowledgeRecordId, state: Arc<ProjectionState>) {
         self.checkpoints
-            .get_or_insert_with(OrdMap::new)
+            .get_or_insert_with(PersistentOrdMap::new)
             .insert(Reverse(id), state);
     }
 
@@ -188,14 +189,14 @@ struct LocalSlot {
 /// `DoubleEndedIterator`.
 #[derive(Clone, Default)]
 pub struct HolderLedgers {
-    bodies: OrdMap<KnowledgeRecordId, BodySlot>,
+    bodies: PersistentOrdMap<KnowledgeRecordId, BodySlot>,
     /// Each holder's ledger behind an `Arc`, so a path copy of this map
     /// copies pointers, and a change copies only the holder it touches.
-    holders: OrdMap<KnowledgeHolderRef, Arc<HolderLedger>>,
-    namespaces: OrdMap<String, usize>,
+    holders: PersistentOrdMap<KnowledgeHolderRef, Arc<HolderLedger>>,
+    namespaces: PersistentOrdMap<String, usize>,
     entry_count: usize,
     /// Holders whose cached commitment roots are stale.
-    stale: OrdSet<KnowledgeHolderRef>,
+    stale: PersistentOrdSet<KnowledgeHolderRef>,
 }
 
 /// One holder's entries, keyed by global record ID, with their stored local
@@ -223,30 +224,30 @@ pub struct HolderLedgers {
 pub struct HolderLedger {
     holder: KnowledgeHolderRef,
     holder_key: [u8; 32],
-    entries: OrdMap<KnowledgeRecordId, Arc<StoredEntry>>,
+    entries: PersistentOrdMap<KnowledgeRecordId, Arc<StoredEntry>>,
     /// Entries by local ID, with each entry's leaf hash.
-    by_local: OrdMap<u64, LocalSlot>,
+    by_local: PersistentOrdMap<u64, LocalSlot>,
     next_local: u64,
     /// How many entries of this ledger name each ID in `supersedes`.
-    superseded: OrdMap<KnowledgeRecordId, u32>,
+    superseded: PersistentOrdMap<KnowledgeRecordId, u32>,
     /// The entries that name each ID in `supersedes` or `contradicts`.
-    naming: OrdMap<KnowledgeRecordId, OrdSet<KnowledgeRecordId>>,
+    naming: PersistentOrdMap<KnowledgeRecordId, PersistentOrdSet<KnowledgeRecordId>>,
     /// Current records by schema kind, newest first.
-    heads: OrdMap<IndexKey, Bucket<KnowledgeRecordKind>>,
+    heads: PersistentOrdMap<IndexKey, Bucket<KnowledgeRecordKind>>,
     /// Current records by schema kind and by each subject they carry, newest
     /// first.
-    subject_heads: OrdMap<IndexKey, OrdMap<IndexKey, Bucket<KnowledgeSubject>>>,
+    subject_heads: PersistentOrdMap<IndexKey, PersistentOrdMap<IndexKey, Bucket<KnowledgeSubject>>>,
     /// Whether two different kinds, or two different subjects, were ever
     /// filed under one key of this ledger. It only selects how lookups
     /// compare, never what they return, and is not part of the content.
     key_collision: bool,
     /// Each schema the holder has held, with its index in the page keys.
     /// It never shrinks; an index only groups keys, never orders a page.
-    page_schemas: OrdMap<Arc<KnowledgeSchemaId>, u32>,
+    page_schemas: PersistentOrdMap<Arc<KnowledgeSchemaId>, u32>,
     /// Every entry by schema, then in page order.
-    pages: OrdMap<SchemaPageKey, KnowledgeRecordId>,
+    pages: PersistentOrdMap<SchemaPageKey, KnowledgeRecordId>,
     /// Every current entry by schema, then in page order.
-    current_pages: OrdMap<SchemaPageKey, KnowledgeRecordId>,
+    current_pages: PersistentOrdMap<SchemaPageKey, KnowledgeRecordId>,
     /// The IDs some entry names in `supersedes` or `contradicts` that the
     /// holder does not hold. Admission through
     /// [`HolderLedgers::insert_publication`] keeps it empty, so it never
@@ -256,8 +257,8 @@ pub struct HolderLedger {
     /// The running hash of the read cut's projection root.
     projection: Projection,
     /// Roots of the non-empty chunks, valid except for `stale_chunks`.
-    chunk_roots: OrdMap<u64, [u8; 32]>,
-    stale_chunks: OrdSet<u64>,
+    chunk_roots: PersistentOrdMap<u64, [u8; 32]>,
+    stale_chunks: PersistentOrdSet<u64>,
     /// The holder root, valid while `stale_chunks` is empty and the holder
     /// is not stale in its ledgers.
     root: [u8; 32],
@@ -662,7 +663,8 @@ impl HolderLedgers {
     }
 
     /// Whether both ledgers share all of their structure, which a clone does
-    /// until either side changes. Equal ledgers built apart do not.
+    /// until either side changes. Equal ledgers built apart do not, except
+    /// that two empty ledgers always compare as shared.
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         self.bodies.ptr_eq(&other.bodies)
@@ -729,21 +731,21 @@ impl HolderLedger {
         Self {
             holder,
             holder_key,
-            entries: OrdMap::new(),
-            by_local: OrdMap::new(),
+            entries: PersistentOrdMap::new(),
+            by_local: PersistentOrdMap::new(),
             next_local: 1,
-            superseded: OrdMap::new(),
-            naming: OrdMap::new(),
-            heads: OrdMap::new(),
-            subject_heads: OrdMap::new(),
+            superseded: PersistentOrdMap::new(),
+            naming: PersistentOrdMap::new(),
+            heads: PersistentOrdMap::new(),
+            subject_heads: PersistentOrdMap::new(),
             key_collision: false,
-            page_schemas: OrdMap::new(),
-            pages: OrdMap::new(),
-            current_pages: OrdMap::new(),
+            page_schemas: PersistentOrdMap::new(),
+            pages: PersistentOrdMap::new(),
+            current_pages: PersistentOrdMap::new(),
             dangling: BTreeSet::new(),
             projection,
-            chunk_roots: OrdMap::new(),
-            stale_chunks: OrdSet::new(),
+            chunk_roots: PersistentOrdMap::new(),
+            stale_chunks: PersistentOrdSet::new(),
             root: encoding::holder_root(1, std::iter::empty()),
         }
     }
@@ -881,7 +883,7 @@ impl HolderLedger {
         CurrentRecords {
             ledger: self,
             check,
-            candidates: candidates.map(OrdSet::iter),
+            candidates: candidates.map(PersistentOrdSet::iter),
         }
     }
 
@@ -982,7 +984,11 @@ impl HolderLedger {
         }
         // Entries that already name this ID, which only the authoring path
         // admits, gain a resolved relation: their views change.
-        let first_namer = self.naming.get(&id).and_then(OrdSet::get_min).copied();
+        let first_namer = self
+            .naming
+            .get(&id)
+            .and_then(PersistentOrdSet::get_min)
+            .copied();
         for target in &entry.supersedes {
             let count = entry_or_default(&mut self.superseded, target);
             *count = count.saturating_add(1);
@@ -1362,7 +1368,7 @@ impl HolderLedger {
 /// only when it is new, which keeps repeated kinds, subjects, and holders from
 /// allocating on every insertion.
 fn entry_or_default<'a, K: Ord + Clone, V: Default + Clone>(
-    map: &'a mut OrdMap<K, V>,
+    map: &'a mut PersistentOrdMap<K, V>,
     key: &K,
 ) -> &'a mut V {
     if !map.contains_key(key) {
@@ -1374,7 +1380,7 @@ fn entry_or_default<'a, K: Ord + Clone, V: Default + Clone>(
 
 /// Iterator over every holder and its ledger, from [`HolderLedgers::iter`].
 pub struct HolderLedgersIter<'a> {
-    inner: im::ordmap::Iter<'a, KnowledgeHolderRef, Arc<HolderLedger>>,
+    inner: ord_map::Iter<'a, KnowledgeHolderRef, Arc<HolderLedger>>,
 }
 
 impl<'a> Iterator for HolderLedgersIter<'a> {
@@ -1406,7 +1412,7 @@ impl<'a> IntoIterator for &'a HolderLedgers {
 /// [`HolderLedger::iter`].
 pub struct HolderRecordsIter<'a> {
     ledger: &'a HolderLedger,
-    inner: im::ordmap::Iter<'a, KnowledgeRecordId, Arc<StoredEntry>>,
+    inner: ord_map::Iter<'a, KnowledgeRecordId, Arc<StoredEntry>>,
 }
 
 impl<'a> Iterator for HolderRecordsIter<'a> {
@@ -1437,7 +1443,7 @@ impl<'a> IntoIterator for &'a HolderLedger {
 /// Iterator over one holder's entries with their bodies, in global ID
 /// order, from [`HolderLedger::entries`].
 pub struct HolderEntriesIter<'a> {
-    inner: im::ordmap::Values<'a, KnowledgeRecordId, Arc<StoredEntry>>,
+    inner: ord_map::Values<'a, KnowledgeRecordId, Arc<StoredEntry>>,
 }
 
 impl<'a> Iterator for HolderEntriesIter<'a> {
@@ -1459,7 +1465,7 @@ impl ExactSizeIterator for HolderEntriesIter<'_> {}
 /// Iterator over stored bodies in global ID order, from
 /// [`HolderLedgers::bodies`].
 pub struct BodiesById<'a> {
-    inner: im::ordmap::Iter<'a, KnowledgeRecordId, BodySlot>,
+    inner: ord_map::Iter<'a, KnowledgeRecordId, BodySlot>,
 }
 
 impl<'a> Iterator for BodiesById<'a> {
@@ -1481,7 +1487,7 @@ impl ExactSizeIterator for BodiesById<'_> {}
 pub struct CurrentRecords<'a> {
     ledger: &'a HolderLedger,
     check: CandidateCheck<'a>,
-    candidates: Option<im::ordset::Iter<'a, Reverse<KnowledgeRecordId>>>,
+    candidates: Option<ord_set::Iter<'a, Reverse<KnowledgeRecordId>>>,
 }
 
 /// What a candidate from the narrowest bucket must still show.
@@ -1552,7 +1558,7 @@ pub(crate) struct PageWalk<'a> {
 /// One schema's range of a page index, read forward from a seek.
 struct PageLine<'a> {
     schema: u32,
-    keys: Peekable<im::ordmap::Iter<'a, SchemaPageKey, KnowledgeRecordId>>,
+    keys: Peekable<ord_map::Range<'a, SchemaPageKey, KnowledgeRecordId>>,
 }
 
 impl PageLine<'_> {
@@ -2275,24 +2281,25 @@ mod tests {
         };
     }
 
-    // `im` 15.1 drops elements when an ordered collection is walked backwards
-    // past three tree levels, so the ledgers offer no backward walk at all.
+    // `im` 15.1, the earlier collection backend, dropped elements when an
+    // ordered collection was walked backwards past three tree levels, so the ledgers offer no
+    // backward walk at all (and `canwu_core::collections` offers none either).
     assert_forward_only!(HolderLedgersIter<'static>);
     assert_forward_only!(HolderRecordsIter<'static>);
     assert_forward_only!(HolderEntriesIter<'static>);
     assert_forward_only!(BodiesById<'static>);
     assert_forward_only!(CurrentRecords<'static>);
 
-    /// Every read stays exact past the depth at which `im` 15.1's backward
-    /// iteration drops elements (about 2,177 entries): one holder with 5,000
-    /// current records, even IDs on one line, odd IDs on another, and odd IDs
-    /// 2,051 to 2,071 on both, which a backward walk of the narrowest line
-    /// used to skip. The commitment spans twenty chunks: the same ledger built
-    /// beside another holder's records gives the same holder ledger, one
-    /// changed body deep in a chunk changes the root, retiring an entry
-    /// leaves later local IDs where they were, and retirement that empties
-    /// whole chunks and drops a name across chunks leaves the cached root
-    /// equal to one computed from scratch.
+    /// Every read stays exact past the depth at which the collection
+    /// backend's (`im` 15.1) backward iteration dropped elements (about 2,177
+    /// entries): one holder with 5,000 current records, even IDs on one line,
+    /// odd IDs on another, and odd IDs 2,051 to 2,071 on both, which a
+    /// backward walk of the narrowest line used to skip. The commitment spans
+    /// twenty chunks: the same ledger built beside another holder's records
+    /// gives the same holder ledger, one changed body deep in a chunk changes
+    /// the root, retiring an entry leaves later local IDs where they were, and
+    /// retirement that empties whole chunks and drops a name across chunks
+    /// leaves the cached root equal to one computed from scratch.
     #[test]
     fn reads_and_commitment_stay_exact_in_deep_ledgers() {
         let (a, b) = (subject(0), subject(1));

@@ -12,11 +12,21 @@ categories.workspace = true
 rust-version.workspace = true
 publish = ["crates-io"]
 
+[features]
+# The engine-internal persistent collections in `canwu_core::collections`.
+# Off by default, so a crate that does not use them does not build `imbl`.
+collections = ["dep:imbl"]
+
 [dependencies]
+imbl = { workspace = true, optional = true }
 serde.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[[test]]
+name = "persistent_collections"
+required-features = ["collections"]
 
 [lints]
 workspace = true

@@ -12,6 +12,7 @@ use super::{
     Simulation, SimulationSnapshot, StateKey, StateVisibility, TerritoryId, canonical_text,
     claim_counter, invalid_snapshot, invalid_snapshot_error, runtime_entity_exists,
 };
+use canwu_core::collections::PersistentOrdMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -335,7 +336,7 @@ impl AvailabilityLookup for BTreeMap<PersonId, PersonAvailability> {
     }
 }
 
-impl AvailabilityLookup for im::OrdMap<PersonId, PersonAvailability> {
+impl AvailabilityLookup for PersistentOrdMap<PersonId, PersonAvailability> {
     fn availability_of(&self, person: PersonId) -> Option<&PersonAvailability> {
         self.get(&person)
     }

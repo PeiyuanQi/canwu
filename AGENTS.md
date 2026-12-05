@@ -57,8 +57,8 @@
 
 ### Repository hierarchy
 
-- `crates/foundation/canwu-core`: stable IDs, deterministic RNG, and schema metadata shared
-  across packages.
+- `crates/foundation/canwu-core`: stable IDs, deterministic RNG, schema metadata, and the
+  engine-internal persistent collections (`canwu_core::collections`) shared across packages.
 - `crates/foundation/canwu-time`: deterministic simulation time and duration arithmetic.
 - `crates/model/canwu-event`: causal event types and evidence references.
 - `crates/integrations/canwu-reference-world`: replaceable example world, detached
@@ -161,10 +161,20 @@ contracts, never the reverse.
   path that format, lint, compile, or a simple accessor assertion cannot prove.
 - Run useful verification that falls below that bar once inline and leave it out
   of the committed test suite.
-- Never iterate an `im` ordered map or set in reverse (`.rev()`, `next_back`,
-  `rfind`, reverse ranges) and never use `get_prev` / `lookup_prev`: im 15.1
-  drops elements past three tree levels. Key the collection in the order you
-  need and iterate forward; `get_min` and `get_max` are safe.
+- Keep shared runtime state in the persistent collections of
+  `canwu_core::collections`, the only module that names the `imbl` backend; no
+  other crate depends on `imbl`, and no public signature names a third-party
+  collection type. A crate that uses them enables the `collections` feature
+  of `canwu-core`, which is off by default. These collections iterate forward
+  only, and the types enforce it: no iterator implements
+  `DoubleEndedIterator` and there is no `get_prev`, because `im` 15.1, the
+  earlier backend, dropped elements past three tree levels when walked in
+  reverse. Key the collection in the order you need (for example by
+  `Reverse`) and iterate forward; `get_min`, `get_max`, and forward ranges
+  are safe. Add a reverse iterator or reverse range to the seam only with a
+  reverse case for it in the seam's differential test,
+  `crates/foundation/canwu-core/tests/persistent_collections.rs`, and delete
+  its `assert_forward_only!` line in `collections.rs`.
 - An expected refusal is a recorded rejection, a skipped packet with a trace,
   or a deferral, never a failed boundary.
 - Plugins must not declare initial-scenario versions as payload-required.

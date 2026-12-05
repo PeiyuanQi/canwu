@@ -13,10 +13,9 @@ rust-version.workspace = true
 publish = ["crates-io"]
 
 [dependencies]
-canwu-core.workspace = true
+canwu-core = { workspace = true, features = ["collections"] }
 canwu-time.workspace = true
 blake3.workspace = true
-im.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -38,6 +38,7 @@ use super::{
     snapshot_is_at_boundary_head, validate_command_authority, validate_directives,
     validate_scenario, validate_strict_id_order, validate_type_schema,
 };
+use canwu_core::collections::PersistentOrdMap;
 use canwu_knowledge::{HolderLedgers, KnowledgeBodyDigest, StagedKnowledgeEntries};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1598,7 +1599,7 @@ fn validate_decision_state(
     snapshot.decisions.validate().map_err(|error| {
         invalid_snapshot_error(format!("snapshot decision state is invalid: {error}"))
     })?;
-    for controller in snapshot.decisions.controllers.values() {
+    for (_, controller) in snapshot.decisions.controllers() {
         let authority_exists = match &controller.authority {
             DecisionAuthority::Actor { actor } => {
                 snapshot_entity_exists(snapshot, &EntityRef::Person(*actor))
@@ -1629,13 +1630,12 @@ fn validate_decision_state(
     }
     if snapshot
         .decisions
-        .tickets
-        .values()
+        .tickets()
         .any(|ticket| !snapshot_entity_identity_exists(snapshot, &ticket.decision_maker))
     {
         return invalid_snapshot("decision ticket references an unknown decision maker");
     }
-    if snapshot.decisions.tickets.values().any(|ticket| {
+    if snapshot.decisions.tickets().any(|ticket| {
         ticket
             .custody_addressed
             .as_ref()
@@ -1815,7 +1815,9 @@ fn validate_decision_state(
             .checked_add(1)
             .ok_or_else(|| invalid_snapshot_error("authoritative revision range is exhausted"))?;
     }
-    let controllers_match = reconstructed.controllers == snapshot.decisions.controllers;
+    let controllers_match = reconstructed
+        .controllers()
+        .eq(snapshot.decisions.controllers());
     let reconstructed_hot_root = reconstructed
         .hot_history_commitment()
         .map_err(super::decision::decision_error)?;
@@ -5555,8 +5557,8 @@ pub(super) fn validate_runtime_domain_dependents(state: &RuntimeState) -> Result
 }
 
 pub(super) fn validate_domain_dependents_with_records(
-    plugin_components: &im::OrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
-    scheduled_actions: &im::OrdMap<ScheduleKey, Arc<ScheduledAction>>,
+    plugin_components: &PersistentOrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
+    scheduled_actions: &PersistentOrdMap<ScheduleKey, Arc<ScheduledAction>>,
     run_configuration: &RunConfigurationSnapshot,
     domain_records: &impl records::DomainRecordRead,
 ) -> Result<(), CanwuError> {

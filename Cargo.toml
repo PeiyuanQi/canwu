@@ -46,7 +46,7 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 blake3 = "1.8"
-im = { version = "15", features = ["serde"] }
+imbl = "7.0.2"
 canwu-api = { path = "crates/api/canwu-api", version = "=0.29.0" }
 canwu-core = { path = "crates/foundation/canwu-core", version = "=0.29.0" }
 canwu-decision = { path = "crates/model/canwu-decision", version = "=0.29.0" }

@@ -5,6 +5,7 @@ use super::{
     RandomStreamState, RuntimeCommitmentCache, RuntimeCounters, RuntimeScheduler, RuntimeState,
     ScheduleKey, ScheduledAction, SimTime,
 };
+use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet};
 use std::sync::Arc;
 
 pub(super) struct RejectionTransactionCheckpoint {
@@ -99,12 +100,12 @@ impl IngressTransactionCheckpoint {
 /// persistent structure or an `Arc` shared with the live state, so the
 /// capture copies no entries: its cost does not grow with the world.
 pub(super) struct CommandTransactionCheckpoint {
-    people: im::OrdMap<PersonId, Arc<Person>>,
-    letters: im::OrdMap<LetterId, Arc<LetterCargo>>,
-    armies: im::OrdMap<ArmyId, Arc<Army>>,
+    people: PersistentOrdMap<PersonId, Arc<Person>>,
+    letters: PersistentOrdMap<LetterId, Arc<LetterCargo>>,
+    armies: PersistentOrdMap<ArmyId, Arc<Army>>,
     knowledge: std::sync::Arc<KnowledgeSnapshot>,
-    plugin_components: im::OrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
-    scheduled_actions: im::OrdMap<ScheduleKey, Arc<ScheduledAction>>,
+    plugin_components: PersistentOrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
+    scheduled_actions: PersistentOrdMap<ScheduleKey, Arc<ScheduledAction>>,
     counters: RuntimeCounters,
     event_count: usize,
     command_count: usize,
@@ -157,17 +158,17 @@ impl CommandTransactionCheckpoint {
 }
 
 pub(super) struct BoundaryTransactionCheckpoint {
-    entities: im::OrdSet<EntityRef>,
-    people: im::OrdMap<PersonId, Arc<Person>>,
-    person_availability: im::OrdMap<PersonId, PersonAvailability>,
-    created_persons: im::Vector<super::CreatedPerson>,
-    letters: im::OrdMap<LetterId, Arc<LetterCargo>>,
-    armies: im::OrdMap<ArmyId, Arc<Army>>,
+    entities: PersistentOrdSet<EntityRef>,
+    people: PersistentOrdMap<PersonId, Arc<Person>>,
+    person_availability: PersistentOrdMap<PersonId, PersonAvailability>,
+    created_persons: PersistentList<super::CreatedPerson>,
+    letters: PersistentOrdMap<LetterId, Arc<LetterCargo>>,
+    armies: PersistentOrdMap<ArmyId, Arc<Army>>,
     knowledge: std::sync::Arc<KnowledgeSnapshot>,
-    plugin_components: im::OrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
+    plugin_components: PersistentOrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
     domain_records: PersistentDomainRecordStore,
     decisions: DecisionState,
-    random_streams: im::OrdMap<RandomStreamKey, RandomStreamState>,
+    random_streams: PersistentOrdMap<RandomStreamKey, RandomStreamState>,
     scheduler: RuntimeScheduler,
     counters: RuntimeCounters,
     event_count: usize,
@@ -181,7 +182,7 @@ pub(super) struct BoundaryTransactionCheckpoint {
     /// Shares structure with the live pins, so the capture copies nothing.
     pinned: super::continuation::PinnedEvidence,
     plugin_registration_closed: bool,
-    current_domain_record_versions: im::OrdMap<
+    current_domain_record_versions: PersistentOrdMap<
         std::sync::Arc<DomainRecordRef>,
         std::sync::Arc<super::CurrentDomainRecordVersion>,
     >,
@@ -258,14 +259,14 @@ impl BoundaryTransactionCheckpoint {
 }
 
 pub(super) struct ScheduledBatchTransactionCheckpoint {
-    people: im::OrdMap<PersonId, Arc<Person>>,
-    letters: im::OrdMap<LetterId, Arc<LetterCargo>>,
-    armies: im::OrdMap<ArmyId, Arc<Army>>,
+    people: PersistentOrdMap<PersonId, Arc<Person>>,
+    letters: PersistentOrdMap<LetterId, Arc<LetterCargo>>,
+    armies: PersistentOrdMap<ArmyId, Arc<Army>>,
     knowledge: std::sync::Arc<KnowledgeSnapshot>,
-    plugin_components: im::OrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
-    random_streams: im::OrdMap<RandomStreamKey, RandomStreamState>,
+    plugin_components: PersistentOrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
+    random_streams: PersistentOrdMap<RandomStreamKey, RandomStreamState>,
     now: SimTime,
-    scheduled_actions: im::OrdMap<ScheduleKey, Arc<ScheduledAction>>,
+    scheduled_actions: PersistentOrdMap<ScheduleKey, Arc<ScheduledAction>>,
     counters: RuntimeCounters,
     event_count: usize,
     random_draw_count: usize,
@@ -351,9 +352,26 @@ mod tests {
 
     #[test]
     fn boundary_checkpoint_shares_domain_record_root() {
-        let simulation = Simulation::new(7, Scenario::new(SimTime::EPOCH, Vec::new())).unwrap();
+        let mut simulation = Simulation::new(7, Scenario::new(SimTime::EPOCH, Vec::new())).unwrap();
+        // One record, so the store has a root to share: two empty stores
+        // compare as shared without sharing anything.
+        let reference = DomainRecordRef::new("fixture.transactions", "record", "one");
+        let record = super::super::DomainRecord {
+            reference: reference.clone(),
+            owner: "fixture".to_owned(),
+            class: super::super::DomainRecordClass::Record,
+            version: 1,
+            lifecycle: super::super::DomainRecordLifecycle::Active,
+            payload: serde_json::json!({ "seeded": true }),
+            references: Vec::new(),
+        };
+        simulation.state.current.domain_records = PersistentDomainRecordStore::from_records(
+            std::collections::BTreeMap::from([(reference, record)]),
+        )
+        .unwrap();
         let checkpoint = BoundaryTransactionCheckpoint::capture(&simulation.state);
 
+        assert_eq!(checkpoint.domain_records.len(), 1);
         assert!(
             checkpoint
                 .domain_records
@@ -383,24 +401,75 @@ mod tests {
         let live = &simulation.state;
         assert!(!live.scheduler.actions.is_empty() && !live.evidence.events.is_empty());
 
+        // The demo run holds no letters, plugin components or availability
+        // entries, and two empty maps compare as shared without sharing
+        // anything. The captures below therefore read a copy of the state
+        // with one entry in each, so their sharing checks bite; the live run
+        // stays as it was for the fork checks further down.
+        let mut seeded = live.clone();
+        let letter = LetterId::new(1);
+        seeded.current.letters.insert(
+            letter,
+            Arc::new(LetterCargo {
+                id: letter,
+                sender: ids.commander,
+                recipient: ids.observer,
+                body: "seeded".to_owned(),
+                status: super::super::LetterStatus::HeldByPerson,
+                carrier: Some(ids.commander),
+                location: None,
+                delivered_at: None,
+            }),
+        );
+        let component = PluginComponentRecord {
+            plugin: "fixture.plugin".to_owned(),
+            state: super::super::StateKey::new("fixture.plugin", "state"),
+            entity: EntityRef::Person(ids.commander),
+            component: "seeded".to_owned(),
+            value: serde_json::json!(1),
+        };
+        seeded.current.plugin_components.insert(
+            Arc::new(PluginComponentKey {
+                plugin: component.plugin.clone(),
+                state: component.state.clone(),
+                entity: component.entity.clone(),
+                component: component.component.clone(),
+            }),
+            Arc::new(component),
+        );
+        seeded.current.person_availability.insert(
+            ids.observer,
+            PersonAvailability::new(
+                super::super::LifeState::Alive,
+                super::super::CustodyState::Detained,
+                SimTime::EPOCH,
+            ),
+        );
+        assert!(
+            !seeded.current.letters.is_empty()
+                && !seeded.current.plugin_components.is_empty()
+                && !seeded.current.person_availability.is_empty()
+        );
+
         let command = CommandTransactionCheckpoint::capture(live);
         assert!(command.people.ptr_eq(&live.current.people));
-        assert!(command.letters.ptr_eq(&live.current.letters));
         assert!(command.armies.ptr_eq(&live.current.armies));
+        assert!(command.scheduled_actions.ptr_eq(&live.scheduler.actions));
+        let command = CommandTransactionCheckpoint::capture(&seeded);
+        assert!(command.letters.ptr_eq(&seeded.current.letters));
         assert!(
             command
                 .plugin_components
-                .ptr_eq(&live.current.plugin_components)
+                .ptr_eq(&seeded.current.plugin_components)
         );
-        assert!(command.scheduled_actions.ptr_eq(&live.scheduler.actions));
 
         let boundary = BoundaryTransactionCheckpoint::capture(live);
         assert!(boundary.entities.ptr_eq(&live.current.entities));
         assert!(boundary.people.ptr_eq(&live.current.people));
         assert!(
-            boundary
+            BoundaryTransactionCheckpoint::capture(&seeded)
                 .person_availability
-                .ptr_eq(&live.current.person_availability)
+                .ptr_eq(&seeded.current.person_availability)
         );
         assert!(boundary.armies.ptr_eq(&live.current.armies));
         assert!(boundary.random_streams.ptr_eq(&live.current.random_streams));

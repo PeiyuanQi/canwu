@@ -29,6 +29,7 @@ use super::{
     validate_domain_dependents_with_records, validate_runtime_domain_dependents,
 };
 use super::{HolderPublication, KnowledgeSupersession};
+use canwu_core::collections::PersistentOrdMap;
 use canwu_knowledge::{
     HolderEntry, KnowledgeBodyDigest, KnowledgeRecordBody, KnowledgeRetention,
     StagedKnowledgeEntries,
@@ -2384,7 +2385,7 @@ fn validate_boundary_proposal(
     plugin: &str,
     contract: &BoundarySystemContract,
     current: &RuntimeCurrentState,
-    committed_availability: &im::OrdMap<super::PersonId, super::PersonAvailability>,
+    committed_availability: &PersistentOrdMap<super::PersonId, super::PersonAvailability>,
     now: SimTime,
     runtime: &RuntimeState,
     boundary_id: BoundaryId,
@@ -3096,7 +3097,7 @@ fn validate_random_decision_resolution(
     plugin: &str,
     contract: &BoundarySystemContract,
     current: &RuntimeCurrentState,
-    committed_availability: &im::OrdMap<super::PersonId, super::PersonAvailability>,
+    committed_availability: &PersistentOrdMap<super::PersonId, super::PersonAvailability>,
     pending_random_draws: &[random::PendingRandomDraw],
     used_samples: &mut BTreeSet<(super::RandomStreamKey, RandomDrawAddress)>,
     resolution: &super::RandomDecisionResolution,
@@ -3474,7 +3475,7 @@ fn record_writes_are_same_boundary(directives: &[StagedBoundaryDirective]) -> bo
 struct BoundaryRecordOverlayContext<'a> {
     current: &'a RuntimeCurrentState,
     now: SimTime,
-    scheduled_actions: &'a im::OrdMap<ScheduleKey, Arc<ScheduledAction>>,
+    scheduled_actions: &'a PersistentOrdMap<ScheduleKey, Arc<ScheduledAction>>,
     run_configuration: &'a RunConfigurationSnapshot,
     schemas: &'a records::DomainRecordSchemas,
 }

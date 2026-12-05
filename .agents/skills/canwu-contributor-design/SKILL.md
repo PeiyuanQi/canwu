@@ -231,14 +231,16 @@ full verification list once before a change set is committed or integrated;
 in multi-agent work the integrating agent runs it once for the integrated
 whole. Design every expected refusal as a recorded rejection, a skipped packet
 with a trace, or a deferral, never a failed boundary; never let a plugin
-declare an initial-scenario version as payload-required; and never iterate an
-`im` ordered map or set in reverse (`.rev()`, `next_back`, `rfind`, reverse
-ranges) or use `get_prev` / `lookup_prev`, because im 15.1 drops elements
-past three tree levels: key the collection in the order you need and iterate
-forward (`get_min` and `get_max` are safe). If website
-copy changes, update the canonical documentation and supported language
-mirrors, and obtain the repository-required independent readability review
-before deployment. Do not claim conformance or scale from a design sketch.
+declare an initial-scenario version as payload-required; and keep shared
+runtime state in `canwu_core::collections`, the only module that names the
+`imbl` backend, whose collections iterate forward only by type (no reverse
+iterator, no `get_prev`, because `im` 15.1, the earlier backend, dropped
+elements past three tree levels when walked in reverse): key the collection
+in the order you need and iterate forward (`get_min`, `get_max`, and forward
+ranges are safe). If website copy changes, update the canonical
+documentation and supported language mirrors, and obtain the
+repository-required independent readability review before deployment. Do not
+claim conformance or scale from a design sketch.
 Commit or push only when the user explicitly requests Git delivery.
 
 ## Red flags

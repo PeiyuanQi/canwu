@@ -9,6 +9,7 @@ use super::{
     RunConfigurationSnapshot, RunManifest, Scenario, ScheduleKey, ScheduledAction, SimEvent,
     SimTime, Territory, TerritoryId,
 };
+use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,13 +24,14 @@ pub(super) struct RuntimeEvidence {
     // The archived tables, manifest, and receipts grow with the run, so
     // they are persistent structures: a fork or a seal's rollback copy
     // shares them. Large values are shared too, which keeps each tree node
-    // small. Iterate them forward only; `im` 15.1.0 ordered maps and sets
-    // break on reverse traversal past about 2,100 entries.
+    // small. They iterate forward only (`canwu_core::collections`).
     pub(super) archived_command_requests:
-        im::OrdMap<CommandRequestId, Arc<ArchivedCommandRequestOutcome>>,
-    pub(super) archived_ingress_requests: im::OrdMap<CommandRequestId, ArchivedIngressRequest>,
-    pub(super) archived_decision_requests: im::OrdMap<DecisionRequestId, ArchivedIngressRequest>,
-    pub(super) archived_decision_command_requests: im::OrdSet<CommandRequestId>,
+        PersistentOrdMap<CommandRequestId, Arc<ArchivedCommandRequestOutcome>>,
+    pub(super) archived_ingress_requests:
+        PersistentOrdMap<CommandRequestId, ArchivedIngressRequest>,
+    pub(super) archived_decision_requests:
+        PersistentOrdMap<DecisionRequestId, ArchivedIngressRequest>,
+    pub(super) archived_decision_command_requests: PersistentOrdSet<CommandRequestId>,
     /// Retired command requests whose attempts lie at or below the archived
     /// cut, moved here by a seal or carried by a continuation checkpoint. A
     /// retired request's outcome and queued receipt leave the archived tables
@@ -44,8 +46,9 @@ pub(super) struct RuntimeEvidence {
     pub(super) command_index: CommandHistoryIndex,
     pub(super) boundaries: SharedJournal<BoundaryRecord>,
     pub(super) random_draws: SharedJournal<RandomDrawRecord>,
-    pub(super) archived_segment_headers: im::Vector<ArchivedSegmentHeader>,
-    pub(super) archived_evidence_receipts: im::OrdMap<EvidenceRef, Arc<ArchivedEvidenceReceipt>>,
+    pub(super) archived_segment_headers: PersistentList<ArchivedSegmentHeader>,
+    pub(super) archived_evidence_receipts:
+        PersistentOrdMap<EvidenceRef, Arc<ArchivedEvidenceReceipt>>,
     /// The keyed-draw ledger: every operation-keyed address the run has
     /// drawn, retained or sealed. Extended when a boundary commits its draws,
     /// restored with a failed boundary, untouched by a seal, and built once
@@ -72,22 +75,22 @@ pub(super) struct RuntimeEvidence {
 /// time order keep about one entry per distinct instant.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct EvidenceTimeIndex {
-    events: im::Vector<(u64, SimTime)>,
-    commands: im::Vector<(u64, SimTime)>,
-    command_attempts: im::Vector<(u64, SimTime)>,
-    ingress: im::Vector<(u64, SimTime)>,
-    boundaries: im::Vector<(u64, SimTime)>,
-    random_draws: im::Vector<(u64, SimTime)>,
+    events: PersistentList<(u64, SimTime)>,
+    commands: PersistentList<(u64, SimTime)>,
+    command_attempts: PersistentList<(u64, SimTime)>,
+    ingress: PersistentList<(u64, SimTime)>,
+    boundaries: PersistentList<(u64, SimTime)>,
+    random_draws: PersistentList<(u64, SimTime)>,
 }
 
 impl EvidenceTimeIndex {
-    fn note(runs: &mut im::Vector<(u64, SimTime)>, id: u64, at: SimTime) {
+    fn note(runs: &mut PersistentList<(u64, SimTime)>, id: u64, at: SimTime) {
         if runs.back().is_none_or(|(_, last)| *last != at) {
             runs.push_back((id, at));
         }
     }
 
-    fn time_of(runs: &im::Vector<(u64, SimTime)>, id: u64) -> Option<SimTime> {
+    fn time_of(runs: &PersistentList<(u64, SimTime)>, id: u64) -> Option<SimTime> {
         match runs.binary_search_by(|(first, _)| first.cmp(&id)) {
             Ok(index) => runs.get(index).map(|(_, at)| *at),
             Err(0) => None,
@@ -97,7 +100,7 @@ impl EvidenceTimeIndex {
 
     /// The run-length lists in the order events, commands, attempts,
     /// ingress, boundaries, draws.
-    pub(super) const fn runs(&self) -> [&im::Vector<(u64, SimTime)>; 6] {
+    pub(super) const fn runs(&self) -> [&PersistentList<(u64, SimTime)>; 6] {
         [
             &self.events,
             &self.commands,
@@ -117,7 +120,7 @@ impl EvidenceTimeIndex {
             ingress,
             boundaries,
             random_draws,
-        ] = runs.map(im::Vector::from);
+        ] = runs.map(PersistentList::from);
         Self {
             events,
             commands,
@@ -453,9 +456,9 @@ impl<'a, T> IntoIterator for &'a RetainedJournal<T> {
 pub(super) struct CommandHistoryIndex {
     /// Retained command and decision ingress per command request.
     /// Persistent, as the journals are shared, so a fork copies neither.
-    queued_requests: im::OrdMap<CommandRequestId, usize>,
+    queued_requests: PersistentOrdMap<CommandRequestId, usize>,
     /// The position of the first retained attempt of each command request.
-    attempt_by_request: im::OrdMap<CommandRequestId, usize>,
+    attempt_by_request: PersistentOrdMap<CommandRequestId, usize>,
     /// The position of the first retained legacy-direct command.
     first_direct_command: Option<usize>,
     /// The position of the first retained attempt whose request was not
@@ -1276,29 +1279,29 @@ pub(super) struct RuntimeDomainCommitmentRoots {
     pub(super) identity: String,
 }
 
-/// The scheduler's collections are persistent (`im`) structures, so a
-/// boundary's rollback copy and a fork share them and a change copies only
-/// the paths it changes. Iterate them forward only (see
+/// The scheduler's collections are persistent (`canwu_core::collections`)
+/// structures, so a boundary's rollback copy and a fork share them and a
+/// change copies only the paths it changes. They iterate forward only (see
 /// [`RuntimeCurrentState`]).
 #[derive(Clone)]
 pub(super) struct RuntimeScheduler {
     pub(super) initial_time: SimTime,
     pub(super) now: SimTime,
-    pub(super) actions: im::OrdMap<ScheduleKey, Arc<ScheduledAction>>,
-    pub(super) pending_ingress: im::OrdSet<IngressQueueKey>,
+    pub(super) actions: PersistentOrdMap<ScheduleKey, Arc<ScheduledAction>>,
+    pub(super) pending_ingress: PersistentOrdSet<IngressQueueKey>,
     /// Derived index of retained plugin ingress withdrawn by a terminal
     /// cancellation record. Rebuilt from the ingress journal on restore and
     /// cleared when the retained journal is sealed.
-    pub(super) cancelled_ingress: im::OrdSet<super::IngressId>,
+    pub(super) cancelled_ingress: PersistentOrdSet<super::IngressId>,
     /// Registered transition manifests awaiting their ready boundary,
     /// committed under the scheduler root.
     pub(super) transition_manifests:
-        im::OrdMap<super::TransitionManifestId, super::PendingTransitionManifest>,
+        PersistentOrdMap<super::TransitionManifestId, super::PendingTransitionManifest>,
     /// Derived ledger of the boundaries settled within the run's boundary
     /// schedule horizon of the latest boundary, in settlement order.
     /// Maintained at boundary commit, rebuilt from the full journal on
     /// restore, and kept across a seal.
-    pub(super) settled_boundaries: im::Vector<std::sync::Arc<super::BoundarySummary>>,
+    pub(super) settled_boundaries: PersistentList<std::sync::Arc<super::BoundarySummary>>,
 }
 
 impl RuntimeScheduler {
@@ -1391,7 +1394,7 @@ pub(super) struct RuntimeMetadata {
     /// lookups O(log n). It is a persistent map, so the boundary transaction
     /// checkpoint and a fork share it instead of copying one entry per record.
     pub(super) current_domain_record_versions:
-        im::OrdMap<Arc<DomainRecordRef>, Arc<CurrentDomainRecordVersion>>,
+        PersistentOrdMap<Arc<DomainRecordRef>, Arc<CurrentDomainRecordVersion>>,
     pub(super) run_manifest: RunManifest,
     pub(super) run_manifest_hash: String,
     pub(super) run_configuration: RunConfigurationSnapshot,
@@ -1420,37 +1423,38 @@ pub(super) struct CurrentDomainRecordVersion {
     pub(super) established_at: SimTime,
 }
 
-/// Current state. Every collection is a persistent (`im`) structure or
-/// shared through an `Arc`, so the per-command and per-boundary rollback
-/// copies, a boundary's stable view of phases 1 to 9, and a fork share it in
-/// O(1), and a change copies only the tree paths it changes. Values that own
-/// heap data and are rewritten during a run are held in an `Arc`, so a
-/// copied tree node copies pointers, not values; a change goes through
-/// `Arc::make_mut`. Iterate these collections forward only: `im` 15.1.0
-/// ordered maps and sets break on reverse traversal past about 2,100
-/// entries (no `.rev()`, `next_back`, `get_prev`, or reverse ranges;
-/// `get_min` and `get_max` are safe).
+/// Current state. Every collection is a persistent
+/// (`canwu_core::collections`) structure or shared through an `Arc`, so the
+/// per-command and per-boundary rollback copies, a boundary's stable view of
+/// phases 1 to 9, and a fork share it in O(1), and a change copies only the
+/// tree paths it changes. Values that own heap data and are rewritten during a
+/// run are held in an `Arc`, so a copied tree node copies pointers, not
+/// values; a change goes through `Arc::make_mut`. These collections iterate
+/// forward only: the type offers no `.rev()`, `next_back`, `get_prev` or
+/// reverse range, because `im` 15.1, the earlier backend, dropped elements
+/// on a reverse walk past about 2,100 entries (`get_min` and `get_max` are safe).
 #[derive(Clone)]
 pub(super) struct RuntimeCurrentState {
-    pub(super) entities: im::OrdSet<EntityRef>,
-    pub(super) people: im::OrdMap<PersonId, Arc<Person>>,
+    pub(super) entities: PersistentOrdSet<EntityRef>,
+    pub(super) people: PersistentOrdMap<PersonId, Arc<Person>>,
     /// Core life and custody state; absent entries are alive and free.
-    pub(super) person_availability: im::OrdMap<PersonId, PersonAvailability>,
+    pub(super) person_availability: PersistentOrdMap<PersonId, PersonAvailability>,
     /// Runtime-created persons in allocation order, keyed for next-boundary
     /// correlation lookup independently of retained evidence.
-    pub(super) created_persons: im::Vector<super::CreatedPerson>,
-    pub(super) letters: im::OrdMap<canwu_core::LetterId, Arc<super::LetterCargo>>,
+    pub(super) created_persons: PersistentList<super::CreatedPerson>,
+    pub(super) letters: PersistentOrdMap<canwu_core::LetterId, Arc<super::LetterCargo>>,
     /// Written only when a run starts, so their values are held inline.
-    pub(super) governments: im::OrdMap<GovernmentId, Government>,
-    pub(super) territories: im::OrdMap<TerritoryId, Territory>,
-    pub(super) routes: im::OrdMap<RouteId, Route>,
-    pub(super) armies: im::OrdMap<ArmyId, Arc<Army>>,
+    pub(super) governments: PersistentOrdMap<GovernmentId, Government>,
+    pub(super) territories: PersistentOrdMap<TerritoryId, Territory>,
+    pub(super) routes: PersistentOrdMap<RouteId, Route>,
+    pub(super) armies: PersistentOrdMap<ArmyId, Arc<Army>>,
     /// Shared, so boundary and transaction captures, early-phase views, and
     /// forks copy nothing. A change goes through `Arc::make_mut`: it copies
     /// the compatibility actor projection and shares the persistent holder
     /// ledgers, of which it copies only the paths it changes.
     pub(super) knowledge: std::sync::Arc<KnowledgeSnapshot>,
-    pub(super) plugin_components: im::OrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
+    pub(super) plugin_components:
+        PersistentOrdMap<Arc<PluginComponentKey>, Arc<PluginComponentRecord>>,
     /// Persistent current-state root. Boundary checkpoints and forks clone the
     /// handle in O(1), while writes copy only paths in the persistent map.
     pub(super) domain_records: PersistentDomainRecordStore,
@@ -1459,7 +1463,7 @@ pub(super) struct RuntimeCurrentState {
     /// Persisted authority credential root. It is intentionally separate from
     /// the deterministic simulation RNG seed and is never used for draws.
     pub(super) authority_root_seed: u64,
-    pub(super) random_streams: im::OrdMap<RandomStreamKey, RandomStreamState>,
+    pub(super) random_streams: PersistentOrdMap<RandomStreamKey, RandomStreamState>,
 }
 
 #[derive(Clone)]

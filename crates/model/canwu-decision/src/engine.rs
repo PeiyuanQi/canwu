@@ -4,25 +4,29 @@ use crate::{
     DecisionError, DecisionErrorCode, DecisionMutation, DecisionOutcome, DecisionPolicy,
     DecisionPolicyIdentity, DecisionTicket, DecisionTicketState, DecisionTrace, PolicyDecision,
 };
+use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet, ord_map};
 use canwu_core::{CommandRequestId, DecisionTicketId, DecisionTraceId, EntityRef};
 use canwu_time::SimTime;
-use im::{OrdMap, OrdSet, Vector};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap as StdBTreeMap;
+use std::collections::BTreeSet as StdBTreeSet;
 use std::fmt::Write as _;
 use std::mem::size_of;
 use std::ops::Index;
 use std::sync::Arc;
 
 mod persistent_decision_map_serde {
-    use im::OrdMap;
+    use canwu_core::collections::PersistentOrdMap;
     use serde::ser::SerializeMap as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    pub fn serialize<S, K, V>(entries: &OrdMap<K, Arc<V>>, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S, K, V>(
+        entries: &PersistentOrdMap<K, Arc<V>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
         K: Clone + Ord + Serialize,
@@ -35,7 +39,9 @@ mod persistent_decision_map_serde {
         map.end()
     }
 
-    pub fn deserialize<'de, D, K, V>(deserializer: D) -> Result<OrdMap<K, Arc<V>>, D::Error>
+    pub fn deserialize<'de, D, K, V>(
+        deserializer: D,
+    ) -> Result<PersistentOrdMap<K, Arc<V>>, D::Error>
     where
         D: Deserializer<'de>,
         K: Clone + Deserialize<'de> + Ord,
@@ -53,14 +59,14 @@ mod decision_archive_receipts_serde {
         CompactDecisionArchiveReceipt, DecisionArchivePageKey, DecisionArchiveReceipt,
         DecisionHistoryKey,
     };
-    use im::OrdMap;
+    use canwu_core::collections::PersistentOrdMap;
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S>(
-        buckets: &OrdMap<
+        buckets: &PersistentOrdMap<
             DecisionArchivePageKey,
-            OrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
+            PersistentOrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
         >,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
@@ -69,7 +75,7 @@ mod decision_archive_receipts_serde {
     {
         buckets
             .values()
-            .flat_map(OrdMap::iter)
+            .flat_map(PersistentOrdMap::iter)
             .map(|(key, receipt)| receipt.to_receipt(key))
             .collect::<Vec<_>>()
             .serialize(serializer)
@@ -78,16 +84,19 @@ mod decision_archive_receipts_serde {
     pub fn deserialize<'de, D>(
         deserializer: D,
     ) -> Result<
-        OrdMap<DecisionArchivePageKey, OrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>>,
+        PersistentOrdMap<
+            DecisionArchivePageKey,
+            PersistentOrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
+        >,
         D::Error,
     >
     where
         D: Deserializer<'de>,
     {
         let entries = Vec::<DecisionArchiveReceipt>::deserialize(deserializer)?;
-        let mut buckets = OrdMap::<
+        let mut buckets = PersistentOrdMap::<
             DecisionArchivePageKey,
-            OrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
+            PersistentOrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
         >::new();
         for receipt in entries {
             let key = receipt.key.clone();
@@ -111,12 +120,12 @@ mod decision_archive_receipts_serde {
 
 mod decision_archive_page_directory_serde {
     use super::DecisionArchivePageKey;
-    use im::OrdMap;
+    use canwu_core::collections::PersistentOrdMap;
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S>(
-        pages: &OrdMap<DecisionArchivePageKey, String>,
+        pages: &PersistentOrdMap<DecisionArchivePageKey, String>,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
     where
@@ -131,12 +140,12 @@ mod decision_archive_page_directory_serde {
 
     pub fn deserialize<'de, D>(
         deserializer: D,
-    ) -> Result<OrdMap<DecisionArchivePageKey, String>, D::Error>
+    ) -> Result<PersistentOrdMap<DecisionArchivePageKey, String>, D::Error>
     where
         D: Deserializer<'de>,
     {
         let entries = Vec::<(DecisionArchivePageKey, String)>::deserialize(deserializer)?;
-        let mut pages = OrdMap::new();
+        let mut pages = PersistentOrdMap::new();
         let mut previous = None;
         for (key, id) in entries {
             if previous.is_some_and(|previous| previous >= key) || pages.insert(key, id).is_some() {
@@ -242,8 +251,8 @@ pub struct DecisionHistoryPage {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionArchiveReachability {
-    pub bucket_page_ids: OrdSet<String>,
-    pub blob_locators: OrdSet<String>,
+    pub bucket_page_ids: StdBTreeSet<String>,
+    pub blob_locators: StdBTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -621,23 +630,24 @@ impl DecisionHotHistoryAccumulator {
 /// Appending copies only the affected tree path, so boundary rollback and
 /// simulation forks do not clone all retained decision attempts or traces.
 ///
-/// Iteration is forward only. `im` 15.1's ordered maps drop entries when
-/// iterated in reverse once the tree is three levels deep (from about 2,177
-/// entries), so no iterator of this log implements `DoubleEndedIterator`;
-/// [`Self::last`] reads the newest entry directly.
+/// Iteration is forward only, as everywhere in
+/// `canwu_core::collections`: `im` 15.1, its earlier backend, dropped entries
+/// when an ordered map was iterated in reverse once the tree was three levels
+/// deep (from about 2,177 entries), so no iterator of this log implements
+/// `DoubleEndedIterator`; [`Self::last`] reads the newest entry directly.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(bound(serialize = "T: Serialize", deserialize = "T: Deserialize<'de>"))]
 pub struct PersistentDecisionLog<T: Clone> {
     next_ordinal: u64,
     #[serde(with = "persistent_decision_map_serde")]
-    entries: OrdMap<u64, Arc<T>>,
+    entries: PersistentOrdMap<u64, Arc<T>>,
 }
 
 impl<T: Clone> Default for PersistentDecisionLog<T> {
     fn default() -> Self {
         Self {
             next_ordinal: 1,
-            entries: OrdMap::new(),
+            entries: PersistentOrdMap::new(),
         }
     }
 }
@@ -724,7 +734,7 @@ impl<T: Clone> Index<usize> for PersistentDecisionLog<T> {
 /// order. It does not implement `DoubleEndedIterator`; see the log's
 /// documentation.
 pub struct PersistentDecisionLogIter<'a, T: Clone> {
-    inner: im::ordmap::Values<'a, u64, Arc<T>>,
+    inner: ord_map::Values<'a, u64, Arc<T>>,
 }
 
 impl<'a, T: Clone> Iterator for PersistentDecisionLogIter<'a, T> {
@@ -756,16 +766,16 @@ impl<'a, T: Clone> IntoIterator for &'a PersistentDecisionLog<T> {
 pub struct DecisionState {
     #[serde(
         default,
-        skip_serializing_if = "OrdMap::is_empty",
+        skip_serializing_if = "PersistentOrdMap::is_empty",
         with = "persistent_decision_map_serde"
     )]
-    pub controllers: OrdMap<String, Arc<DecisionControllerBinding>>,
+    controllers: PersistentOrdMap<String, Arc<DecisionControllerBinding>>,
     #[serde(
         default,
-        skip_serializing_if = "OrdMap::is_empty",
+        skip_serializing_if = "PersistentOrdMap::is_empty",
         with = "persistent_decision_map_serde"
     )]
-    pub tickets: OrdMap<DecisionTicketId, Arc<DecisionTicket>>,
+    tickets: PersistentOrdMap<DecisionTicketId, Arc<DecisionTicket>>,
     #[serde(
         default,
         skip_serializing_if = "PersistentDecisionLog::is_default_empty"
@@ -777,41 +787,55 @@ pub struct DecisionState {
     )]
     attempts: PersistentDecisionLog<DecisionAttemptRecord>,
     #[serde(skip)]
-    attempts_by_request: OrdMap<canwu_core::DecisionRequestId, u64>,
+    attempts_by_request: PersistentOrdMap<canwu_core::DecisionRequestId, u64>,
     #[serde(skip)]
-    deadline_index: OrdMap<SimTime, OrdSet<DecisionTicketId>>,
+    deadline_index: PersistentOrdMap<SimTime, PersistentOrdSet<DecisionTicketId>>,
     /// Open tickets by decision maker, in ticket-ID order. A derived index of
     /// the open tickets: never persisted, rebuilt on load, checked by
     /// [`Self::validate`].
     #[serde(skip)]
-    open_by_decision_maker: OrdMap<EntityRef, OrdSet<DecisionTicketId>>,
+    open_by_decision_maker: PersistentOrdMap<EntityRef, PersistentOrdSet<DecisionTicketId>>,
     /// Open tickets by assigned controller, in ticket-ID order; derived like
     /// [`Self::open_by_decision_maker`].
     #[serde(skip)]
-    open_by_controller: OrdMap<String, OrdSet<DecisionTicketId>>,
+    open_by_controller: PersistentOrdMap<String, PersistentOrdSet<DecisionTicketId>>,
     /// The tickets the current admission batch opened, in admission order:
     /// in a runtime, those the latest boundary's admitted `Open`s created.
     /// Persisted and committed, because nothing else records which boundary
     /// opened a ticket.
-    #[serde(default, skip_serializing_if = "Vector::is_empty")]
-    opened_in_batch: Vector<DecisionTicketId>,
+    #[serde(default, skip_serializing_if = "PersistentList::is_empty")]
+    opened_in_batch: PersistentList<DecisionTicketId>,
     #[serde(
         default,
-        skip_serializing_if = "OrdMap::is_empty",
+        skip_serializing_if = "PersistentOrdMap::is_empty",
         with = "decision_archive_receipts_serde"
     )]
-    archive_receipt_buckets:
-        OrdMap<DecisionArchivePageKey, OrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>>,
+    archive_receipt_buckets: PersistentOrdMap<
+        DecisionArchivePageKey,
+        PersistentOrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
+    >,
     #[serde(
         default,
-        skip_serializing_if = "OrdMap::is_empty",
+        skip_serializing_if = "PersistentOrdMap::is_empty",
         with = "decision_archive_page_directory_serde"
     )]
-    archive_bucket_page_ids: OrdMap<DecisionArchivePageKey, String>,
+    archive_bucket_page_ids: PersistentOrdMap<DecisionArchivePageKey, String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     archive_receipt_count: u64,
     #[serde(skip)]
     hot_history_accumulator: DecisionHotHistoryAccumulator,
+}
+
+/// The controller map as the decision commitment hashes it: a serde map in
+/// ascending ID order, each value written as the binding itself. These are
+/// the bytes `im`'s own map encoding produced before
+/// `canwu_core::collections` hid it.
+struct ControllersCommitment<'a>(&'a PersistentOrdMap<String, Arc<DecisionControllerBinding>>);
+
+impl Serialize for ControllersCommitment<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        persistent_decision_map_serde::serialize(self.0, serializer)
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -823,13 +847,13 @@ const fn is_zero_u64(value: &u64) -> bool {
 /// validation recomputes them from the ticket map.
 #[derive(Default, Eq, PartialEq)]
 struct OpenTicketIndexes {
-    deadlines: OrdMap<SimTime, OrdSet<DecisionTicketId>>,
-    decision_makers: OrdMap<EntityRef, OrdSet<DecisionTicketId>>,
-    controllers: OrdMap<String, OrdSet<DecisionTicketId>>,
+    deadlines: PersistentOrdMap<SimTime, PersistentOrdSet<DecisionTicketId>>,
+    decision_makers: PersistentOrdMap<EntityRef, PersistentOrdSet<DecisionTicketId>>,
+    controllers: PersistentOrdMap<String, PersistentOrdSet<DecisionTicketId>>,
 }
 
 impl OpenTicketIndexes {
-    fn of(tickets: &OrdMap<DecisionTicketId, Arc<DecisionTicket>>) -> Self {
+    fn of(tickets: &PersistentOrdMap<DecisionTicketId, Arc<DecisionTicket>>) -> Self {
         let mut indexes = Self::default();
         for ticket in tickets.values().filter(|ticket| ticket.is_open()) {
             if let Some(deadline) = ticket.deadline {
@@ -857,7 +881,7 @@ impl OpenTicketIndexes {
 /// Removes `ticket_id` from the set under `key`, dropping the key once its
 /// set is empty.
 fn remove_indexed<K: Clone + Ord>(
-    index: &mut OrdMap<K, OrdSet<DecisionTicketId>>,
+    index: &mut PersistentOrdMap<K, PersistentOrdSet<DecisionTicketId>>,
     key: &K,
     ticket_id: DecisionTicketId,
 ) {
@@ -878,22 +902,22 @@ impl<'de> Deserialize<'de> for DecisionState {
         #[derive(Deserialize)]
         struct PersistedDecisionState {
             #[serde(default, with = "persistent_decision_map_serde")]
-            controllers: OrdMap<String, Arc<DecisionControllerBinding>>,
+            controllers: PersistentOrdMap<String, Arc<DecisionControllerBinding>>,
             #[serde(default, with = "persistent_decision_map_serde")]
-            tickets: OrdMap<canwu_core::DecisionTicketId, Arc<DecisionTicket>>,
+            tickets: PersistentOrdMap<canwu_core::DecisionTicketId, Arc<DecisionTicket>>,
             #[serde(default)]
             traces: PersistentDecisionLog<DecisionTrace>,
             #[serde(default)]
             attempts: PersistentDecisionLog<DecisionAttemptRecord>,
             #[serde(default)]
-            opened_in_batch: Vector<DecisionTicketId>,
+            opened_in_batch: PersistentList<DecisionTicketId>,
             #[serde(default, with = "decision_archive_receipts_serde")]
-            archive_receipt_buckets: OrdMap<
+            archive_receipt_buckets: PersistentOrdMap<
                 DecisionArchivePageKey,
-                OrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
+                PersistentOrdMap<DecisionHistoryKey, CompactDecisionArchiveReceipt>,
             >,
             #[serde(default, with = "decision_archive_page_directory_serde")]
-            archive_bucket_page_ids: OrdMap<DecisionArchivePageKey, String>,
+            archive_bucket_page_ids: PersistentOrdMap<DecisionArchivePageKey, String>,
             #[serde(default)]
             archive_receipt_count: u64,
         }
@@ -1110,9 +1134,15 @@ impl DecisionState {
         Ok(Some(page))
     }
 
-    #[must_use]
-    pub fn decision_archive_bucket_page_ids(&self) -> &OrdMap<DecisionArchivePageKey, String> {
-        &self.archive_bucket_page_ids
+    /// The committed archive page directory: each archive page key with its
+    /// page ID, in ascending key order.
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
+    pub fn decision_archive_bucket_page_ids(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (DecisionArchivePageKey, &str)> + '_ {
+        self.archive_bucket_page_ids
+            .iter()
+            .map(|(bucket, page_id)| (*bucket, page_id.as_str()))
     }
 
     /// Returns the bounded hot decision state used by a paged checkpoint.
@@ -1137,9 +1167,25 @@ impl DecisionState {
         self.controllers.get(id).map(Arc::as_ref)
     }
 
+    /// Every bound controller with its ID, in ascending ID order.
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
+    pub fn controllers(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&str, &DecisionControllerBinding)> + '_ {
+        self.controllers
+            .iter()
+            .map(|(id, controller)| (id.as_str(), controller.as_ref()))
+    }
+
     #[must_use]
     pub fn ticket(&self, id: DecisionTicketId) -> Option<&DecisionTicket> {
         self.tickets.get(&id).map(Arc::as_ref)
+    }
+
+    /// Every ticket, open or closed, in ascending ticket-ID order.
+    #[must_use = "iterators are lazy and do nothing unless consumed"]
+    pub fn tickets(&self) -> impl ExactSizeIterator<Item = &DecisionTicket> + '_ {
+        self.tickets.values().map(Arc::as_ref)
     }
 
     #[must_use]
@@ -1266,7 +1312,9 @@ impl DecisionState {
     }
 
     pub fn archived_history_keys(&self) -> impl Iterator<Item = &DecisionHistoryKey> {
-        self.archive_receipt_buckets.values().flat_map(OrdMap::keys)
+        self.archive_receipt_buckets
+            .values()
+            .flat_map(PersistentOrdMap::keys)
     }
 
     /// Returns the exact locator pages required to validate references from
@@ -1275,8 +1323,8 @@ impl DecisionState {
     /// than by total archive size.
     pub fn required_archived_dependency_page_keys(
         &self,
-    ) -> Result<OrdSet<DecisionArchivePageKey>, DecisionError> {
-        let mut pages = OrdSet::new();
+    ) -> Result<StdBTreeSet<DecisionArchivePageKey>, DecisionError> {
+        let mut pages = StdBTreeSet::new();
         for trace in self.traces.iter() {
             if !self.tickets.contains_key(&trace.ticket_id) {
                 pages.insert(decision_history_page_key(&DecisionHistoryKey::Ticket(
@@ -1378,7 +1426,7 @@ impl DecisionState {
     /// directory without decoding any historical locator bucket.
     pub fn from_paged_checkpoint_root(
         hot: Self,
-        archive_bucket_page_ids: OrdMap<DecisionArchivePageKey, String>,
+        archive_bucket_page_ids: StdBTreeMap<DecisionArchivePageKey, String>,
         archive_receipt_count: u64,
         archive_receipt_root: &str,
     ) -> Result<Self, DecisionError> {
@@ -1397,7 +1445,7 @@ impl DecisionState {
     /// become resident.
     pub fn from_paged_checkpoint_root_with_resident_pages(
         mut hot: Self,
-        archive_bucket_page_ids: OrdMap<DecisionArchivePageKey, String>,
+        archive_bucket_page_ids: StdBTreeMap<DecisionArchivePageKey, String>,
         archive_receipt_count: u64,
         archive_receipt_root: &str,
         resident_pages: impl IntoIterator<Item = DecisionArchiveBucketPage>,
@@ -1410,7 +1458,7 @@ impl DecisionState {
                 "paged decision hot state must not contain archive receipts or archive metadata",
             ));
         }
-        hot.archive_bucket_page_ids = archive_bucket_page_ids;
+        hot.archive_bucket_page_ids = archive_bucket_page_ids.into();
         hot.archive_receipt_count = archive_receipt_count;
         for page in resident_pages {
             page.validate()?;
@@ -1426,7 +1474,7 @@ impl DecisionState {
                     "resident decision archive page is absent from or disagrees with the committed directory",
                 ));
             }
-            let mut receipts = OrdMap::new();
+            let mut receipts = PersistentOrdMap::new();
             for receipt in page.receipts {
                 if receipts
                     .insert(
@@ -1468,7 +1516,7 @@ impl DecisionState {
         decision_archive_hash(
             "canwu.commitment.decisions.v5",
             &(
-                &self.controllers,
+                ControllersCommitment(&self.controllers),
                 self.hot_history_root()?,
                 self.archive_receipt_root()?,
                 &self.opened_in_batch,
@@ -2008,7 +2056,7 @@ impl DecisionState {
                         CompactDecisionArchiveReceipt::from_receipt(receipt)?,
                     ))
                 })
-                .collect::<Result<OrdMap<_, _>, DecisionError>>()?;
+                .collect::<Result<PersistentOrdMap<_, _>, DecisionError>>()?;
             next.archive_receipt_buckets
                 .insert(replacement.page_key, receipts);
             next.archive_bucket_page_ids
@@ -2165,10 +2213,10 @@ impl DecisionState {
 
     fn indexed_tickets<'a>(
         &'a self,
-        ids: Option<&'a OrdSet<DecisionTicketId>>,
+        ids: Option<&'a PersistentOrdSet<DecisionTicketId>>,
     ) -> impl Iterator<Item = &'a DecisionTicket> + use<'a> {
         ids.into_iter()
-            .flat_map(OrdSet::iter)
+            .flat_map(PersistentOrdSet::iter)
             .filter_map(|id| self.ticket(*id))
     }
 
@@ -3202,6 +3250,15 @@ impl DecisionArchiveStore for DecisionScaleArchive {
     }
 }
 
+/// The committed archive page directory as a paged-checkpoint restore takes
+/// it.
+fn directory_of(state: &DecisionState) -> StdBTreeMap<DecisionArchivePageKey, String> {
+    state
+        .decision_archive_bucket_page_ids()
+        .map(|(key, page_id)| (key, page_id.to_owned()))
+        .collect()
+}
+
 /// Runs the production decision archive lifecycle in bounded batches: append
 /// terminal attempts, prepare, store, read-back verify, commit/hot-release,
 /// persist root-only locator pages, restart, exact-query, and GC reachability.
@@ -3248,7 +3305,7 @@ pub fn format8_decision_locator_scale_fixture(
         let touched_pages = keys
             .iter()
             .map(decision_history_page_key)
-            .collect::<Result<OrdSet<_>, _>>()?;
+            .collect::<Result<PersistentOrdSet<_>, _>>()?;
         for page_key in touched_pages {
             let page = state
                 .decision_archive_bucket_page(page_key)?
@@ -3275,14 +3332,14 @@ pub fn format8_decision_locator_scale_fixture(
     })?;
     let restarted = DecisionState::from_paged_checkpoint_root(
         hot,
-        state.archive_bucket_page_ids.clone(),
+        directory_of(&state),
         state.archive_receipt_count,
         &archive_root,
     )?;
-    let samples: OrdSet<usize> = [1_usize, key_count.saturating_div(2).max(1), key_count]
+    let samples: PersistentOrdSet<usize> = [1_usize, key_count.saturating_div(2).max(1), key_count]
         .into_iter()
         .filter(|ordinal| *ordinal <= key_count)
-        .collect::<OrdSet<_>>();
+        .collect::<PersistentOrdSet<_>>();
     for ordinal in &samples {
         let key = DecisionHistoryKey::Attempt(canwu_core::DecisionRequestId::new(
             u64::try_from(*ordinal)
@@ -3423,10 +3480,11 @@ pub fn format8_trace_locator_scale_probe(
         }
     }
     state.validate()?;
-    let samples: OrdSet<usize> = [1_usize, trace_count.saturating_div(2).max(1), trace_count]
-        .into_iter()
-        .filter(|ordinal| *ordinal <= trace_count)
-        .collect::<OrdSet<_>>();
+    let samples: PersistentOrdSet<usize> =
+        [1_usize, trace_count.saturating_div(2).max(1), trace_count]
+            .into_iter()
+            .filter(|ordinal| *ordinal <= trace_count)
+            .collect::<PersistentOrdSet<_>>();
     for ordinal in &samples {
         let key = DecisionHistoryKey::Trace(DecisionTraceId::new(
             u64::try_from(*ordinal)
@@ -3588,7 +3646,7 @@ mod archive_restart_tests {
             .collect::<Vec<_>>();
         let restarted = DecisionState::from_paged_checkpoint_root_with_resident_pages(
             hot,
-            state.archive_bucket_page_ids.clone(),
+            directory_of(state),
             state.archive_receipt_count,
             &state.archive_receipt_root().expect("archive root"),
             resident_pages,
@@ -3606,11 +3664,11 @@ mod archive_restart_tests {
         };
         let error = DecisionState::from_paged_checkpoint_root(
             hot,
-            OrdMap::new(),
+            StdBTreeMap::new(),
             0,
             &decision_archive_hash(
                 "canwu.decision.archive-receipts.v3",
-                &(0_u64, OrdMap::<DecisionArchivePageKey, String>::new()),
+                &(0_u64, StdBTreeMap::<DecisionArchivePageKey, String>::new()),
             )
             .expect("empty archive root"),
         )
@@ -3654,7 +3712,7 @@ mod archive_restart_tests {
         for page_key in keys
             .iter()
             .map(decision_history_page_key)
-            .collect::<Result<OrdSet<_>, _>>()
+            .collect::<Result<PersistentOrdSet<_>, _>>()
             .expect("derive touched pages")
         {
             let page = next
@@ -3695,7 +3753,7 @@ mod archive_restart_tests {
         assert_eq!(hot.archive_receipt_count, 0);
         let mut restarted = DecisionState::from_paged_checkpoint_root(
             hot,
-            state.archive_bucket_page_ids.clone(),
+            directory_of(&state),
             state.archive_receipt_count,
             &archive_root,
         )
@@ -3880,8 +3938,9 @@ mod persistent_log_tests {
         };
     }
 
-    // `im` 15.1 drops entries when an ordered map is walked backwards past
-    // three tree levels, so the log offers no backward walk at all.
+    // `im` 15.1, the earlier collection backend, dropped entries when an
+    // ordered map was walked backwards past three tree levels, so the log
+    // offers no backward walk at all (and `canwu_core::collections` offers none either).
     assert_forward_only!(PersistentDecisionLogIter<'static, u64>);
 
     #[test]
@@ -3907,5 +3966,60 @@ mod persistent_log_tests {
         for index in [0, 1, 2_175, 2_176, 2_177, 4_000, model.len() - 1] {
             assert_eq!(log.get(index), model.get(index).map(|(_, value)| value));
         }
+    }
+}
+
+#[cfg(test)]
+mod controllers_commitment_tests {
+    use super::*;
+
+    /// The controllers enter the decision commitment as the JSON object a
+    /// `BTreeMap<String, DecisionControllerBinding>` of the same entries
+    /// gives, which is the encoding `im`'s serde gave before the seam; and
+    /// the map's serde module reads those bytes back.
+    #[test]
+    fn controllers_commitment_encodes_as_the_btree_map_object() {
+        let policy =
+            DecisionPolicyIdentity::new(crate::DecisionPolicyKind::Rule, "commitment-policy", "1");
+        let mut controllers = PersistentOrdMap::new();
+        let mut model = StdBTreeMap::new();
+        for id in ["b-controller", "a-controller", "c-controller"] {
+            let mut binding = DecisionControllerBinding::new(
+                id.to_owned(),
+                policy.clone(),
+                crate::DecisionAuthority::NoResponsibleActor {
+                    reason: format!("{id} fixture"),
+                },
+            );
+            if id == "c-controller" {
+                binding = binding
+                    .with_command_subject(canwu_core::EntityRef::Person(canwu_core::PersonId::new(
+                        3,
+                    )))
+                    .with_random_tie_break();
+            }
+            controllers.insert(id.to_owned(), Arc::new(binding.clone()));
+            model.insert(id.to_owned(), binding);
+        }
+
+        let encoded = serde_json::to_vec(&ControllersCommitment(&controllers)).unwrap();
+        assert_eq!(encoded, serde_json::to_vec(&model).unwrap());
+        let mut deserializer = serde_json::Deserializer::from_slice(&encoded);
+        let decoded: PersistentOrdMap<String, Arc<DecisionControllerBinding>> =
+            persistent_decision_map_serde::deserialize(&mut deserializer).unwrap();
+        deserializer.end().unwrap();
+        assert_eq!(decoded, controllers);
+        assert!(
+            decoded
+                .iter()
+                .map(|(id, binding)| (id, binding.as_ref()))
+                .eq(model.iter())
+        );
+
+        let empty = PersistentOrdMap::new();
+        assert_eq!(
+            serde_json::to_string(&ControllersCommitment(&empty)).unwrap(),
+            "{}"
+        );
     }
 }

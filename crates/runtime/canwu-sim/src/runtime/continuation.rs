@@ -14,6 +14,7 @@ use super::{
     IngressPayload, IngressQueueKey, IngressReceipt, IngressRecord, KeyedDrawEntry, RandomDrawId,
     RandomDrawRecord, ScheduledAction, SimEvent, SimTime, Simulation, SimulationSnapshot,
 };
+use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -68,18 +69,18 @@ pub struct BoundaryIngressProvenance {
 /// constant time; records are shared, which keeps each tree node small.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PinnedEvidence {
-    pub(super) events: im::OrdMap<EventId, Arc<SimEvent>>,
-    pub(super) commands: im::OrdMap<CommandId, Arc<CommandRecord>>,
-    pub(super) command_attempts: im::OrdMap<CommandAttemptId, Arc<CommandAttemptRecord>>,
-    pub(super) ingress: im::OrdMap<IngressId, Arc<IngressRecord>>,
-    pub(super) boundaries: im::OrdMap<BoundaryId, Arc<BoundaryRecord>>,
-    pub(super) random_draws: im::OrdMap<RandomDrawId, Arc<RandomDrawRecord>>,
+    pub(super) events: PersistentOrdMap<EventId, Arc<SimEvent>>,
+    pub(super) commands: PersistentOrdMap<CommandId, Arc<CommandRecord>>,
+    pub(super) command_attempts: PersistentOrdMap<CommandAttemptId, Arc<CommandAttemptRecord>>,
+    pub(super) ingress: PersistentOrdMap<IngressId, Arc<IngressRecord>>,
+    pub(super) boundaries: PersistentOrdMap<BoundaryId, Arc<BoundaryRecord>>,
+    pub(super) random_draws: PersistentOrdMap<RandomDrawId, Arc<RandomDrawRecord>>,
     /// Bodies of sealed record versions that are not current.
-    pub(super) record_versions: im::OrdMap<DomainRecordVersionRef, Arc<DomainRecord>>,
+    pub(super) record_versions: PersistentOrdMap<DomainRecordVersionRef, Arc<DomainRecord>>,
     /// Sealed record versions that are not current and are known to exist.
-    pub(super) known_record_versions: im::OrdSet<DomainRecordVersionRef>,
+    pub(super) known_record_versions: PersistentOrdSet<DomainRecordVersionRef>,
     /// Issuer and status of sealed boundary-generated plugin packets.
-    pub(super) ingress_provenance: im::OrdMap<IngressId, PluginIngressProvenanceFact>,
+    pub(super) ingress_provenance: PersistentOrdMap<IngressId, PluginIngressProvenanceFact>,
 }
 
 impl PinnedEvidence {
@@ -747,7 +748,7 @@ fn import_frontier(
     )
 }
 
-fn time_runs(runs: &im::Vector<(u64, SimTime)>) -> Vec<EvidenceTimeRun> {
+fn time_runs(runs: &PersistentList<(u64, SimTime)>) -> Vec<EvidenceTimeRun> {
     runs.iter()
         .map(|(first, at)| EvidenceTimeRun {
             first: *first,
@@ -1550,7 +1551,7 @@ impl Simulation {
         );
         let initial_domain_record_indexes =
             super::state::InitialRecordIndex::of(initial_scenario.as_ref());
-        let current_domain_record_versions: im::OrdMap<
+        let current_domain_record_versions: PersistentOrdMap<
             Arc<super::DomainRecordRef>,
             Arc<super::CurrentDomainRecordVersion>,
         > = checkpoint
@@ -1721,8 +1722,8 @@ impl Simulation {
             command_index: super::state::CommandHistoryIndex::default(),
             boundaries: super::state::SharedJournal::default(),
             random_draws: super::state::SharedJournal::default(),
-            archived_segment_headers: im::Vector::new(),
-            archived_evidence_receipts: im::OrdMap::new(),
+            archived_segment_headers: PersistentList::new(),
+            archived_evidence_receipts: PersistentOrdMap::new(),
             keyed_draws,
             sealed_times: super::state::EvidenceTimeIndex::from_runs([
                 events,

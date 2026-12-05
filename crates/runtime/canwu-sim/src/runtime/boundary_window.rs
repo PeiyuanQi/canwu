@@ -24,7 +24,7 @@ use super::{
     IngressId, IngressPayload, IngressQueueKey, IngressRecord, RuntimeEvidence, RuntimeScheduler,
     RuntimeState, ScheduleKey, SimDuration, SimTime, Simulation, SystemCadence,
 };
-use im::Vector;
+use canwu_core::collections::PersistentList;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -378,9 +378,9 @@ pub(super) fn record_settled_boundary(
 pub(super) fn rebuild_settled_boundaries(
     evidence: &RuntimeEvidence,
     horizon: SimDuration,
-) -> Result<Vector<Arc<BoundarySummary>>, CanwuError> {
+) -> Result<PersistentList<Arc<BoundarySummary>>, CanwuError> {
     let Some(last) = evidence.boundaries.last() else {
-        return Ok(Vector::new());
+        return Ok(PersistentList::new());
     };
     let keep_from = kept_from(last.at, horizon);
     let first = evidence
