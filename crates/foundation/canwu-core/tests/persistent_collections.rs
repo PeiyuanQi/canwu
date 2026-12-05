@@ -372,6 +372,164 @@ fn list_matches_vec_at_8000_plus_entries() {
     assert_eq!(PersistentList::unit(5_u64).back(), Some(&5));
 }
 
+/// A list shaped as a sliding window, pushed at the back and popped at the
+/// front, as the engine's settled-boundary window is. `imbl` 7.0.2's own
+/// `Vector::retain` kept the wrong elements on this shape at every length
+/// tried from 43 up, so the seam's `retain` does not use it.
+fn window(len: usize, rng: &mut DeterministicRng) -> (PersistentList<u64>, VecDeque<u64>) {
+    let mut list = PersistentList::new();
+    let mut model = VecDeque::new();
+    while model.len() < len {
+        for _ in 0..3 {
+            let value = rng.next_u64();
+            list.push_back(value);
+            model.push_back(value);
+        }
+        assert_eq!(list.pop_front(), model.pop_front());
+    }
+    while model.len() > len {
+        assert_eq!(list.pop_front(), model.pop_front());
+    }
+    (list, model)
+}
+
+fn index_below(rng: &mut DeterministicRng, bound: usize) -> usize {
+    usize::try_from(rng.range(bound as u64)).expect("index fits")
+}
+
+#[test]
+fn list_retain_matches_vec_on_a_popped_list() {
+    type Keep = fn(usize, usize, u64) -> bool;
+    let keepers: [(&str, Keep); 7] = [
+        ("all", |_, _, _| true),
+        ("none", |_, _, _| false),
+        ("thirds", |_, _, value| value % 3 != 0),
+        ("first", |position, _, _| position != 0),
+        ("last", |position, len, _| position + 1 != len),
+        ("middle", |position, len, _| {
+            position >= len / 3 && position < 2 * len / 3
+        }),
+        ("chunk edges", |position, _, _| position % 64 != 63),
+    ];
+    let mut rng = DeterministicRng::from_seed(0x5EA1_0004);
+    for len in [0, 1, 2, 42, 43, 64, 65, 127, 1_000, 2_177, 5_000] {
+        for (name, keep) in keepers {
+            for with_clone in [false, true] {
+                let (mut list, mut model) = window(len, &mut rng);
+                let copy = with_clone.then(|| (list.clone(), model.clone()));
+                let shared = copy.as_ref().is_some_and(|(copy, _)| copy.ptr_eq(&list));
+                let mut position = 0;
+                list.retain(|value| {
+                    position += 1;
+                    keep(position - 1, len, *value)
+                });
+                assert_eq!(position, len, "{name} at {len}: one call per element");
+                let mut position = 0;
+                model.retain(|value| {
+                    position += 1;
+                    keep(position - 1, len, *value)
+                });
+                assert!(
+                    list.iter().eq(model.iter()),
+                    "{name} at {len}, clone alive {with_clone}: retain diverged"
+                );
+                assert_list_matches(&list, &model);
+                if let Some((copy, copy_model)) = copy {
+                    assert_list_matches(&copy, &copy_model);
+                    if name == "all" {
+                        assert_eq!(
+                            copy.ptr_eq(&list),
+                            shared,
+                            "keeping every element leaves the list untouched"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_list_method_matches_vec_on_a_popped_list_with_clones_alive() {
+    let mut rng = DeterministicRng::from_seed(0x5EA1_0005);
+    for len in [43, 1_000, 5_000] {
+        let (mut list, mut model) = window(len, &mut rng);
+        for _ in 0..600 {
+            let before = (list.clone(), model.clone());
+            let value = rng.next_u64();
+            match rng.range(7) {
+                0 => {
+                    list.push_back(value);
+                    model.push_back(value);
+                }
+                1 => assert_eq!(list.pop_front(), model.pop_front()),
+                2 if !model.is_empty() => {
+                    let index = index_below(&mut rng, model.len());
+                    assert_eq!(
+                        list.set(index, value),
+                        std::mem::replace(&mut model[index], value)
+                    );
+                }
+                3 => {
+                    let index = index_below(&mut rng, model.len() + 1);
+                    list.insert(index, value);
+                    model.insert(index, value);
+                }
+                4 => {
+                    let divisor = 2 + rng.range(5);
+                    list.retain(|value| value % divisor != 0);
+                    model.retain(|value| value % divisor != 0);
+                }
+                5 => {
+                    for _ in 0..=rng.range(4) {
+                        assert_eq!(list.pop_front(), model.pop_front());
+                    }
+                }
+                _ => {
+                    let rebuilt: PersistentList<u64> = model.iter().copied().collect();
+                    assert_eq!(rebuilt, list);
+                }
+            }
+            assert_list_matches(&list, &model);
+            assert_list_matches(&before.0, &before.1);
+            assert_eq!(before.0 == list, before.1 == model);
+            assert_eq!(before.0.cmp(&list), before.1.cmp(&model));
+        }
+        list.clear();
+        model.clear();
+        assert_list_matches(&list, &model);
+    }
+
+    // A sorted window, as the evidence time index is after its front is
+    // trimmed: binary search on a popped list.
+    let mut sorted = PersistentList::new();
+    let mut sorted_model = VecDeque::new();
+    for value in (0..9_000_u64).map(|value| value * 3) {
+        sorted.push_back(value);
+        sorted_model.push_back(value);
+        if value % 2 == 0 {
+            assert_eq!(sorted.pop_front(), sorted_model.pop_front());
+        }
+    }
+    let first = *sorted_model.front().expect("the window is not empty");
+    for probe in [
+        0,
+        first - 1,
+        first,
+        first + 1,
+        13_500,
+        13_501,
+        26_997,
+        27_000,
+    ] {
+        assert_eq!(
+            sorted.binary_search_by(|value| value.cmp(&probe)),
+            sorted_model.binary_search_by(|value| value.cmp(&probe)),
+            "probe {probe}"
+        );
+    }
+}
+
 fn hash_of<T: Hash>(value: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);

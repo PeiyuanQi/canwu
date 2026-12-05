@@ -915,7 +915,9 @@ impl<A: Clone> PersistentList<A> {
     }
 
     /// Whether `self` and `other` share the same root, that is, one is an
-    /// unmodified clone of the other. Equal content does not imply sharing.
+    /// unmodified clone of the other. Equal content does not imply sharing,
+    /// and a short list, held inline, never reports sharing, even with its
+    /// own clone.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -991,9 +993,31 @@ impl<A: Clone> PersistentList<A> {
     }
 
     /// Keeps only the elements for which `keep` returns `true`, in order.
-    #[inline]
-    pub fn retain<F: FnMut(&A) -> bool>(&mut self, keep: F) {
-        self.0.retain(keep);
+    /// `keep` is called once for each element, front to back.
+    ///
+    /// When every element is kept the list is left untouched, so it still
+    /// shares its root with any clone.
+    pub fn retain<F: FnMut(&A) -> bool>(&mut self, mut keep: F) {
+        // Not `imbl::Vector::retain`: in `imbl` 7.0.2 it keeps the right
+        // number of elements but the wrong ones on a vector that has had
+        // `pop_front` (found by the 0.29.0 release tests; `im` 15.1.0 was
+        // right). Rebuild from a forward pass instead.
+        let mut values = self.0.iter();
+        let mut first_dropped = 0;
+        loop {
+            match values.next() {
+                None => return,
+                Some(value) if keep(value) => first_dropped += 1,
+                Some(_) => break,
+            }
+        }
+        let mut kept: imbl::Vector<A> = self.0.iter().take(first_dropped).cloned().collect();
+        for value in values {
+            if keep(value) {
+                kept.push_back(value.clone());
+            }
+        }
+        self.0 = kept;
     }
 
     /// Binary search of a list sorted by `compare`, as
