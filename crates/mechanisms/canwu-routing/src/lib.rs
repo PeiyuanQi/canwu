@@ -17,6 +17,22 @@
 //! in an [`EdgeConditionSet`] and are applied by
 //! [`RoutingIndex::plan_route_with_conditions`] without rebuilding the
 //! network.
+//!
+//! A route may start part-way along its first connection: a
+//! [`RoutingRequest::start`] names that connection, which must leave the
+//! origin, and a [`RouteStart::start_bp`] in basis points of the connection
+//! measured from its own `from` node (0 to 9,999; [`CONNECTION_BASIS_POINTS`]
+//! is the far end). The planner prorates the first leg once, from the
+//! connection's full condition-adjusted minutes, rounding up
+//! ([`prorated_leg_duration`]), and records the point on the leg
+//! ([`RouteLeg::start_bp`]); every later leg follows from that leg's arrival.
+//! Only the first leg may carry a start point ([`check_leg_starts`]). A
+//! start at 0 is no start: the request is planned and keyed exactly as one
+//! without `start` (the named connection is neither pinned nor checked), so
+//! the legs, plan digest, and [`RoutingCache`] key are those of a request
+//! without a start. [`point_on_leg`] floors a traveller's progress from the start point,
+//! and [`RoutePlace`] names a place that is either a node or a point on a
+//! connection.
 
 #![allow(clippy::missing_errors_doc)]
 
@@ -322,11 +338,14 @@ impl RoutingConnection {
 
     /// The traversal entered at or after `at`: the availability window, then
     /// the earliest departure outside every closure, then the adjustment in
-    /// force at that departure instant.
+    /// force at that departure instant. A traversal that starts `start_bp`
+    /// basis points along the connection takes the prorated part of the
+    /// adjusted duration ([`prorated_leg_duration`]).
     fn traverse_after(
         &self,
         at: SimTime,
         conditions: Option<&ConnectionConditions>,
+        start_bp: u32,
     ) -> Option<EdgeTraversal> {
         let at = self.available_from.map_or(at, |start| at.max(start));
         if self.available_until.is_some_and(|end| at > end) {
@@ -343,6 +362,11 @@ impl RoutingConnection {
                 ),
                 None => (duration, self.risk_per_mille, self.resource_cost),
             };
+        let duration = if start_bp == 0 {
+            duration
+        } else {
+            prorated_leg_duration(duration, start_bp)?
+        };
         let arrival_at = departure_at.checked_add(duration)?;
         if self.available_until.is_some_and(|end| arrival_at > end) {
             return None;
@@ -779,6 +803,184 @@ pub struct RoutingRequest {
     pub destination: RoutingNodeRef,
     pub departure_at: SimTime,
     pub policy: RoutingPolicy,
+    /// Start the route at a point on one connection instead of at `origin`
+    /// (downstream gap G-133). The connection must leave `origin`; the plan's
+    /// first leg runs on it from [`RouteStart::start_bp`], its minutes
+    /// prorated once by [`prorated_leg_duration`], and the search continues
+    /// from the connection's `to` node at that leg's arrival. Omitted from
+    /// JSON when `None`, so a request without a start keeps its bytes and its
+    /// [`RoutingCache`] key. A start at `start_bp` 0 is no start: it is
+    /// planned and keyed exactly as `None` ([`Self::effective_start`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<RouteStart>,
+}
+
+impl RoutingRequest {
+    /// The start the planner acts on: [`Self::start`] unless its `start_bp`
+    /// is 0, which is the origin node itself and so no start at all.
+    #[must_use]
+    pub fn effective_start(&self) -> Option<&RouteStart> {
+        self.start.as_ref().filter(|start| start.start_bp != 0)
+    }
+}
+
+/// Why a [`RouteStart`] names the wrong connection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvalidRouteStart {
+    /// The network holds no connection with this id.
+    UnknownConnection(RoutingConnectionRef),
+    /// The connection does not leave the request's origin.
+    NotFromOrigin(RoutingConnectionRef),
+}
+
+/// Basis points in one whole connection. A point on a connection is counted
+/// in basis points from the connection's `from` node: 0 is that node and
+/// 10,000 its `to` node.
+pub const CONNECTION_BASIS_POINTS: u32 = 10_000;
+
+/// Where a route starts on its first connection: `start_bp` basis points from
+/// the connection's `from` node, in `0..10_000`.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteStart {
+    pub connection: RoutingConnectionRef,
+    pub start_bp: u32,
+}
+
+/// One point on one connection, `bp` basis points from the connection's own
+/// `from` node ([`CONNECTION_BASIS_POINTS`] is its `to` node).
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionPoint {
+    pub connection: RoutingConnectionRef,
+    pub bp: u32,
+}
+
+/// Where something stands: at a node, or at a point on a connection.
+///
+/// The encoding is untagged: a node encodes as its id string, exactly as a
+/// bare [`RoutingNodeRef`] does, and a point as the object
+/// `{"connection": .., "bp": ..}`. A field that held a node id before
+/// downstream gap G-133 therefore keeps its bytes for every node value.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged)]
+pub enum RoutePlace {
+    Node(RoutingNodeRef),
+    OnConnection(ConnectionPoint),
+}
+
+impl RoutePlace {
+    /// The node, when the place is one.
+    #[must_use]
+    pub fn node(&self) -> Option<&RoutingNodeRef> {
+        match self {
+            Self::Node(node) => Some(node),
+            Self::OnConnection(_) => None,
+        }
+    }
+
+    /// The point on a connection, when the place is one.
+    #[must_use]
+    pub fn on_connection(&self) -> Option<&ConnectionPoint> {
+        match self {
+            Self::Node(_) => None,
+            Self::OnConnection(point) => Some(point),
+        }
+    }
+}
+
+/// Why a leg's start point is refused.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegStartRefusal {
+    /// `start_bp` is exactly [`CONNECTION_BASIS_POINTS`]: the leg would be
+    /// empty.
+    EmptyLeg,
+    /// `start_bp` is above [`CONNECTION_BASIS_POINTS`].
+    OutOfRange,
+    /// A leg other than the plan's first starts mid-connection.
+    NotFirstLeg,
+}
+
+impl LegStartRefusal {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyLeg => "a leg that starts at its connection's far end is empty",
+            Self::OutOfRange => "a leg's start point lies beyond its connection",
+            Self::NotFirstLeg => "only a plan's first leg may start mid-connection",
+        }
+    }
+}
+
+/// Checks one start point: below [`CONNECTION_BASIS_POINTS`].
+pub fn check_start_bp(start_bp: u32) -> Result<(), LegStartRefusal> {
+    match start_bp.cmp(&CONNECTION_BASIS_POINTS) {
+        Ordering::Less => Ok(()),
+        Ordering::Equal => Err(LegStartRefusal::EmptyLeg),
+        Ordering::Greater => Err(LegStartRefusal::OutOfRange),
+    }
+}
+
+/// Checks the start points of a plan's legs: the first leg may start at a
+/// point below [`CONNECTION_BASIS_POINTS`], every later leg at its `from`
+/// node. The first refusal in leg order is returned; a range refusal on the
+/// first leg comes before a later leg's [`LegStartRefusal::NotFirstLeg`].
+pub fn check_leg_starts(legs: &[RouteLeg]) -> Result<(), LegStartRefusal> {
+    let mut legs = legs.iter();
+    if let Some(first) = legs.next() {
+        check_start_bp(first.start_bp)?;
+    }
+    if legs.any(|leg| leg.start_bp != 0) {
+        return Err(LegStartRefusal::NotFirstLeg);
+    }
+    Ok(())
+}
+
+/// The minutes of a leg that starts `start_bp` basis points along a
+/// connection whose whole traversal takes `full`:
+/// `ceil(full × (10,000 − start_bp) / 10,000)`, in exact integer arithmetic.
+/// This is the one proration of a mid-connection start; planning applies it
+/// once, to the connection's full (condition-adjusted) duration. `None` for a
+/// negative `full` or a refused `start_bp` ([`check_start_bp`]).
+#[must_use]
+pub fn prorated_leg_duration(full: SimDuration, start_bp: u32) -> Option<SimDuration> {
+    check_start_bp(start_bp).ok()?;
+    let minutes = u128::try_from(full.as_minutes()).ok()?;
+    let remaining = u128::from(CONNECTION_BASIS_POINTS - start_bp);
+    let prorated = (minutes * remaining).div_ceil(u128::from(CONNECTION_BASIS_POINTS));
+    Some(SimDuration::minutes(i64::try_from(prorated).ok()?))
+}
+
+/// The point reached on a leg that started `start_bp` basis points along its
+/// connection and takes `duration` from its departure, `elapsed` after that
+/// departure: `start_bp + floor((10,000 − start_bp) × elapsed / duration)`,
+/// with `elapsed` clamped to `0..=duration`, so progress rounds down and the
+/// point never passes the connection's `to` node. A leg of no duration is at
+/// its `to` node once it departs. `start_bp` is assumed checked
+/// ([`check_start_bp`]); a larger value is returned unchanged.
+#[must_use]
+pub fn point_on_leg(start_bp: u32, duration: SimDuration, elapsed: SimDuration) -> u32 {
+    if start_bp >= CONNECTION_BASIS_POINTS {
+        return start_bp;
+    }
+    let duration = u128::try_from(duration.as_minutes()).unwrap_or(0);
+    if duration == 0 {
+        return CONNECTION_BASIS_POINTS;
+    }
+    let elapsed = u128::try_from(elapsed.as_minutes())
+        .unwrap_or(0)
+        .min(duration);
+    let remaining = u128::from(CONNECTION_BASIS_POINTS - start_bp);
+    // `remaining * elapsed / duration <= remaining < 10,000`.
+    let progressed = u32::try_from(remaining * elapsed / duration).unwrap_or(0);
+    start_bp + progressed
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_bp(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -789,6 +991,31 @@ pub struct RouteLeg {
     pub mode: TransferMode,
     pub planned_departure_at: SimTime,
     pub planned_arrival_at: SimTime,
+    /// Where on `connection` the leg starts, in basis points from `from`
+    /// (downstream gap G-133). Zero is an ordinary leg from `from` and is
+    /// omitted from JSON, so every plan without a mid-connection start keeps
+    /// its bytes and digest. Only a plan's first leg may start mid-connection
+    /// ([`check_leg_starts`]); its planned times already hold the prorated
+    /// minutes ([`prorated_leg_duration`]), so `from` names the connection's
+    /// node, not where the traveller stands.
+    #[serde(default, skip_serializing_if = "is_zero_bp")]
+    pub start_bp: u32,
+}
+
+impl RouteLeg {
+    /// Where the leg starts: its `from` node, or the point on its connection
+    /// when `start_bp` is positive.
+    #[must_use]
+    pub fn start_place(&self) -> RoutePlace {
+        if self.start_bp == 0 {
+            RoutePlace::Node(self.from.clone())
+        } else {
+            RoutePlace::OnConnection(ConnectionPoint {
+                connection: self.connection.clone(),
+                bp: self.start_bp,
+            })
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -829,6 +1056,11 @@ pub enum RoutingError {
     ExpansionBudgetExceeded,
     RequirementsUnsatisfied,
     ArithmeticOverflow,
+    /// The request's [`RouteStart`] names a connection the network does not
+    /// hold or that does not leave the request's origin.
+    InvalidStart(InvalidRouteStart),
+    /// The request's [`RouteStart::start_bp`] is refused.
+    StartRefused(LegStartRefusal),
 }
 
 impl fmt::Display for RoutingError {
@@ -860,6 +1092,19 @@ impl fmt::Display for RoutingError {
                 formatter.write_str("routing requirements are not satisfied")
             }
             Self::ArithmeticOverflow => formatter.write_str("routing arithmetic overflowed"),
+            Self::InvalidStart(InvalidRouteStart::UnknownConnection(connection)) => write!(
+                formatter,
+                "invalid route start: connection {} is not in the network",
+                connection.0
+            ),
+            Self::InvalidStart(InvalidRouteStart::NotFromOrigin(connection)) => write!(
+                formatter,
+                "invalid route start: connection {} does not leave the request origin",
+                connection.0
+            ),
+            Self::StartRefused(refusal) => {
+                write!(formatter, "route start refused: {}", refusal.as_str())
+            }
         }
     }
 }
@@ -958,9 +1203,19 @@ impl Topology {
     }
 
     fn has_connection(&self, network: &RoutingNetwork, id: &RoutingConnectionRef) -> bool {
+        self.connection_position(network, id).is_some()
+    }
+
+    /// The stored position of the connection with id `id`.
+    fn connection_position(
+        &self,
+        network: &RoutingNetwork,
+        id: &RoutingConnectionRef,
+    ) -> Option<usize> {
         self.connections_by_id
             .binary_search_by(|position| network.connections[*position].id.cmp(id))
-            .is_ok()
+            .ok()
+            .map(|index| self.connections_by_id[index])
     }
 
     fn outgoing(&self, rank: usize) -> &[usize] {
@@ -1229,6 +1484,9 @@ struct Step {
     connection_rank: usize,
     departure_at: SimTime,
     arrival_at: SimTime,
+    /// Positive only on a route's first step when the request starts
+    /// mid-connection; every route of one search shares that step.
+    start_bp: u32,
     depth: usize,
     parent: Path,
 }
@@ -1387,18 +1645,69 @@ impl Search<'_> {
         if valid_until.is_some_and(|until| request.departure_at > until) {
             return Err(RoutingError::SearchHorizonExceeded);
         }
+        let (origin, start) = match request.effective_start() {
+            None => (origin, Label::start(request.departure_at)),
+            Some(start) => self.start_on_connection(request, start)?,
+        };
         if origin == destination {
-            return Ok(Label::start(request.departure_at));
+            return Ok(start);
         }
         match request.policy.algorithm {
-            RoutingAlgorithm::FifoDijkstraV1 => self.solve_dijkstra(request, origin, destination),
+            RoutingAlgorithm::FifoDijkstraV1 => {
+                self.solve_dijkstra(request, origin, start, destination)
+            }
             RoutingAlgorithm::BoundedLabelCorrectingV1 => {
-                self.solve_label_correcting(request, origin, destination)
+                self.solve_label_correcting(request, origin, start, destination)
             }
         }
     }
 
+    /// The route's first leg when the request starts mid-connection: the
+    /// named connection, which must leave the origin, entered at or after the
+    /// requested departure from `start_bp`, under the same policy limits as
+    /// any leg. Returns the connection's `to` node and the one-leg label the
+    /// search continues from.
+    fn start_on_connection(
+        &self,
+        request: &RoutingRequest,
+        start: &RouteStart,
+    ) -> Result<(usize, Label), RoutingError> {
+        check_start_bp(start.start_bp).map_err(RoutingError::StartRefused)?;
+        let connection = self
+            .topology
+            .connection_position(self.network, &start.connection)
+            .ok_or_else(|| {
+                RoutingError::InvalidStart(InvalidRouteStart::UnknownConnection(
+                    start.connection.clone(),
+                ))
+            })?;
+        if self.network.connections[connection].from != request.origin {
+            return Err(RoutingError::InvalidStart(
+                InvalidRouteStart::NotFromOrigin(start.connection.clone()),
+            ));
+        }
+        let label = self
+            .extend_from(
+                &Label::start(request.departure_at),
+                connection,
+                &request.policy,
+                start.start_bp,
+            )
+            .ok_or(RoutingError::NoKnownRoute)?;
+        Ok((self.topology.targets[connection], label))
+    }
+
     fn extend(&self, label: &Label, connection: usize, policy: &RoutingPolicy) -> Option<Label> {
+        self.extend_from(label, connection, policy, 0)
+    }
+
+    fn extend_from(
+        &self,
+        label: &Label,
+        connection: usize,
+        policy: &RoutingPolicy,
+        start_bp: u32,
+    ) -> Option<Label> {
         let edge = &self.network.connections[connection];
         if !policy.allows(edge.mode) || label.transfers >= policy.max_transfers {
             return None;
@@ -1406,7 +1715,7 @@ impl Search<'_> {
         let conditions = self
             .conditions
             .and_then(|conditions| conditions.for_connection(&edge.id));
-        let traversal = edge.traverse_after(label.arrival_at, conditions)?;
+        let traversal = edge.traverse_after(label.arrival_at, conditions, start_bp)?;
         let risk_per_mille = label
             .risk_per_mille
             .checked_add(u64::from(traversal.risk_per_mille))?;
@@ -1429,6 +1738,7 @@ impl Search<'_> {
                 connection_rank: self.topology.connection_ranks[connection],
                 departure_at: traversal.departure_at,
                 arrival_at: traversal.arrival_at,
+                start_bp,
                 depth: transfers,
                 parent: label.path.clone(),
             })),
@@ -1439,10 +1749,10 @@ impl Search<'_> {
         &self,
         request: &RoutingRequest,
         origin: usize,
+        start: Label,
         destination: usize,
     ) -> Result<Label, RoutingError> {
         let mut labels = vec![None::<Label>; self.topology.node_order.len()];
-        let start = Label::start(request.departure_at);
         labels[origin] = Some(start.clone());
         let mut queue = BinaryHeap::from([QueueEntry {
             node: origin,
@@ -1494,9 +1804,10 @@ impl Search<'_> {
         &self,
         request: &RoutingRequest,
         origin: usize,
+        start: Label,
         destination: usize,
     ) -> Result<Label, RoutingError> {
-        let mut queue = VecDeque::from([(origin, Label::start(request.departure_at))]);
+        let mut queue = VecDeque::from([(origin, start)]);
         let mut best: Option<Label> = None;
         let mut expanded = 0;
         while let Some((node, current)) = queue.pop_front() {
@@ -1534,6 +1845,7 @@ impl Search<'_> {
                 mode: connection.mode,
                 planned_departure_at: current.departure_at,
                 planned_arrival_at: current.arrival_at,
+                start_bp: current.start_bp,
             });
             step = current.parent.as_deref();
         }
@@ -1654,6 +1966,14 @@ fn cache_key(
     edge_conditions_digest: Option<&str>,
     request: &RoutingRequest,
 ) -> String {
+    // A start at 0 is no start, and keys as a request without one.
+    if request.start.is_some() && request.effective_start().is_none() {
+        let request = RoutingRequest {
+            start: None,
+            ..request.clone()
+        };
+        return canonical_digest(&(planning_snapshot_digest, edge_conditions_digest, &request));
+    }
     canonical_digest(&(planning_snapshot_digest, edge_conditions_digest, request))
 }
 
@@ -1723,6 +2043,7 @@ mod tests {
                 destination: RoutingNodeRef::new("c"),
                 departure_at: SimTime::EPOCH,
                 policy: RoutingPolicy::default(),
+                start: None,
             },
         )
         .unwrap();
@@ -1757,6 +2078,7 @@ mod tests {
                 destination: RoutingNodeRef::new("c"),
                 departure_at: SimTime::from_minutes(10),
                 policy: RoutingPolicy::default(),
+                start: None,
             },
         )
         .unwrap();
@@ -1790,6 +2112,7 @@ mod tests {
                 destination: RoutingNodeRef::new("c"),
                 departure_at: SimTime::from_minutes(10),
                 policy,
+                start: None,
             },
         )
         .unwrap();
@@ -1831,6 +2154,7 @@ mod tests {
                 destination: RoutingNodeRef::new("d"),
                 departure_at: SimTime::EPOCH,
                 policy,
+                start: None,
             },
         )
         .unwrap();
@@ -1846,6 +2170,7 @@ mod tests {
             destination: RoutingNodeRef::new("c"),
             departure_at: SimTime::EPOCH,
             policy: RoutingPolicy::default(),
+            start: None,
         };
         let first = RoutingCache::key(&snapshot, &request);
         let mut changed = request.clone();

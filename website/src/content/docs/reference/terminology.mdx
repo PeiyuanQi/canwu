@@ -252,6 +252,7 @@ sidebar:
 
 ## 角色、知识与决策
 
+
 | 中文规范写法 | English | 代码或 API | 含义与使用位置 |
 | --- | --- | --- | --- |
 | [角色](/developer/reading-state/) | actor | `PersonId` | 其知识和权限会约束视图或行动的人物或世界内主体。 |
@@ -291,13 +292,16 @@ sidebar:
 | [扣押交接](/tutorials/routing-transport/) | seizure handoff | `HandoffKind::Seizure` | 行程之外的主体夺取保管权时形成的交接，记录夺取方身份。终态扣押以失败路段同时作为起止路段，保管权离开行程，此后运输执行只能由其所有者关闭。背后的事件和权限仍属于应用系统；其余交接均为计划交接。 |
 | [运力池](/tutorials/routing-transport/) | capacity pool | `TransportCapacityPoolV1` | 由一个持有人提供、在时间窗口内可以互换的运输能力数量，例如渡船班次或驿马。已确认和已消耗的预订占用它；每次变化都会推进其修订号，便于分配证据引用。 |
 | [预订分配](/tutorials/routing-transport/) | booking allocation | `allocate_capacity_bookings`, `CapacityBookingAllocationEvidenceV1` | 针对某一运力池修订、结果与输入顺序无关的纯函数分配：按优先级、窗口开始时间、平局决胜键、准入序号和预订标识依次处理请求，每项预订要么全额确认，要么记录原因后失败。它从不抢占已确认的运力。 |
-| [路段滞留](/architecture/routing-movement/#路段计时) | leg hold | `MovementOperation::DelayLeg`、`MovementLegHoldV1`、`MovementOrderRecordV1::hold` | 对当前路段的滞留：由移动命令的所有者或操作者用 `DelayLeg` 设置，或由引用当前版本证据的事故设置，把尚未出发路段的出发、或已出发路段的到达，推迟到一个不早于被取代的排定时刻的绝对时刻，不产生行程修订。之后的滞留可以延长、缩短或解除它，只保留最新的一次；到期结算之前，只有所有者和操作者能看到它。不要单用“延误”，它在正文中泛指任何迟到。 |
-| [排定时刻](/architecture/routing-movement/#路段计时) | scheduled due | `MovementLegHoldV1::scheduled_at` | 滞留所取代、且滞留不会早于它结束的到期时刻：已出发路段的实际出发时间加计划时长，或路段首次被滞留时待处理的出发时刻。解除滞留就是把 `until` 设回这个时刻。 |
+| [路段滞留](/architecture/routing-movement/#路段计时) | leg hold | `MovementOperation::DelayLeg`、`MovementLegHoldV1`、`MovementLegHoldV1::held_due`、`MovementOrderRecordV1::hold` | 对当前路段的滞留：由移动命令的所有者或操作者用 `DelayLeg` 设置，或由引用当前版本证据的事故设置，不产生行程修订。路段尚未出发时，它把出发推迟到一个不早于被取代的排定时刻的绝对时刻。路段在途时，它让路段停在当前位置，直到一个不早于结算边界的绝对时刻（可以早于被取代的排定时刻）；之后路段再走完剩下的计划分钟数，所以到达推迟的时间等于停留的时间（自 0.29.0 起；此前是把到达改到这个时刻，而且这个时刻不能早于被取代的排定时刻）。之后的滞留可以延长、缩短或解除它，只保留最新的一次；到期结算之前，只有所有者和操作者能看到它。不要单用“延误”，它在正文中泛指任何迟到。 |
+| [排定时刻](/architecture/routing-movement/#路段计时) | scheduled due | `MovementLegHoldV1::scheduled_at` | 滞留所取代的到期时刻：已出发路段的实际出发时间加计划时长，或路段首次被滞留时待处理的出发时刻。尚未出发路段的滞留不会早于它结束，解除这种滞留就是把 `until` 设回这个时刻。在途路段的滞留可以早于它结束；这种滞留定下的到达时刻是 `held_due()`，即排定时刻加上停留的时间，解除它则是把 `until` 设为当前时刻。 |
 | [行程顺延量](/architecture/routing-movement/#路段计时) | schedule shift | `MovementOrderRecordV1::schedule_shift`、`MovementReportDetailV1::schedule_shift`、`DelayLeg::retime_later_legs` | 生效行程中尚未出发的各路段因重新排时的滞留（`retime_later_legs`）而落后于计划时间的量；它顺延这些路段的计划出发和预订窗口，只在重新排时的滞留结束时增长，改道会把它清零。 |
 | [预订撤销](/architecture/routing-movement/#运力池) | booking revocation | `MovementOperation::RevokeBooking`、`CapacityBookingStatus::Revoked`、`CapacityBooking::revocation` | 运力池保管人（或应用事故）撤回一项已确认的预订，记下时间和原因；运力回到运力池，预订未被先行替换时，路段出发时失败。 |
 | [预订替换](/architecture/routing-movement/#运力池) | booking replacement | `MovementBookingRequestV1::replaces` | 同一路段的一项新预订取代一项更早的预订，只能替换一次；待处理或已确认的原预订被取消或释放，原预订随即离开运输执行。 |
 | [在持预订](/architecture/routing-movement/#运力池) | kept booking | `MovementLimitsV1::bookings_per_execution`、`bookings_per_runtime` | 运输执行因其仍与某个路段有关而继续保留的预订：已申请或已确认的、正在途中的路段消耗掉的，或尚未出发的路段已失去且尚未替换的。只有在持预订计入预订上限。 |
 | [已了结预订](/architecture/routing-movement/#运力池) | closed booking | — | 不再与任何路段有关的预订：已释放、已取消或已被替换的，被已到达或已失败的路段消耗掉的，或所属路段已失败、已被取代或所属运输执行已关闭而失去的。它在了结它的那一步离开运输执行，其绑定也离开运行时；已消耗的运力仍由运力池计入。 |
+| [起始点](/architecture/routing-movement/#从连接中途出发) | start point | `RouteLeg::start_bp`、`RouteStart`、`RoutingRequest::start`、`prorated_leg_duration`、`CONNECTION_BASIS_POINTS` | 计划的第一个路段在它的连接上从哪里出发，以基点（万分之一）计，从该连接自己的 `from` 节点量起（1 到 9,999；0 就是这个节点，编码时省略，写在请求里等于没有起始点；10,000 是 `to` 节点）。只有第一个路段可以带起始点。路由器按连接经连接条件调整后的全程分钟数，把这一段的时长按比例折算一次，向上取整。移动从行程安装起在这个点等待，直到该路段出发；在该路段到达之前，运输执行的端点和移动报告都记为这个点，不会记为两端的任何一个节点。不要写成“起点”，起点指出发的节点。 |
+| [路线位置](/architecture/routing-movement/#从连接中途出发) | route place | `RoutePlace`、`ConnectionPoint`、`RouteLeg::start_place`、`TransportExecution::current_endpoint` | 路由网络上的一处所在：一个节点，或某条连接上的一点，后者由连接和按该连接自身方向计的基点给出。节点编码为它的 ID 字符串，连接上的点编码为 `{"connection": …, "bp": …}`。运输执行的端点，以及移动报告的 `origin`、`last_known_endpoint` 和各路段的 `from`，都是这个类型。 |
+| [当前位置](/architecture/routing-movement/#从连接中途出发) | present point | `MovementState::present_place`、`point_on_leg`、`MovementLegHoldV1::frozen_bp`、`MovementOrderRecordV1::stopped_bp` | 移动在某一时刻所处的路线位置：当前路段出发之前，是运输执行的端点；出发之后，是该路段已走到的点：按已走分钟数占计划时长的比例计算，向下取整，到达之前最多到离远端节点还差一个基点处；从滞留结算到它的 `until` 为止，是滞留让路段停下的点（路段已经走到节点之后才结算的滞留，停在远端节点）；路段失败后，是它当时已经走到的点。改道从这个点出发：移动位于连接中途时，必须在同一条连接上取同一个点，或在反向连接上取 10,000 减去它；在途的路段要在同一时刻先失败、再改道。路段失败之后，替换行程也可以从节点出发；曾经位于连接上的移动随即位于替换行程出发的那个节点。 |
 | [投影](/developer/reading-state/) | projection | — | 不暴露权威领域状态而生成的角色范围物化表示。 |
 | [权限](/developer/integration/) | authority | `CommandAuthority` | 发出命令或执行动作的已验证权利；`authoritative state` 应译为“权威状态”。 |
 | [签发者](/developer/integration/) | issuer | `Issuer` | 命令声明的来源身份；权限验证决定该身份是否可以行动。 |

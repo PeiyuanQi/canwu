@@ -405,6 +405,7 @@ fn gap_g25_correspondence_delegated_carrier() {
             destination,
             departure_at: operation.intent.accepted_at,
             policy: operation.intent.routing_policy.clone(),
+            start: None,
         },
     )
     .unwrap();

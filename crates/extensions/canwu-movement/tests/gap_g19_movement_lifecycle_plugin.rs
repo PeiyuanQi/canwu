@@ -159,6 +159,7 @@ fn plan(stops: &[&str], start: i64) -> RoutePlan {
             mode: TransferMode::Foot,
             planned_departure_at: t(start + index * 10),
             planned_arrival_at: t(start + index * 10 + 10),
+            start_bp: 0,
         })
         .collect::<Vec<_>>();
     let arrival = legs.last().unwrap().planned_arrival_at;

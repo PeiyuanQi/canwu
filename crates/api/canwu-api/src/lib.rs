@@ -30,13 +30,14 @@ pub use canwu_knowledge::{
     MAX_KNOWLEDGE_PAGE_SIZE,
 };
 pub use canwu_routing::{
-    DepartureSlot, DurationSample, EdgeConditionEffect, EdgeConditionOverlay, EdgeConditionRef,
-    EdgeConditionSet, MAX_CONDITION_PER_MILLE, MAX_EDGE_CONDITIONS,
-    MAX_EDGE_CONDITIONS_PER_CONNECTION, MAX_RECURRING_OFFSETS, PlanningSnapshot,
-    ROUTING_ALGORITHM_VERSION, RouteCost, RouteLeg, RoutePlan, RoutingAlgorithm, RoutingCache,
-    RoutingConnection, RoutingConnectionRef, RoutingEndpoint, RoutingEndpointKind, RoutingError,
-    RoutingIndex, RoutingNetwork, RoutingNodeRef, RoutingPolicy, RoutingRequest, TransferMode,
-    TraversalModel, plan_route,
+    CONNECTION_BASIS_POINTS, ConnectionPoint, DepartureSlot, DurationSample, EdgeConditionEffect,
+    EdgeConditionOverlay, EdgeConditionRef, EdgeConditionSet, InvalidRouteStart, LegStartRefusal,
+    MAX_CONDITION_PER_MILLE, MAX_EDGE_CONDITIONS, MAX_EDGE_CONDITIONS_PER_CONNECTION,
+    MAX_RECURRING_OFFSETS, PlanningSnapshot, ROUTING_ALGORITHM_VERSION, RouteCost, RouteLeg,
+    RoutePlace, RoutePlan, RouteStart, RoutingAlgorithm, RoutingCache, RoutingConnection,
+    RoutingConnectionRef, RoutingEndpoint, RoutingEndpointKind, RoutingError, RoutingIndex,
+    RoutingNetwork, RoutingNodeRef, RoutingPolicy, RoutingRequest, TransferMode, TraversalModel,
+    check_leg_starts, check_start_bp, plan_route, point_on_leg, prorated_leg_duration,
 };
 use canwu_sim::Simulation;
 pub use canwu_sim::{

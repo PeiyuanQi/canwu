@@ -175,6 +175,7 @@ let route_plan = plan_route(
         destination: address.destination.clone(),
         departure_at: context.at,
         policy: admitted.request.routing_policy.clone(),
+        start: None,
     },
 )
 .map_err(|error| invalid_record(error.to_string()))?;

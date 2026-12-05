@@ -71,10 +71,13 @@ let request = RoutingRequest {
             .collect(),
         ..RoutingPolicy::default()
     },
+    start: None,
 };
 
 let plan = plan_route(&planning_snapshot, &request)?;
 ```
+
+`start: None` plans from the origin node. A traveller who is already part-way along a road sets `start` to a `RouteStart` instead: a connection that leaves `origin`, and a start point along it in basis points (ten-thousandths of the connection). The router then prorates the first leg. Until that leg arrives, the execution's endpoint and the movement reports name that point, never either end of the road. See [Starting mid-connection](/en/architecture/routing-movement/#starting-mid-connection).
 
 A `PlanningSnapshot` is the network as one observer knows it at one moment. It records the `observer`, `observed_at`, `knowledge_cut`, `topology_version`, an optional `timetable_version`, and an optional `valid_until` expiry. Someone with a current railway timetable and someone who has only heard a courier rumor get different plans, and both plans are valid for what they knew. Two helpers build snapshots:
 

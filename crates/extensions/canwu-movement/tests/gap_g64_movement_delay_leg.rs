@@ -1,10 +1,12 @@
 //! Public-API fixture for downstream gap G-64 and engine finding E-44 of the
 //! `canwu-movement` lifecycle plugin.
 //!
-//! G-64: `DelayLeg` holds a departed leg by replacing its arrival due. A hold
-//! is set by the owner, shortened by the operator, set again by an incident,
-//! and lifted; a hold that would end before the boundary or before the
-//! arrival scheduled at departure, or that names a leg that is not the
+//! G-64: `DelayLeg` holds a departed leg by replacing its arrival due. Since
+//! 0.29.0 a hold under way stops the leg where it stands until the hold ends
+//! and the leg then walks the rest at its planned pace, so it arrives at the
+//! hold's end plus the minutes it had left. A hold is set by the owner,
+//! shortened by the operator, set again by an incident, and lifted; a hold
+//! that would end before the boundary, or that names a leg that is not the
 //! current one, is a recorded rejection and never fails the boundary. The owner and
 //! operator see each hold in their reports; a delayed remote observer learns
 //! of it only from the arrival time. A later leg whose booking expires while
@@ -240,6 +242,7 @@ fn plan(stops: &[&str], start: i64, minutes: i64) -> RoutePlan {
             mode: TransferMode::Foot,
             planned_departure_at: t(start + index * minutes),
             planned_arrival_at: t(start + (index + 1) * minutes),
+            start_bp: 0,
         })
         .collect::<Vec<_>>();
     let arrival = legs.last().unwrap().planned_arrival_at;
@@ -572,16 +575,16 @@ fn gap_g64_movement_delay_leg() {
     assert_eq!(host.arrival_due(1), t(20));
 
     // Refusals are recorded and leave the boundary standing: a hold ending
-    // before the boundary or before the scheduled arrival, a leg that is not
-    // the departed one, an unbounded reason, and a person without a grant.
+    // before the boundary, a leg that is not the departed one, an unbounded
+    // reason, and a person without a grant. (A hold of a leg under way may
+    // end before its scheduled arrival: the leg stops where it stands and
+    // walks on when the hold ends, so it is never earlier.)
     host.accept(1, "past", delay(1, 1, 11, "ford in flood"));
-    host.accept(1, "faster", delay(1, 1, 15, "ford in flood"));
     host.accept(1, "next-leg", delay(1, 2, 40, "ford in flood"));
     host.accept(1, "long-reason", delay(1, 1, 40, &"x".repeat(257)));
     host.accept(4, "intrude", delay(1, 1, 40, "ford in flood"));
     for (person, key, code) in [
         (1, "past", MovementErrorCode::InvalidOperation),
-        (1, "faster", MovementErrorCode::InvalidOperation),
         (1, "next-leg", MovementErrorCode::InvalidState),
         (1, "long-reason", MovementErrorCode::InvalidOperation),
         (4, "intrude", MovementErrorCode::Unauthorized),
@@ -591,11 +594,14 @@ fn gap_g64_movement_delay_leg() {
     assert_eq!(host.arrival_due(1), t(20));
     assert_eq!(host.hold(1), None);
 
-    // The owner holds the first leg until 40 and the second until 60.
+    // The owner holds the first movement until 40 and the second until 60.
+    // Each leg is two minutes along at 12, so it stops there, 2,000 basis
+    // points along its road, and walks its last eight minutes when the hold
+    // ends: the first arrives at 48, the second at 68.
     host.accept(1, "hold-1", delay(1, 1, 40, "ford in flood"));
     host.accept(1, "hold-2", delay(2, 1, 60, "escort delayed"));
     host.accept(1, "hold-3", delay(3, 1, 50, "axle broken"));
-    assert_eq!(host.arrival_due(1), t(40));
+    assert_eq!(host.arrival_due(1), t(48));
     assert_eq!(
         host.hold(1),
         Some(MovementLegHoldV1 {
@@ -606,6 +612,8 @@ fn gap_g64_movement_delay_leg() {
             reason: "ford in flood".to_owned(),
             held_at: t(12),
             retime_later_legs: false,
+            frozen_bp: Some(2_000),
+            remaining: Some(SimDuration::minutes(8)),
         })
     );
 
@@ -672,15 +680,22 @@ fn gap_g64_movement_delay_leg() {
     );
     applied(&host.outcome(1, "reroute-3"));
 
-    // The operator shortens the first hold; only the latest hold is kept.
+    // The operator shortens the first hold; only the latest hold is kept,
+    // and it keeps the point the leg stopped at.
     host.run_until(14);
     host.accept(2, "shorten", delay(1, 1, 30, "ford falling"));
     applied(&host.outcome(2, "shorten"));
     let hold = host.hold(1).unwrap();
     assert_eq!(
-        (hold.until, hold.reason.as_str(), hold.held_at),
-        (t(30), "ford falling", t(14))
+        (
+            hold.until,
+            hold.reason.as_str(),
+            hold.held_at,
+            hold.frozen_bp
+        ),
+        (t(30), "ford falling", t(14), Some(2_000))
     );
+    assert_eq!(host.arrival_due(1), t(38));
 
     // An incident may hold a leg only on the current version of its
     // evidence: once the incident record is revised, its first version is
@@ -700,24 +715,24 @@ fn gap_g64_movement_delay_leg() {
         Some(MovementErrorCode::Evidence)
     );
     applied(&incident_outcome(&host.canwu, "bridge"));
-    assert_eq!(host.arrival_due(1), t(36));
+    assert_eq!(host.arrival_due(1), t(44));
 
-    // The owner lifts the hold: the leg arrives as scheduled at departure.
+    // The owner lifts the hold at 18: the leg walks on at once and arrives
+    // eight minutes later, at 26, six minutes behind its scheduled arrival.
     host.run_until(18);
-    host.accept(1, "lift", delay(1, 1, 20, "ford open"));
+    host.accept(1, "lift", delay(1, 1, 18, "ford open"));
     applied(&host.outcome(1, "lift"));
-    assert_eq!(host.arrival_due(1), t(20));
+    assert_eq!(host.arrival_due(1), t(26));
 
-    // Once a hold has run past the scheduled arrival, a hold ending between
-    // the scheduled arrival and now would schedule due work in the past: it
-    // is a recorded rejection, not a failed boundary.
+    // A hold ending before now would schedule due work in the past: it is a
+    // recorded rejection, not a failed boundary.
     host.run_until(30);
     host.accept(1, "behind-now", delay(2, 1, 25, "escort delayed"));
     assert_eq!(
         rejected(&host.outcome(1, "behind-now")),
         Some(MovementErrorCode::InvalidOperation)
     );
-    assert_eq!(host.arrival_due(2), t(60));
+    assert_eq!(host.arrival_due(2), t(68));
 
     // The second hold is still pending when the run is saved.
     let mut restored =
@@ -729,10 +744,11 @@ fn gap_g64_movement_delay_leg() {
         .unwrap();
     assert_eq!(movement_state(&restored).unwrap().unwrap().1, host.state());
     assert_eq!(restored.checkpoint_hash(), host.canwu.checkpoint_hash());
-    assert_eq!(host.arrival_due(2), t(60));
+    assert_eq!(host.arrival_due(2), t(68));
 
-    // The lifted movement ran to plan; the earlier holds' due packets were
-    // withdrawn when each hold replaced them.
+    // The lifted movement arrived at 26 and its next leg left then; the
+    // earlier holds' due packets were withdrawn when each hold replaced
+    // them.
     let state = host.state();
     let one = &state.executions[&TransportExecutionId(1)];
     assert_eq!(one.state, TransportExecutionState::Settled);
@@ -741,7 +757,7 @@ fn gap_g64_movement_delay_leg() {
             .iter()
             .map(|leg| (leg.actual_departure_at, leg.actual_arrival_at))
             .collect::<Vec<_>>(),
-        vec![(Some(t(10)), Some(t(20))), (Some(t(20)), Some(t(30)))]
+        vec![(Some(t(10)), Some(t(26))), (Some(t(26)), Some(t(36)))]
     );
     // The rerouted movement left at 15 and settled at 25.
     let three = &state.executions[&TransportExecutionId(3)];
@@ -754,14 +770,14 @@ fn gap_g64_movement_delay_leg() {
         (Some(t(15)), Some(t(25)))
     );
 
-    // The held movement arrived at 60, after its next leg's booking window
+    // The held movement arrived at 68, after its next leg's booking window
     // closed, so the next leg failed through the recorded leg failure.
-    host.run_until(65);
+    host.run_until(70);
     let state = host.state();
     let two = &state.executions[&TransportExecutionId(2)];
-    assert_eq!(two.legs[0].actual_arrival_at, Some(t(60)));
+    assert_eq!(two.legs[0].actual_arrival_at, Some(t(68)));
     assert_eq!(two.legs[1].status, LegExecutionStatus::Failed);
-    assert_eq!(two.legs[1].failed_at, Some(t(60)));
+    assert_eq!(two.legs[1].failed_at, Some(t(68)));
     assert_eq!(
         two.legs[1].failure_reason.as_deref(),
         Some("capacity_unavailable")
@@ -773,9 +789,9 @@ fn gap_g64_movement_delay_leg() {
 
     // The owner and operator saw every hold when it was set, and none after
     // the leg arrived.
-    host.run_until(95);
+    host.run_until(100);
     restored
-        .advance_canonical(t(95).checked_sub(restored.time()).unwrap())
+        .advance_canonical(t(100).checked_sub(restored.time()).unwrap())
         .unwrap();
     assert_eq!(restored.checkpoint_hash(), host.canwu.checkpoint_hash());
     for person in [1, 2] {
@@ -786,13 +802,13 @@ fn gap_g64_movement_delay_leg() {
                 (t(12), t(40), t(20)),
                 (t(14), t(30), t(20)),
                 (t(16), t(36), t(20)),
-                (t(18), t(20), t(20)),
+                (t(18), t(18), t(20)),
             ]
         );
         let last = one.last().unwrap();
         assert_eq!(
             (last.phase, last.observed_as_of),
-            (MovementPhaseV1::Settled, t(30))
+            (MovementPhaseV1::Settled, t(36))
         );
         assert_eq!(last.detail.as_ref().unwrap().hold, None);
         let two = reports(&host.canwu, person, 2);
@@ -804,7 +820,7 @@ fn gap_g64_movement_delay_leg() {
     // second hold's time at 42 while the leg was still held: its reports
     // change only when a leg departs, arrives, or fails, and the held leg's
     // late arrival is how it learns of the hold.
-    for (execution, times) in [(1, vec![0, 10, 20, 30]), (2, vec![0, 10, 60])] {
+    for (execution, times) in [(1, vec![0, 10, 26, 36]), (2, vec![0, 10, 68])] {
         let remote = reports(&host.canwu, 3, execution);
         assert!(remote.iter().all(|report| report.detail.is_none()));
         assert_eq!(
@@ -817,7 +833,7 @@ fn gap_g64_movement_delay_leg() {
     }
     let remote = reports(&host.canwu, 3, 2);
     let last = remote.last().unwrap();
-    assert_eq!(last.legs[0].arrived_at, Some(t(60)));
+    assert_eq!(last.legs[0].arrived_at, Some(t(68)));
     assert_eq!(last.phase, MovementPhaseV1::Interrupted);
 
     // Exact replay reproduces every hold and refusal.
@@ -940,16 +956,17 @@ fn e44_incident_evidence_is_current_alike_in_sealed_and_unsealed_runs() {
     );
     assert_eq!(sealed.checkpoint_hash(), unsealed.checkpoint_hash());
 
-    // The held leg arrives at 150 in both runs, and exact replay of the
-    // sealed run equals both.
+    // The leg, held at 3 with 98 of its 100 minutes left, walks on at 150
+    // and arrives at 248 in both runs, and exact replay of the sealed run
+    // equals both.
     unsealed
-        .advance_canonical(SimDuration::minutes(150))
+        .advance_canonical(SimDuration::minutes(250))
         .unwrap();
-    sealed.advance_canonical(SimDuration::minutes(150)).unwrap();
+    sealed.advance_canonical(SimDuration::minutes(250)).unwrap();
     let state = movement_state(&unsealed).unwrap().unwrap().1;
     assert_eq!(
         state.executions[&TransportExecutionId(1)].legs[0].actual_arrival_at,
-        Some(t(150))
+        Some(t(248))
     );
     assert_eq!(movement_state(&sealed).unwrap().unwrap().1, state);
     assert_eq!(sealed.checkpoint_hash(), unsealed.checkpoint_hash());
