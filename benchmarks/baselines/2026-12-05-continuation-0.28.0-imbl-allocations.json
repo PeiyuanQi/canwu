@@ -1,0 +1,417 @@
+{
+  "benchmark": "canwu-continuation-checkpoint",
+  "engine_version": "0.28.0",
+  "environment": {
+    "arch": "x86_64",
+    "cargo_features": [
+      "allocation-counting"
+    ],
+    "logical_cpus": 16,
+    "os": "windows",
+    "profile": "release",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)"
+  },
+  "machine": "local-windows-x86_64",
+  "method": {
+    "churned_records_per_day": 140,
+    "continuation": "continuation_checkpoint and to_json of the unsealed run, and CompactedCanwu::from_continuation_checkpoint_json_verified of it",
+    "days_per_month": 30,
+    "full_save": "checkpoint_journal_json of the unsealed run, and Canwu::from_checkpoint_journal_json_with_plugins of it",
+    "heap": "allocation build only: net bytes held by a run built alone to the last month, unsealed or sealing every month",
+    "host_commands_per_day": 8,
+    "monthly_seals": "with --seal-months: a compact run that seals every month; seal_evidence time, the time to drop its segment, and the segment's evidence-index entries",
+    "part_bytes": "the JSON length of each part of the continuation checkpoint",
+    "samples": 1
+  },
+  "metric_mode": "allocations",
+  "recorded_on": "2026-12-05",
+  "schema_version": 1,
+  "series": [
+    {
+      "heap_bytes_sealed_monthly": 2938214,
+      "heap_bytes_unsealed": 141064604,
+      "keyed_draws_per_packet": 0,
+      "months": [
+        {
+          "continuation": {
+            "bytes": 279749,
+            "non_state_bytes": 216343,
+            "part_bytes": {
+              "boundary_ledger": 145,
+              "current_record_versions": 30275,
+              "ingress_provenance": 4304,
+              "journal_frontiers": 3374,
+              "keyed_draw_ledger": 2,
+              "known_record_versions": 2,
+              "pending_ingress": 132,
+              "pinned": 15390,
+              "pinned_ingress": 9410,
+              "request_index": 124919,
+              "state": 63406,
+              "time_index": 3721,
+              "unadmitted": 33288
+            },
+            "restore_allocation_operations": 53567,
+            "restore_net_bytes": 821669,
+            "restore_ns_median": 6663200,
+            "write_ns_median": 1814900
+          },
+          "full_save": {
+            "bytes": 10687630,
+            "restore_ns_median": 117078100,
+            "write_ns_median": 18376500
+          },
+          "month": 1
+        },
+        {
+          "continuation": {
+            "bytes": 309486,
+            "non_state_bytes": 234125,
+            "part_bytes": {
+              "boundary_ledger": 293,
+              "current_record_versions": 30275,
+              "ingress_provenance": 4686,
+              "journal_frontiers": 4934,
+              "keyed_draw_ledger": 2,
+              "known_record_versions": 2,
+              "pending_ingress": 178,
+              "pinned": 21286,
+              "pinned_ingress": 12133,
+              "request_index": 130806,
+              "state": 75361,
+              "time_index": 7441,
+              "unadmitted": 33431
+            },
+            "restore_allocation_operations": 57506,
+            "restore_net_bytes": 908160,
+            "restore_ns_median": 7248000,
+            "write_ns_median": 2356900
+          },
+          "full_save": {
+            "bytes": 21250745,
+            "restore_ns_median": 262818700,
+            "write_ns_median": 33601900
+          },
+          "month": 2
+        },
+        {
+          "continuation": {
+            "bytes": 351659,
+            "non_state_bytes": 252038,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5035,
+              "journal_frontiers": 6166,
+              "keyed_draw_ledger": 2,
+              "known_record_versions": 2,
+              "pending_ingress": 247,
+              "pinned": 25519,
+              "pinned_ingress": 15010,
+              "request_index": 134166,
+              "state": 99621,
+              "time_index": 15246,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 63224,
+            "restore_net_bytes": 1047615,
+            "restore_ns_median": 8118100,
+            "write_ns_median": 3618600
+          },
+          "full_save": {
+            "bytes": 42425208,
+            "restore_ns_median": 533786900,
+            "write_ns_median": 74719000
+          },
+          "month": 4
+        },
+        {
+          "continuation": {
+            "bytes": 402929,
+            "non_state_bytes": 267035,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5135,
+              "journal_frontiers": 5173,
+              "keyed_draw_ledger": 2,
+              "known_record_versions": 2,
+              "pending_ingress": 271,
+              "pinned": 25481,
+              "pinned_ingress": 14857,
+              "request_index": 138013,
+              "state": 135894,
+              "time_index": 27301,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 70709,
+            "restore_net_bytes": 1216124,
+            "restore_ns_median": 9244400,
+            "write_ns_median": 5316500
+          },
+          "full_save": {
+            "bytes": 74246582,
+            "restore_ns_median": 978808400,
+            "write_ns_median": 154809800
+          },
+          "month": 7
+        },
+        {
+          "continuation": {
+            "bytes": 454159,
+            "non_state_bytes": 281995,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5118,
+              "journal_frontiers": 5581,
+              "keyed_draw_ledger": 2,
+              "known_record_versions": 2,
+              "pending_ingress": 266,
+              "pinned": 25205,
+              "pinned_ingress": 14581,
+              "request_index": 140803,
+              "state": 172164,
+              "time_index": 39361,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 78131,
+            "restore_net_bytes": 1392829,
+            "restore_ns_median": 10616000,
+            "write_ns_median": 7505100
+          },
+          "full_save": {
+            "bytes": 106067720,
+            "restore_ns_median": 1451466300,
+            "write_ns_median": 206064400
+          },
+          "month": 10
+        },
+        {
+          "continuation": {
+            "bytes": 523055,
+            "non_state_bytes": 302531,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5135,
+              "journal_frontiers": 6019,
+              "keyed_draw_ledger": 2,
+              "known_record_versions": 2,
+              "pending_ingress": 271,
+              "pinned": 25481,
+              "pinned_ingress": 14857,
+              "request_index": 144523,
+              "state": 220524,
+              "time_index": 55441,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 88160,
+            "restore_net_bytes": 1619558,
+            "restore_ns_median": 12827700,
+            "write_ns_median": 9426200
+          },
+          "full_save": {
+            "bytes": 148485904,
+            "restore_ns_median": 2024951400,
+            "write_ns_median": 305816200
+          },
+          "month": 14
+        }
+      ]
+    },
+    {
+      "heap_bytes_sealed_monthly": 7139614,
+      "heap_bytes_unsealed": 150425796,
+      "keyed_draws_per_packet": 10,
+      "months": [
+        {
+          "continuation": {
+            "bytes": 391737,
+            "non_state_bytes": 328329,
+            "part_bytes": {
+              "boundary_ledger": 145,
+              "current_record_versions": 30275,
+              "ingress_provenance": 4304,
+              "journal_frontiers": 3658,
+              "keyed_draw_ledger": 111532,
+              "known_record_versions": 2,
+              "pending_ingress": 132,
+              "pinned": 15390,
+              "pinned_ingress": 9410,
+              "request_index": 124919,
+              "state": 63408,
+              "time_index": 3889,
+              "unadmitted": 33288
+            },
+            "restore_allocation_operations": 68470,
+            "restore_net_bytes": 955955,
+            "restore_ns_median": 7603100,
+            "write_ns_median": 2191000
+          },
+          "full_save": {
+            "bytes": 10994621,
+            "restore_ns_median": 113065400,
+            "write_ns_median": 18420900
+          },
+          "month": 1
+        },
+        {
+          "continuation": {
+            "bytes": 647727,
+            "non_state_bytes": 572364,
+            "part_bytes": {
+              "boundary_ledger": 293,
+              "current_record_versions": 30275,
+              "ingress_provenance": 4686,
+              "journal_frontiers": 7264,
+              "keyed_draw_ledger": 335314,
+              "known_record_versions": 2,
+              "pending_ingress": 178,
+              "pinned": 21286,
+              "pinned_ingress": 12133,
+              "request_index": 130806,
+              "state": 75363,
+              "time_index": 8034,
+              "unadmitted": 33431
+            },
+            "restore_allocation_operations": 102131,
+            "restore_net_bytes": 1309562,
+            "restore_ns_median": 11654500,
+            "write_ns_median": 4032300
+          },
+          "full_save": {
+            "bytes": 22172898,
+            "restore_ns_median": 268088300,
+            "write_ns_median": 37472400
+          },
+          "month": 2
+        },
+        {
+          "continuation": {
+            "bytes": 1184572,
+            "non_state_bytes": 1084948,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5035,
+              "journal_frontiers": 7780,
+              "keyed_draw_ledger": 829207,
+              "known_record_versions": 2,
+              "pending_ingress": 247,
+              "pinned": 25519,
+              "pinned_ingress": 15010,
+              "request_index": 134166,
+              "state": 99624,
+              "time_index": 17331,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 173211,
+            "restore_net_bytes": 2035421,
+            "restore_ns_median": 20953500,
+            "write_ns_median": 7695000
+          },
+          "full_save": {
+            "bytes": 44705778,
+            "restore_ns_median": 575818600,
+            "write_ns_median": 81567800
+          },
+          "month": 4
+        },
+        {
+          "continuation": {
+            "bytes": 2055783,
+            "non_state_bytes": 1919886,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5135,
+              "journal_frontiers": 7242,
+              "keyed_draw_ledger": 1646263,
+              "known_record_versions": 2,
+              "pending_ingress": 271,
+              "pinned": 25481,
+              "pinned_ingress": 14857,
+              "request_index": 138013,
+              "state": 135897,
+              "time_index": 31816,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 288288,
+            "restore_net_bytes": 3170972,
+            "restore_ns_median": 42947500,
+            "write_ns_median": 13149500
+          },
+          "full_save": {
+            "bytes": 78769578,
+            "restore_ns_median": 1064084200,
+            "write_ns_median": 157598300
+          },
+          "month": 7
+        },
+        {
+          "continuation": {
+            "bytes": 2927572,
+            "non_state_bytes": 2755405,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5118,
+              "journal_frontiers": 7879,
+              "keyed_draw_ledger": 2464163,
+              "known_record_versions": 2,
+              "pending_ingress": 266,
+              "pinned": 25205,
+              "pinned_ingress": 14581,
+              "request_index": 140803,
+              "state": 172167,
+              "time_index": 46306,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 403315,
+            "restore_net_bytes": 4317699,
+            "restore_ns_median": 60079300,
+            "write_ns_median": 19366700
+          },
+          "full_save": {
+            "bytes": 112833986,
+            "restore_ns_median": 1556059700,
+            "write_ns_median": 207871800
+          },
+          "month": 10
+        },
+        {
+          "continuation": {
+            "bytes": 4079414,
+            "non_state_bytes": 3858887,
+            "part_bytes": {
+              "boundary_ledger": 295,
+              "current_record_versions": 30701,
+              "ingress_provenance": 5135,
+              "journal_frontiers": 7997,
+              "keyed_draw_ledger": 3544189,
+              "known_record_versions": 2,
+              "pending_ingress": 271,
+              "pinned": 25481,
+              "pinned_ingress": 14857,
+              "request_index": 144523,
+              "state": 220527,
+              "time_index": 65626,
+              "unadmitted": 33860
+            },
+            "restore_allocation_operations": 555403,
+            "restore_net_bytes": 5820958,
+            "restore_ns_median": 80831700,
+            "write_ns_median": 27488500
+          },
+          "full_save": {
+            "bytes": 158214326,
+            "restore_ns_median": 2170289200,
+            "write_ns_median": 312559400
+          },
+          "month": 14
+        }
+      ]
+    }
+  ]
+}

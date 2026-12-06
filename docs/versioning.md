@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.29.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.30.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,229 @@ The workspace version is `0.29.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.30.0 is a pre-1.0 minor release with one package: `imbl` in place
+of `im` as the engine's persistent collections, behind a private seam
+(`canwu-core`, `canwu-decision`, `canwu-knowledge`, `canwu-sim`: the owner's
+ruling to replace `im`). It changes how the engine keeps its state in memory,
+not what it saves or hashes: no snapshot, checkpoint, journal, or commitment
+byte changes, no persisted format number moves, no plugin semantic hash
+moves, and replay is unchanged. As with any version change, the engine
+version in every checkpoint hash changes, first-party plugins that take their
+plugin version from the crate version report a new one, and the exact
+engine-version check rejects 0.29.0 saves. The release is
+source-incompatible: `DecisionState::controllers` and `DecisionState::tickets`
+are now methods, not public fields, and five other `canwu-decision` items
+trade their `im` types for std collections or iterators. So pin `=0.30.0`
+and write fresh saves; nothing written by 0.29.0 loads.
+
+**`imbl` replaces `im` as the engine's persistent collections, behind a
+private seam (`canwu-core`, `canwu-decision`, `canwu-knowledge`, `canwu-sim`:
+the owner's ruling to replace `im`).** The project owner ruled that `im` be
+replaced, because it is no longer maintained. The package has no proposal
+under `docs/proposals`: this entry, the module documentation of
+`canwu_core::collections`, the comment on `PersistentList::retain` in
+`crates/foundation/canwu-core/src/collections.rs`, and the rustdoc of the
+`DecisionState` items below are the contract.
+
+What changed:
+
+- **One private seam.** The engine keeps its shared runtime state in
+  persistent collections: a clone is O(1) and shares every entry with the
+  original. Every first-party crate now reaches them through
+  `canwu_core::collections` (`PersistentOrdMap`, `PersistentOrdSet`,
+  `PersistentList`, `PersistentHashMap`, `PersistentHashSet`), the only module
+  that names the backend. The module is public so that Canwu's own crates can
+  use it, but it is `#[doc(hidden)]`, `canwu-api` does not re-export it, and
+  it carries no stability promise: its items can change or vanish in any
+  release. No supported public signature names its types.
+- **Forward only.** No iterator of the seam is double-ended and no map or set
+  offers a predecessor lookup, so the types now enforce what was a coding
+  rule. The rule came from `im` 15.1, which dropped elements when an ordered
+  collection was walked in reverse past three tree levels. A reverse walk may
+  be added to the seam only once the backend has passed a test of it.
+- **The backend is `imbl` 7.0.2, with its `serde` feature off.** The
+  requirement is a caret one (`imbl = "7.0.2"`), like Canwu's other
+  third-party dependencies, so a host's lockfile can take a later 7.x patch;
+  Canwu's own lockfiles hold 7.0.2. No backend serde code is compiled, so
+  nothing on the wire depends on `imbl`'s encoding. `PersistentList` has the
+  seam's own serde form, a plain sequence in index order with the bytes of a
+  `Vec`. Every other persisted or hashed form walks a collection forward into
+  a std collection or one of Canwu's own adapters, the controllers map of the
+  decision commitment (`canwu.commitment.decisions.v5`) included.
+- **The seam's `retain` does not call `imbl`'s.** `PersistentList::retain`
+  calls the predicate once for each element, front to back. When it keeps every element it leaves the list untouched, still
+  sharing its root with any clone; otherwise it clones the kept elements into
+  a new list. The cause: `imbl` 7.0.2's `Vector::retain` moves elements with
+  `FocusMut::swap`, which reaches `Chunk::as_mut_slice_ptr` of
+  `imbl-sized-chunks` 0.2.0, and that slice starts at a chunk's first slot,
+  ignoring the chunk's front offset. So on a vector in tree form with a chunk
+  whose front was popped (by `pop_front` or `push_front`), `imbl`'s `retain`
+  keeps the right number of elements but the wrong ones, and for an element
+  type that is not `Copy` it reads moved-out slots. `im` 15.1.0 was right on
+  the same operations. The comment on `retain` in
+  `crates/foundation/canwu-core/src/collections.rs` gives the full
+  explanation. The engine's one `retain` call, on the tickets opened in the
+  current admission batch when a decision archive commits, is on a list that
+  is only pushed and cleared, a shape `imbl`'s own `retain` also handled; the
+  seam's own `retain` keeps any later caller on a popped list correct.
+- **`sort`, `sort_by`, and `focus_mut` are never forwarded.** `imbl`'s
+  `Vector::sort`, `sort_by`, and `focus_mut` take the same `FocusMut` path,
+  so the seam offers none of them, and the comment on `retain` says never to
+  add them.
+- **Differential tests.**
+  `crates/foundation/canwu-core/tests/persistent_collections.rs` (it needs
+  `canwu-core`'s `collections` feature) checks each seam
+  collection against the std collection of the same content: the ordered
+  map, set, and list through random edits at 5,000 entries and more, past the
+  size where `im` 15.1's reverse walks dropped elements and about four levels
+  deep in `imbl`'s ordered trees; `retain` with eight keep patterns on lists
+  shaped as sliding windows (pushed at the back and popped at the front, as
+  the engine's settled-boundary window is) of 0 to 5,000 elements, with and
+  without a live clone; every list method on such a popped list with clones
+  alive; equality, ordering, and hashing after single edits; the hash map and
+  set by key; and the list's wire form, the bytes of a `Vec`. With `imbl`'s
+  own `retain` put back, three of its ten tests fail.
+- **Every byte stays.** No snapshot, checkpoint, journal, or commitment byte
+  changes, no format number moves, no plugin semantic hash moves, and replay
+  is unchanged. The swap changes how state is stored in memory, not what is
+  saved or hashed. A byte check ran the `starter`, `decision_ticket`,
+  `continuous_game_loop`, `military_starter`, and `ming_fiscal_starter`
+  examples on 0.28.0 code with `im` and with `imbl`: their outputs,
+  checkpoint hashes included, were identical, except that
+  `ming_fiscal_starter` prints the path of the trace folder it writes, which
+  differed between the two working trees. In the repository, the unit tests
+  `controllers_commitment_encodes_as_the_btree_map_object` and
+  `list_encodes_as_the_vec_sequence` pin the two forms the seam writes
+  itself.
+
+Formats: none change. Snapshot format 9, commitment format 9,
+checkpoint/evidence-journal format 6, paged-checkpoint envelope format 7,
+continuation checkpoint format 4, and state revision, admission cursor, and
+exact replay revision format 3 all stay. No `&mut self` method is added to
+`Canwu`, so `gated!` is unchanged.
+
+Public API changes, old → new. All but the last are in `canwu-decision`.
+`canwu-api` re-exports `DecisionState`; `DecisionArchiveReachability` and
+`DecisionArchivePageKey` are public only from `canwu-decision`:
+
+- `DecisionState::controllers`, a public field of type `im::OrdMap<String,
+  Arc<DecisionControllerBinding>>` → a private field, read with
+  `controllers(&self) -> impl ExactSizeIterator<Item = (&str,
+  &DecisionControllerBinding)>` in ascending ID order. `controller(&str)` is
+  unchanged.
+- `DecisionState::tickets`, a public field of type
+  `im::OrdMap<DecisionTicketId, Arc<DecisionTicket>>` → a private field, read
+  with `tickets(&self) -> impl ExactSizeIterator<Item = &DecisionTicket>` in
+  ascending ticket-ID order. `ticket(id)` is unchanged.
+- `DecisionArchiveReachability::bucket_page_ids` and `blob_locators`:
+  `im::OrdSet<String>` → `std::collections::BTreeSet<String>`. The JSON is the
+  same ascending sequence.
+- `DecisionState::decision_archive_bucket_page_ids()`:
+  `&im::OrdMap<DecisionArchivePageKey, String>` → `impl
+  ExactSizeIterator<Item = (DecisionArchivePageKey, &str)>` in ascending key
+  order.
+- `DecisionState::required_archived_dependency_page_keys()`:
+  `Result<im::OrdSet<DecisionArchivePageKey>, _>` →
+  `Result<BTreeSet<DecisionArchivePageKey>, _>`.
+- `DecisionState::from_paged_checkpoint_root` and
+  `from_paged_checkpoint_root_with_resident_pages`: the page directory
+  argument, `im::OrdMap<DecisionArchivePageKey, String>` →
+  `BTreeMap<DecisionArchivePageKey, String>`.
+- `HolderLedgers::ptr_eq` (`canwu-knowledge`, re-exported by `canwu-api`) keeps
+  its type but now returns `true` for two empty ledgers built apart: an
+  `imbl` map that never held an entry has no root, and two missing roots
+  compare as shared. A ledger never removes a holder, so an empty ledger has
+  never held one. A clone still compares as shared until
+  either side changes, and two equal non-empty ledgers built apart still do
+  not.
+
+No other public item changes type: the `im` collections in `canwu-sim` and
+in the private fields of `canwu-knowledge`'s and `canwu-decision`'s iterators
+were never public.
+
+Dependencies:
+
+- `canwu-core` is now the only crate whose manifest names the backend, behind
+  a new `collections` feature, off by default. `canwu-decision`,
+  `canwu-knowledge`, and `canwu-sim` turn it on and no longer depend on `im`.
+  A crate that does not use the seam, such as `canwu-routing`,
+  `canwu-transport`, or `canwu-event`, builds no collection backend and no
+  MPL package.
+- Out: `im` 15.1.0, `bitmaps` 2.1.0, and `sized-chunks` 0.6.5, with
+  `typenum`.
+- In: `imbl` 7.0.2 and `imbl-sized-chunks` 0.2.0, both MPL-2.0 (declared
+  `MPL-2.0+`), which the project owner accepted by name. They are the only
+  MPL packages in the graph, are used unmodified, and are listed with their
+  source links in `docs/legal`. Also in: `archery` 1.2.3 (MIT), `safe_arch`
+  0.7.4, and `wide` 0.7.33. `rand_core` moves from 0.6.4 to 0.9.5 and
+  `rand_xoshiro` from 0.6.0 to 0.7.0; both are dependencies of the backend
+  only. The root `Cargo.lock` locks 323 external packages (322 before).
+- The minimum supported Rust version stays 1.88: `cargo check --workspace
+  --all-targets` on 1.88.0 passed on 2026-12-05.
+
+Measured cost (release builds on one Windows x86-64 machine with 16 logical
+CPUs, on 0.28.0 code: `im` 15.1.0 at `183ab38` against the same code with the
+seam and `imbl` 7.0.2 at `0443661`, base and after interleaved per profile;
+reports
+`benchmarks/baselines/2026-12-05-<profile>-0.28.0-{im,imbl}-{elapsed,allocations}.json`
+for `paged-record`, `keyed-draw`, `knowledge-ledger`, `continuation`,
+`record-write`, and `fiscal-world` with the `world` preset):
+
+- No allocation count rises by more than 10 %, and the bench process's peak
+  working set, sampled outside the reports, is the same or lower in every
+  profile (the `world` fiscal preset: 11.19 → 10.91 GB).
+- Elapsed medians are mostly the same or faster: live boundaries with keyed
+  draws 1–24 % faster at 11 of 12 scales (the twelfth moved only in its
+  median, not its minimum), the `world` fiscal preset 1.8 % faster (geometric
+  mean), continuation writes and restores at most 6 % slower (−11 … +6 %).
+- One path is slower: restoring a knowledge-ledger snapshot that holds many
+  records takes about 10 % longer, 745 → 827 ms with 16,384 held records (a
+  62 MB snapshot) and 3.49 → 3.82 s with 65,536 (262 MB). With 2,048 held
+  records the difference is 1 %.
+- The figures predate the seam's own `retain`, which changed only
+  `PersistentList::retain`; they were not measured again.
+
+Upgrade notes:
+
+- **Pin `=0.30.0`** for `canwu-api` and every extension, and write fresh
+  saves with 0.30.0; nothing from 0.29.0 loads.
+- A host that read `decisions.controllers` or `decisions.tickets` as a map
+  calls `controllers()` or `tickets()` and iterates, or looks one up with
+  `controller(id)` or `ticket(id)`. Both iterators are in ascending ID order,
+  the order the maps had, and report their length. Collect into a `BTreeMap`
+  if you need a map.
+- A host that read `DecisionArchiveReachability`, or the results of
+  `decision_archive_bucket_page_ids()` or
+  `required_archived_dependency_page_keys()`, as `im` collections reads std
+  sets and an iterator instead. A host that built the page directory for
+  `from_paged_checkpoint_root` passes a `BTreeMap`.
+- A host that compared two empty `HolderLedgers` with `ptr_eq` to tell
+  whether they were built apart compares something else; the answer is now
+  `true`.
+- A host that named `im` types only to hold these values can drop its own
+  `im` dependency.
+- Do not depend on `canwu_core::collections`. It is for Canwu's own crates
+  and may change in any release.
+
+Known limits:
+
+- `PersistentList::retain` clones every kept element into a new list when it
+  drops any, so the result shares nothing with a clone of the list before.
+  Keeping every element is free.
+- `PersistentList::ptr_eq` never reports sharing for a list held inline (one
+  that never grew past a few elements, or that `clear` or a `retain` rebuild
+  left that small), even with its own clone, and two empty lists may report
+  sharing whatever their history. No engine code asks a list whether it
+  shares.
+- The fault behind `imbl` 7.0.2's `Vector::retain`, `sort`, `sort_by`, and
+  `focus_mut` (`Chunk::as_mut_slice_ptr` of `imbl-sized-chunks` 0.2.0) is
+  not fixed upstream; 7.0.2 was the newest `imbl` on 2026-12-05. The seam
+  forwards none of these four methods, and every list method it does offer
+  passes the differential tests on popped lists; a crate that uses `imbl`
+  directly gets no such guard.
+- Restoring a snapshot that holds a large knowledge ledger is about 10 %
+  slower (see "Measured cost" above).
 
 Version 0.29.0 is a pre-1.0 minor release with one package: a movement whose
 first leg starts part-way along its connection, with places typed as a node

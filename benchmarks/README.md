@@ -1061,6 +1061,28 @@ build itself. They are interpreted in
 | Record store | [`elapsed`](baselines/2026-10-15-resource-root-0.16.0-record-store-elapsed.json), [`allocations`](baselines/2026-10-15-resource-root-0.16.0-record-store-allocations.json) |
 | Split on the record store | [`elapsed`](baselines/2026-10-15-resource-root-0.16.0-record-store-split-elapsed.json), [`allocations`](baselines/2026-10-15-resource-root-0.16.0-record-store-split-allocations.json), [`elapsed at 16,000`](baselines/2026-10-15-resource-root-0.16.0-record-store-split-16000-elapsed.json), [`allocations at 16,000`](baselines/2026-10-15-resource-root-0.16.0-record-store-split-16000-allocations.json) |
 
+## Collection backend comparison
+
+The 2026-12-05 reports compare the persistent collection backends on 0.28.0
+code: `im` 15.1.0 at `183ab38` against the same code with the
+`canwu_core::collections` seam and `imbl` 7.0.2 at `0443661`, before the
+seam's own `PersistentList::retain` (source labels `base-183ab38` and
+`after-im-fix1` where a profile records one). Both sides ran release builds
+of the profiles above with the same options per profile (`fiscal-world` with
+`--preset world`), on one Windows x86-64 machine with 16 logical CPUs,
+interleaved per profile. Every report that records an engine version reads
+`0.28.0`. They are interpreted in the 0.30.0 entry of
+[`docs/versioning.md`](../docs/versioning.md):
+
+| Profile | `im` | `imbl` |
+| --- | --- | --- |
+| Paged records | [`elapsed`](baselines/2026-12-05-paged-record-0.28.0-im-elapsed.json), [`allocations`](baselines/2026-12-05-paged-record-0.28.0-im-allocations.json) | [`elapsed`](baselines/2026-12-05-paged-record-0.28.0-imbl-elapsed.json), [`allocations`](baselines/2026-12-05-paged-record-0.28.0-imbl-allocations.json) |
+| Keyed draws | [`elapsed`](baselines/2026-12-05-keyed-draw-0.28.0-im-elapsed.json), [`allocations`](baselines/2026-12-05-keyed-draw-0.28.0-im-allocations.json) | [`elapsed`](baselines/2026-12-05-keyed-draw-0.28.0-imbl-elapsed.json), [`allocations`](baselines/2026-12-05-keyed-draw-0.28.0-imbl-allocations.json) |
+| Knowledge ledger | [`elapsed`](baselines/2026-12-05-knowledge-ledger-0.28.0-im-elapsed.json), [`allocations`](baselines/2026-12-05-knowledge-ledger-0.28.0-im-allocations.json) | [`elapsed`](baselines/2026-12-05-knowledge-ledger-0.28.0-imbl-elapsed.json), [`allocations`](baselines/2026-12-05-knowledge-ledger-0.28.0-imbl-allocations.json) |
+| Continuation | [`elapsed`](baselines/2026-12-05-continuation-0.28.0-im-elapsed.json), [`allocations`](baselines/2026-12-05-continuation-0.28.0-im-allocations.json) | [`elapsed`](baselines/2026-12-05-continuation-0.28.0-imbl-elapsed.json), [`allocations`](baselines/2026-12-05-continuation-0.28.0-imbl-allocations.json) |
+| Record writes | [`elapsed`](baselines/2026-12-05-record-write-0.28.0-im-elapsed.json), [`allocations`](baselines/2026-12-05-record-write-0.28.0-im-allocations.json) | [`elapsed`](baselines/2026-12-05-record-write-0.28.0-imbl-elapsed.json), [`allocations`](baselines/2026-12-05-record-write-0.28.0-imbl-allocations.json) |
+| World-scale fiscal (`world` preset) | [`elapsed`](baselines/2026-12-05-fiscal-world-0.28.0-im-elapsed.json), [`allocations`](baselines/2026-12-05-fiscal-world-0.28.0-im-allocations.json) | [`elapsed`](baselines/2026-12-05-fiscal-world-0.28.0-imbl-elapsed.json), [`allocations`](baselines/2026-12-05-fiscal-world-0.28.0-imbl-allocations.json) |
+
 ## Recorded information-flow smoke baseline
 
 The 2026-08-21 smoke evidence consists of separate

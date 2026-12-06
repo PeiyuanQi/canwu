@@ -1,0 +1,1129 @@
+{
+  "benchmark": "canwu-record-write-cost",
+  "empty_store_idle": {
+    "samples": [
+      {
+        "boundary_ns": 26500,
+        "follow_up_boundary_ns": 21900,
+        "handler_us": 0,
+        "profile_total_us": 26
+      },
+      {
+        "boundary_ns": 25500,
+        "follow_up_boundary_ns": 21700,
+        "handler_us": 0,
+        "profile_total_us": 25
+      },
+      {
+        "boundary_ns": 25100,
+        "follow_up_boundary_ns": 21600,
+        "handler_us": 0,
+        "profile_total_us": 24
+      }
+    ],
+    "summary": {
+      "boundary_us_median": 25.5,
+      "engine_us_median": 25.0,
+      "engine_us_per_write": null,
+      "follow_up_boundary_us_median": 21.7,
+      "handler_us_median": 0.0
+    },
+    "variant": "idle",
+    "writes": 0
+  },
+  "engine_version": "0.28.0",
+  "environment": {
+    "arch": "x86_64",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "cargo_features": [],
+    "logical_cpus": 16,
+    "os": "windows",
+    "profile": "release",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-pc-windows-msvc\nrelease: 1.99.0\nLLVM version: 23.1.1"
+  },
+  "fit_over_bytes": {
+    "follow_up_boundary_us_per_write": {
+      "a_us": 0.02,
+      "b_us_per_kib": 0.001
+    },
+    "points_kib_us": [
+      [
+        1.329,
+        27.1
+      ],
+      [
+        2.396,
+        25.997
+      ],
+      [
+        4.53,
+        34.493
+      ],
+      [
+        8.44,
+        45.575
+      ]
+    ],
+    "previous_record_term_us_per_write": {
+      "a_us": 2.798,
+      "b_us_per_kib": -0.661
+    },
+    "update_engine_us_per_write": {
+      "a_us": 21.521,
+      "b_us_per_kib": 2.82
+    }
+  },
+  "machine": "local-windows-x86_64",
+  "method": {
+    "allocation_scope": "not collected in this uninstrumented build",
+    "boundary": "one Daily boundary on the compacted run in which the probe system proposes N record updates; the evidence is sealed after every boundary",
+    "boundary_samples": 3,
+    "elapsed_scope": "wall-clock nanoseconds in a build with the default system allocator; setup and sealing are excluded",
+    "engine_share": "boundary profile total minus the probe handler's own time (elapsed), or the boundary's allocations minus those made inside the handler (allocations)",
+    "fit_over_bytes": "least squares of the per-write slopes against the record's serialized KiB",
+    "fit_over_writes": "least squares of the engine share against N for each size: slope per write, intercept per boundary",
+    "follow_up": "the boundary after each measured one writes nothing and admits the events the writes emitted; it is timed on its own and fitted per write",
+    "paged_checkpoint": "elapsed build only: prepare_paged_checkpoint of a run holding one record, against a provider that holds no page",
+    "payload": "entries: an object of generated ledger entries of about 350 bytes each (identifiers, numbers, one note); text: one string of the same size; either with the record's ordinal and a generation that changes every write",
+    "payload_shape": "entries",
+    "reproduced_terms": "elapsed build only: the engine's per-write encodings rebuilt in the harness with the same encodings and timed outside the engine",
+    "store_records": 65536,
+    "target_payload_bytes": [
+      1024,
+      2048,
+      4096,
+      8192
+    ],
+    "update_from_small": "before each sample an unmeasured boundary rewrites the N records with a one-entry payload, so the measured update has a small previous version",
+    "warmup_iterations": 1,
+    "writes_per_boundary": [
+      1000,
+      10000,
+      50000
+    ]
+  },
+  "metric_mode": "elapsed",
+  "paged_checkpoint": {
+    "bisection": {
+      "bracketed": false,
+      "largest_fitting_payload_bytes": null,
+      "smallest_failing_payload_bytes": null
+    },
+    "error": null,
+    "prepared": true,
+    "record_payload_bytes": 1247847,
+    "requested_payload_bytes": 1200000
+  },
+  "recorded_on": "2026-12-05",
+  "schema_version": 1,
+  "sizes": [
+    {
+      "cases": [
+        {
+          "samples": [
+            {
+              "boundary_ns": 69700,
+              "follow_up_boundary_ns": 23700,
+              "handler_us": 1,
+              "profile_total_us": 68
+            },
+            {
+              "boundary_ns": 61900,
+              "follow_up_boundary_ns": 23900,
+              "handler_us": 0,
+              "profile_total_us": 61
+            },
+            {
+              "boundary_ns": 68300,
+              "follow_up_boundary_ns": 25600,
+              "handler_us": 0,
+              "profile_total_us": 67
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 68.3,
+            "engine_us_median": 67.0,
+            "engine_us_per_write": null,
+            "follow_up_boundary_us_median": 23.9,
+            "handler_us_median": 0.0
+          },
+          "variant": "idle",
+          "writes": 0
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 23919900,
+              "follow_up_boundary_ns": 45000,
+              "handler_us": 5000,
+              "profile_total_us": 23918
+            },
+            {
+              "boundary_ns": 25140400,
+              "follow_up_boundary_ns": 46300,
+              "handler_us": 4795,
+              "profile_total_us": 25139
+            },
+            {
+              "boundary_ns": 23614400,
+              "follow_up_boundary_ns": 47200,
+              "handler_us": 5063,
+              "profile_total_us": 23613
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 23919.9,
+            "engine_us_median": 18918.0,
+            "engine_us_per_write": 18.918,
+            "follow_up_boundary_us_median": 46.3,
+            "handler_us_median": 5000.0
+          },
+          "variant": "update",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 283187100,
+              "follow_up_boundary_ns": 249900,
+              "handler_us": 55530,
+              "profile_total_us": 283185
+            },
+            {
+              "boundary_ns": 256627800,
+              "follow_up_boundary_ns": 212000,
+              "handler_us": 59624,
+              "profile_total_us": 256626
+            },
+            {
+              "boundary_ns": 293360400,
+              "follow_up_boundary_ns": 254900,
+              "handler_us": 59450,
+              "profile_total_us": 293358
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 283187.1,
+            "engine_us_median": 227655.0,
+            "engine_us_per_write": 22.766,
+            "follow_up_boundary_us_median": 249.9,
+            "handler_us_median": 59450.0
+          },
+          "variant": "update",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 1622861500,
+              "follow_up_boundary_ns": 997600,
+              "handler_us": 288284,
+              "profile_total_us": 1622859
+            },
+            {
+              "boundary_ns": 1640770100,
+              "follow_up_boundary_ns": 1119400,
+              "handler_us": 289316,
+              "profile_total_us": 1640768
+            },
+            {
+              "boundary_ns": 1374945100,
+              "follow_up_boundary_ns": 1138800,
+              "handler_us": 294618,
+              "profile_total_us": 1374943
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 1622861.5,
+            "engine_us_median": 1334575.0,
+            "engine_us_per_write": 26.692,
+            "follow_up_boundary_us_median": 1119.4,
+            "handler_us_median": 289316.0
+          },
+          "variant": "update",
+          "writes": 50000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 24618200,
+              "follow_up_boundary_ns": 45300,
+              "handler_us": 5044,
+              "profile_total_us": 24617
+            },
+            {
+              "boundary_ns": 24455500,
+              "follow_up_boundary_ns": 46800,
+              "handler_us": 5095,
+              "profile_total_us": 24454
+            },
+            {
+              "boundary_ns": 24780500,
+              "follow_up_boundary_ns": 49900,
+              "handler_us": 5165,
+              "profile_total_us": 24779
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 24618.2,
+            "engine_us_median": 19573.0,
+            "engine_us_per_write": 19.573,
+            "follow_up_boundary_us_median": 46.8,
+            "handler_us_median": 5095.0
+          },
+          "variant": "update_from_small",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 273118200,
+              "follow_up_boundary_ns": 268600,
+              "handler_us": 60459,
+              "profile_total_us": 273116
+            },
+            {
+              "boundary_ns": 272972300,
+              "follow_up_boundary_ns": 293700,
+              "handler_us": 59607,
+              "profile_total_us": 272970
+            },
+            {
+              "boundary_ns": 271025900,
+              "follow_up_boundary_ns": 266800,
+              "handler_us": 59726,
+              "profile_total_us": 271024
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 272972.3,
+            "engine_us_median": 212657.0,
+            "engine_us_per_write": 21.266,
+            "follow_up_boundary_us_median": 268.6,
+            "handler_us_median": 59726.0
+          },
+          "variant": "update_from_small",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 1420699100,
+              "follow_up_boundary_ns": 1046600,
+              "handler_us": 290526,
+              "profile_total_us": 1420697
+            },
+            {
+              "boundary_ns": 1412887800,
+              "follow_up_boundary_ns": 1128300,
+              "handler_us": 290035,
+              "profile_total_us": 1412885
+            },
+            {
+              "boundary_ns": 1431157000,
+              "follow_up_boundary_ns": 1026500,
+              "handler_us": 302719,
+              "profile_total_us": 1431155
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 1420699.1,
+            "engine_us_median": 1128436.0,
+            "engine_us_per_write": 22.569,
+            "follow_up_boundary_us_median": 1046.6,
+            "handler_us_median": 290526.0
+          },
+          "variant": "update_from_small",
+          "writes": 50000
+        }
+      ],
+      "fit_over_writes": {
+        "update": {
+          "engine_us_per_boundary": -23986.122,
+          "engine_us_per_write": 27.1,
+          "follow_up_us_per_write": 0.022
+        },
+        "update_from_small": {
+          "engine_us_per_boundary": -8219.563,
+          "engine_us_per_write": 22.71,
+          "follow_up_us_per_write": 0.02
+        }
+      },
+      "payload_bytes": 1145,
+      "record_bytes": 1361,
+      "reproduced_terms": {
+        "branch_pages_on_path": 17,
+        "leaf_page_bytes": 5634,
+        "leaf_page_bytes_per_record_byte": 4.134,
+        "ns_per_write": {
+          "branch_path_encode_and_hash": 10954.5,
+          "change_encode_and_hash_previous_and_current": 4518.5,
+          "leaf_page_encode_and_hash": 10700.5,
+          "record_clone_and_drop": 1974.0,
+          "record_encode": 1044.5,
+          "value_hash": 1392.0
+        },
+        "record_bytes": 1363
+      },
+      "store_records": 65536,
+      "target_payload_bytes": 1024
+    },
+    {
+      "cases": [
+        {
+          "samples": [
+            {
+              "boundary_ns": 61400,
+              "follow_up_boundary_ns": 24500,
+              "handler_us": 0,
+              "profile_total_us": 60
+            },
+            {
+              "boundary_ns": 64500,
+              "follow_up_boundary_ns": 24200,
+              "handler_us": 0,
+              "profile_total_us": 63
+            },
+            {
+              "boundary_ns": 63500,
+              "follow_up_boundary_ns": 23900,
+              "handler_us": 1,
+              "profile_total_us": 62
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 63.5,
+            "engine_us_median": 61.0,
+            "engine_us_per_write": null,
+            "follow_up_boundary_us_median": 24.2,
+            "handler_us_median": 0.0
+          },
+          "variant": "idle",
+          "writes": 0
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 30136100,
+              "follow_up_boundary_ns": 49000,
+              "handler_us": 8915,
+              "profile_total_us": 30134
+            },
+            {
+              "boundary_ns": 29981300,
+              "follow_up_boundary_ns": 48100,
+              "handler_us": 8706,
+              "profile_total_us": 29980
+            },
+            {
+              "boundary_ns": 29945400,
+              "follow_up_boundary_ns": 44100,
+              "handler_us": 8769,
+              "profile_total_us": 29944
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 29981.3,
+            "engine_us_median": 21219.0,
+            "engine_us_per_write": 21.219,
+            "follow_up_boundary_us_median": 48.1,
+            "handler_us_median": 8769.0
+          },
+          "variant": "update",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 336972700,
+              "follow_up_boundary_ns": 225800,
+              "handler_us": 102655,
+              "profile_total_us": 336971
+            },
+            {
+              "boundary_ns": 342328900,
+              "follow_up_boundary_ns": 222900,
+              "handler_us": 105188,
+              "profile_total_us": 342327
+            },
+            {
+              "boundary_ns": 388997600,
+              "follow_up_boundary_ns": 235400,
+              "handler_us": 107563,
+              "profile_total_us": 388995
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 342328.9,
+            "engine_us_median": 237139.0,
+            "engine_us_per_write": 23.714,
+            "follow_up_boundary_us_median": 225.8,
+            "handler_us_median": 105188.0
+          },
+          "variant": "update",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 1796134300,
+              "follow_up_boundary_ns": 1033000,
+              "handler_us": 527915,
+              "profile_total_us": 1796132
+            },
+            {
+              "boundary_ns": 1819347200,
+              "follow_up_boundary_ns": 1098400,
+              "handler_us": 523163,
+              "profile_total_us": 1819344
+            },
+            {
+              "boundary_ns": 1808831900,
+              "follow_up_boundary_ns": 1219400,
+              "handler_us": 520055,
+              "profile_total_us": 1808829
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 1808831.9,
+            "engine_us_median": 1288774.0,
+            "engine_us_per_write": 25.775,
+            "follow_up_boundary_us_median": 1098.4,
+            "handler_us_median": 523163.0
+          },
+          "variant": "update",
+          "writes": 50000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 31518000,
+              "follow_up_boundary_ns": 48100,
+              "handler_us": 9465,
+              "profile_total_us": 31516
+            },
+            {
+              "boundary_ns": 31080200,
+              "follow_up_boundary_ns": 46900,
+              "handler_us": 9202,
+              "profile_total_us": 31078
+            },
+            {
+              "boundary_ns": 32658900,
+              "follow_up_boundary_ns": 48600,
+              "handler_us": 10326,
+              "profile_total_us": 32657
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 31518.0,
+            "engine_us_median": 22051.0,
+            "engine_us_per_write": 22.051,
+            "follow_up_boundary_us_median": 48.1,
+            "handler_us_median": 9465.0
+          },
+          "variant": "update_from_small",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 368883000,
+              "follow_up_boundary_ns": 288800,
+              "handler_us": 109097,
+              "profile_total_us": 368881
+            },
+            {
+              "boundary_ns": 360331200,
+              "follow_up_boundary_ns": 281300,
+              "handler_us": 107569,
+              "profile_total_us": 360329
+            },
+            {
+              "boundary_ns": 363020500,
+              "follow_up_boundary_ns": 279300,
+              "handler_us": 109118,
+              "profile_total_us": 363018
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 363020.5,
+            "engine_us_median": 253900.0,
+            "engine_us_per_write": 25.39,
+            "follow_up_boundary_us_median": 281.3,
+            "handler_us_median": 109097.0
+          },
+          "variant": "update_from_small",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 1855543000,
+              "follow_up_boundary_ns": 1316800,
+              "handler_us": 544095,
+              "profile_total_us": 1855540
+            },
+            {
+              "boundary_ns": 1958959800,
+              "follow_up_boundary_ns": 1324600,
+              "handler_us": 549789,
+              "profile_total_us": 1958957
+            },
+            {
+              "boundary_ns": 1943826100,
+              "follow_up_boundary_ns": 1178700,
+              "handler_us": 552058,
+              "profile_total_us": 1943823
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 1943826.1,
+            "engine_us_median": 1391765.0,
+            "engine_us_per_write": 27.835,
+            "follow_up_boundary_us_median": 1316.8,
+            "handler_us_median": 549789.0
+          },
+          "variant": "update_from_small",
+          "writes": 50000
+        }
+      ],
+      "fit_over_writes": {
+        "update": {
+          "engine_us_per_boundary": -12890.622,
+          "engine_us_per_write": 25.997,
+          "follow_up_us_per_write": 0.022
+        },
+        "update_from_small": {
+          "engine_us_per_boundary": -15526.224,
+          "engine_us_per_write": 28.103,
+          "follow_up_us_per_write": 0.026
+        }
+      },
+      "payload_bytes": 2238,
+      "record_bytes": 2454,
+      "reproduced_terms": {
+        "branch_pages_on_path": 17,
+        "leaf_page_bytes": 9621,
+        "leaf_page_bytes_per_record_byte": 3.917,
+        "ns_per_write": {
+          "branch_path_encode_and_hash": 10894.0,
+          "change_encode_and_hash_previous_and_current": 6687.5,
+          "leaf_page_encode_and_hash": 16097.0,
+          "record_clone_and_drop": 3421.5,
+          "record_encode": 1671.0,
+          "value_hash": 2348.5
+        },
+        "record_bytes": 2456
+      },
+      "store_records": 65536,
+      "target_payload_bytes": 2048
+    },
+    {
+      "cases": [
+        {
+          "samples": [
+            {
+              "boundary_ns": 56600,
+              "follow_up_boundary_ns": 24600,
+              "handler_us": 0,
+              "profile_total_us": 56
+            },
+            {
+              "boundary_ns": 67900,
+              "follow_up_boundary_ns": 23700,
+              "handler_us": 0,
+              "profile_total_us": 67
+            },
+            {
+              "boundary_ns": 65200,
+              "follow_up_boundary_ns": 33700,
+              "handler_us": 0,
+              "profile_total_us": 64
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 65.2,
+            "engine_us_median": 64.0,
+            "engine_us_per_write": null,
+            "follow_up_boundary_us_median": 24.6,
+            "handler_us_median": 0.0
+          },
+          "variant": "idle",
+          "writes": 0
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 41810100,
+              "follow_up_boundary_ns": 47300,
+              "handler_us": 17025,
+              "profile_total_us": 41808
+            },
+            {
+              "boundary_ns": 42281200,
+              "follow_up_boundary_ns": 44800,
+              "handler_us": 17557,
+              "profile_total_us": 42280
+            },
+            {
+              "boundary_ns": 49416400,
+              "follow_up_boundary_ns": 51500,
+              "handler_us": 19446,
+              "profile_total_us": 49415
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 42281.2,
+            "engine_us_median": 24783.0,
+            "engine_us_per_write": 24.783,
+            "follow_up_boundary_us_median": 47.3,
+            "handler_us_median": 17557.0
+          },
+          "variant": "update",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 520965400,
+              "follow_up_boundary_ns": 242900,
+              "handler_us": 188745,
+              "profile_total_us": 520963
+            },
+            {
+              "boundary_ns": 522808700,
+              "follow_up_boundary_ns": 253800,
+              "handler_us": 195184,
+              "profile_total_us": 522806
+            },
+            {
+              "boundary_ns": 510979900,
+              "follow_up_boundary_ns": 246400,
+              "handler_us": 191455,
+              "profile_total_us": 510977
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 520965.4,
+            "engine_us_median": 327622.0,
+            "engine_us_per_write": 32.762,
+            "follow_up_boundary_us_median": 246.4,
+            "handler_us_median": 191455.0
+          },
+          "variant": "update",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 2670738400,
+              "follow_up_boundary_ns": 1219800,
+              "handler_us": 973723,
+              "profile_total_us": 2670736
+            },
+            {
+              "boundary_ns": 2825464000,
+              "follow_up_boundary_ns": 1176300,
+              "handler_us": 991453,
+              "profile_total_us": 2825461
+            },
+            {
+              "boundary_ns": 2718666000,
+              "follow_up_boundary_ns": 1229200,
+              "handler_us": 1006379,
+              "profile_total_us": 2718664
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 2718666.0,
+            "engine_us_median": 1712285.0,
+            "engine_us_per_write": 34.246,
+            "follow_up_boundary_us_median": 1219.8,
+            "handler_us_median": 991453.0
+          },
+          "variant": "update",
+          "writes": 50000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 44791300,
+              "follow_up_boundary_ns": 50000,
+              "handler_us": 17981,
+              "profile_total_us": 44790
+            },
+            {
+              "boundary_ns": 46127100,
+              "follow_up_boundary_ns": 48400,
+              "handler_us": 18820,
+              "profile_total_us": 46125
+            },
+            {
+              "boundary_ns": 44097500,
+              "follow_up_boundary_ns": 62900,
+              "handler_us": 17614,
+              "profile_total_us": 44096
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 44791.3,
+            "engine_us_median": 26809.0,
+            "engine_us_per_write": 26.809,
+            "follow_up_boundary_us_median": 50.0,
+            "handler_us_median": 17981.0
+          },
+          "variant": "update_from_small",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 511999300,
+              "follow_up_boundary_ns": 289600,
+              "handler_us": 202875,
+              "profile_total_us": 511997
+            },
+            {
+              "boundary_ns": 514827400,
+              "follow_up_boundary_ns": 295000,
+              "handler_us": 204066,
+              "profile_total_us": 514825
+            },
+            {
+              "boundary_ns": 538172500,
+              "follow_up_boundary_ns": 298400,
+              "handler_us": 203175,
+              "profile_total_us": 538170
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 514827.4,
+            "engine_us_median": 310759.0,
+            "engine_us_per_write": 31.076,
+            "follow_up_boundary_us_median": 295.0,
+            "handler_us_median": 203175.0
+          },
+          "variant": "update_from_small",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 2761398400,
+              "follow_up_boundary_ns": 1390000,
+              "handler_us": 1088760,
+              "profile_total_us": 2761396
+            },
+            {
+              "boundary_ns": 2799927900,
+              "follow_up_boundary_ns": 1366500,
+              "handler_us": 1112562,
+              "profile_total_us": 2799926
+            },
+            {
+              "boundary_ns": 2901066900,
+              "follow_up_boundary_ns": 1465100,
+              "handler_us": 1122187,
+              "profile_total_us": 2901064
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 2799927.9,
+            "engine_us_median": 1687364.0,
+            "engine_us_per_write": 33.747,
+            "follow_up_boundary_us_median": 1390.0,
+            "handler_us_median": 1112562.0
+          },
+          "variant": "update_from_small",
+          "writes": 50000
+        }
+      ],
+      "fit_over_writes": {
+        "update": {
+          "engine_us_per_boundary": -13123.896,
+          "engine_us_per_write": 34.493,
+          "follow_up_us_per_write": 0.024
+        },
+        "update_from_small": {
+          "engine_us_per_boundary": -17346.988,
+          "engine_us_per_write": 34.049,
+          "follow_up_us_per_write": 0.027
+        }
+      },
+      "payload_bytes": 4423,
+      "record_bytes": 4639,
+      "reproduced_terms": {
+        "branch_pages_on_path": 17,
+        "leaf_page_bytes": 17587,
+        "leaf_page_bytes_per_record_byte": 3.79,
+        "ns_per_write": {
+          "branch_path_encode_and_hash": 11175.5,
+          "change_encode_and_hash_previous_and_current": 10774.0,
+          "leaf_page_encode_and_hash": 38754.0,
+          "record_clone_and_drop": 7463.0,
+          "record_encode": 3470.5,
+          "value_hash": 3450.5
+        },
+        "record_bytes": 4640
+      },
+      "store_records": 65536,
+      "target_payload_bytes": 4096
+    },
+    {
+      "cases": [
+        {
+          "samples": [
+            {
+              "boundary_ns": 63600,
+              "follow_up_boundary_ns": 24000,
+              "handler_us": 0,
+              "profile_total_us": 62
+            },
+            {
+              "boundary_ns": 62700,
+              "follow_up_boundary_ns": 25200,
+              "handler_us": 0,
+              "profile_total_us": 62
+            },
+            {
+              "boundary_ns": 61800,
+              "follow_up_boundary_ns": 23600,
+              "handler_us": 0,
+              "profile_total_us": 61
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 62.7,
+            "engine_us_median": 62.0,
+            "engine_us_per_write": null,
+            "follow_up_boundary_us_median": 24.0,
+            "handler_us_median": 0.0
+          },
+          "variant": "idle",
+          "writes": 0
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 64777300,
+              "follow_up_boundary_ns": 55400,
+              "handler_us": 31244,
+              "profile_total_us": 64775
+            },
+            {
+              "boundary_ns": 66410200,
+              "follow_up_boundary_ns": 50400,
+              "handler_us": 33388,
+              "profile_total_us": 66409
+            },
+            {
+              "boundary_ns": 65018100,
+              "follow_up_boundary_ns": 49400,
+              "handler_us": 33001,
+              "profile_total_us": 65016
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 65018.1,
+            "engine_us_median": 33021.0,
+            "engine_us_per_write": 33.021,
+            "follow_up_boundary_us_median": 50.4,
+            "handler_us_median": 33001.0
+          },
+          "variant": "update",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 765104000,
+              "follow_up_boundary_ns": 279700,
+              "handler_us": 342007,
+              "profile_total_us": 765102
+            },
+            {
+              "boundary_ns": 726834800,
+              "follow_up_boundary_ns": 262100,
+              "handler_us": 345177,
+              "profile_total_us": 726833
+            },
+            {
+              "boundary_ns": 766984400,
+              "follow_up_boundary_ns": 311100,
+              "handler_us": 343055,
+              "profile_total_us": 766982
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 765104.0,
+            "engine_us_median": 423095.0,
+            "engine_us_per_write": 42.31,
+            "follow_up_boundary_us_median": 279.7,
+            "handler_us_median": 343055.0
+          },
+          "variant": "update",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 3986997500,
+              "follow_up_boundary_ns": 1249800,
+              "handler_us": 1819189,
+              "profile_total_us": 3986995
+            },
+            {
+              "boundary_ns": 4232592100,
+              "follow_up_boundary_ns": 1379500,
+              "handler_us": 1973416,
+              "profile_total_us": 4232590
+            },
+            {
+              "boundary_ns": 4334986800,
+              "follow_up_boundary_ns": 1495200,
+              "handler_us": 2073670,
+              "profile_total_us": 4334985
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 4232592.1,
+            "engine_us_median": 2259174.0,
+            "engine_us_per_write": 45.183,
+            "follow_up_boundary_us_median": 1379.5,
+            "handler_us_median": 1973416.0
+          },
+          "variant": "update",
+          "writes": 50000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 72313800,
+              "follow_up_boundary_ns": 53100,
+              "handler_us": 35239,
+              "profile_total_us": 72312
+            },
+            {
+              "boundary_ns": 81630600,
+              "follow_up_boundary_ns": 62100,
+              "handler_us": 39296,
+              "profile_total_us": 81628
+            },
+            {
+              "boundary_ns": 68840800,
+              "follow_up_boundary_ns": 52100,
+              "handler_us": 33725,
+              "profile_total_us": 68839
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 72313.8,
+            "engine_us_median": 37073.0,
+            "engine_us_per_write": 37.073,
+            "follow_up_boundary_us_median": 53.1,
+            "handler_us_median": 35239.0
+          },
+          "variant": "update_from_small",
+          "writes": 1000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 783493000,
+              "follow_up_boundary_ns": 470200,
+              "handler_us": 357049,
+              "profile_total_us": 783491
+            },
+            {
+              "boundary_ns": 779286400,
+              "follow_up_boundary_ns": 400900,
+              "handler_us": 359535,
+              "profile_total_us": 779284
+            },
+            {
+              "boundary_ns": 772527900,
+              "follow_up_boundary_ns": 420100,
+              "handler_us": 356587,
+              "profile_total_us": 772526
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 779286.4,
+            "engine_us_median": 419749.0,
+            "engine_us_per_write": 41.975,
+            "follow_up_boundary_us_median": 420.1,
+            "handler_us_median": 357049.0
+          },
+          "variant": "update_from_small",
+          "writes": 10000
+        },
+        {
+          "samples": [
+            {
+              "boundary_ns": 4827208900,
+              "follow_up_boundary_ns": 1498900,
+              "handler_us": 2445194,
+              "profile_total_us": 4827206
+            },
+            {
+              "boundary_ns": 4642744600,
+              "follow_up_boundary_ns": 1483700,
+              "handler_us": 2264194,
+              "profile_total_us": 4642742
+            },
+            {
+              "boundary_ns": 4613827600,
+              "follow_up_boundary_ns": 1583900,
+              "handler_us": 2362917,
+              "profile_total_us": 4613825
+            }
+          ],
+          "summary": {
+            "boundary_us_median": 4642744.6,
+            "engine_us_median": 2378548.0,
+            "engine_us_per_write": 47.571,
+            "follow_up_boundary_us_median": 1498.9,
+            "handler_us_median": 2362917.0
+          },
+          "variant": "update_from_small",
+          "writes": 50000
+        }
+      ],
+      "fit_over_writes": {
+        "update": {
+          "engine_us_per_boundary": -21585.899,
+          "engine_us_per_write": 45.575,
+          "follow_up_us_per_write": 0.027
+        },
+        "update_from_small": {
+          "engine_us_per_boundary": -33827.137,
+          "engine_us_per_write": 48.145,
+          "follow_up_us_per_write": 0.029
+        }
+      },
+      "payload_bytes": 8427,
+      "record_bytes": 8643,
+      "reproduced_terms": {
+        "branch_pages_on_path": 17,
+        "leaf_page_bytes": 32184,
+        "leaf_page_bytes_per_record_byte": 3.723,
+        "ns_per_write": {
+          "branch_path_encode_and_hash": 11476.0,
+          "change_encode_and_hash_previous_and_current": 90733.5,
+          "leaf_page_encode_and_hash": 81600.5,
+          "record_clone_and_drop": 13890.0,
+          "record_encode": 7044.0,
+          "value_hash": 4606.0
+        },
+        "record_bytes": 8644
+      },
+      "store_records": 65536,
+      "target_payload_bytes": 8192
+    }
+  ],
+  "source": {
+    "content_hash": "b80e74a254786ee7c86dbf218d844f2c49405a58788a61c04bf8826a1be0a636",
+    "label": "base-183ab38"
+  }
+}

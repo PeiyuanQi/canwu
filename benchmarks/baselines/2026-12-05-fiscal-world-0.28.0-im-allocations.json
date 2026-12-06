@@ -1,0 +1,543 @@
+{
+  "archive_commits": {
+    "256": {
+      "acknowledgement_boundary_allocation_operations": {
+        "median": 1561.0,
+        "min": 1561.0,
+        "p95": 1561.0
+      },
+      "applied": 256,
+      "audit_after_allocation_operations": {
+        "median": 1891.249,
+        "min": 1891.249,
+        "p95": 1891.249
+      },
+      "books": 256,
+      "drain_boundaries": 0,
+      "drain_boundaries_allocation_operations": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "finalize_retention_allocation_operations": {
+        "median": 109.0,
+        "min": 109.0,
+        "p95": 109.0
+      },
+      "prepare_allocation_operations": {
+        "median": 40943.0,
+        "min": 40943.0,
+        "p95": 40943.0
+      },
+      "record_changes": 423,
+      "rejected": 0,
+      "report_records_published": 97,
+      "settlement_boundary_allocation_operations": {
+        "median": 2508479.0,
+        "min": 2508479.0,
+        "p95": 2508479.0
+      },
+      "store_object_bytes": 427004,
+      "store_objects": 210,
+      "verify_and_enqueue_allocation_operations": {
+        "median": 4913029.0,
+        "min": 4913029.0,
+        "p95": 4913029.0
+      }
+    },
+    "4096": {
+      "acknowledgement_boundary_allocation_operations": {
+        "median": 1765.0,
+        "min": 1765.0,
+        "p95": 1765.0
+      },
+      "applied": 4096,
+      "audit_after_allocation_operations": {
+        "median": 1826.542,
+        "min": 1826.542,
+        "p95": 1826.542
+      },
+      "books": 4096,
+      "drain_boundaries": 0,
+      "drain_boundaries_allocation_operations": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "finalize_retention_allocation_operations": {
+        "median": 313.0,
+        "min": 313.0,
+        "p95": 313.0
+      },
+      "prepare_allocation_operations": {
+        "median": 490440.0,
+        "min": 490440.0,
+        "p95": 490440.0
+      },
+      "record_changes": 5505,
+      "rejected": 0,
+      "report_records_published": 1193,
+      "settlement_boundary_allocation_operations": {
+        "median": 4101064.0,
+        "min": 4101064.0,
+        "p95": 4101064.0
+      },
+      "store_object_bytes": 6213397,
+      "store_objects": 2997,
+      "verify_and_enqueue_allocation_operations": {
+        "median": 5728397.0,
+        "min": 5728397.0,
+        "p95": 5728397.0
+      }
+    }
+  },
+  "assessing_bursts": {
+    "1024": {
+      "boundaries": {
+        "admission_boundary_allocation_operations": {
+          "median": 300542.0,
+          "min": 300542.0,
+          "p95": 300542.0
+        },
+        "applied": 1024,
+        "audit_after_allocation_operations": {
+          "median": 1019.948,
+          "min": 1019.948,
+          "p95": 1019.948
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_allocation_operations": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 4043,
+        "rejected": 0,
+        "report_records_published": 2519,
+        "settlement_boundary_allocation_operations": {
+          "median": 1533180.0,
+          "min": 1533180.0,
+          "p95": 1533180.0
+        }
+      },
+      "entries": 1024
+    },
+    "16384": {
+      "boundaries": {
+        "admission_boundary_allocation_operations": {
+          "median": 2695115.0,
+          "min": 2695115.0,
+          "p95": 2695115.0
+        },
+        "applied": 16384,
+        "audit_after_allocation_operations": {
+          "median": 1387.199,
+          "min": 1387.199,
+          "p95": 1387.199
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_allocation_operations": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 28214,
+        "rejected": 0,
+        "report_records_published": 11271,
+        "settlement_boundary_allocation_operations": {
+          "median": 11086095.0,
+          "min": 11086095.0,
+          "p95": 11086095.0
+        }
+      },
+      "entries": 16384
+    },
+    "4096": {
+      "boundaries": {
+        "admission_boundary_allocation_operations": {
+          "median": 916754.0,
+          "min": 916754.0,
+          "p95": 916754.0
+        },
+        "applied": 4096,
+        "audit_after_allocation_operations": {
+          "median": 1085.917,
+          "min": 1085.917,
+          "p95": 1085.917
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_allocation_operations": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 10809,
+        "rejected": 0,
+        "report_records_published": 6642,
+        "settlement_boundary_allocation_operations": {
+          "median": 4121010.0,
+          "min": 4121010.0,
+          "p95": 4121010.0
+        }
+      },
+      "entries": 4096
+    },
+    "64": {
+      "boundaries": {
+        "admission_boundary_allocation_operations": {
+          "median": 35865.0,
+          "min": 35865.0,
+          "p95": 35865.0
+        },
+        "applied": 64,
+        "audit_after_allocation_operations": {
+          "median": 941.985,
+          "min": 941.985,
+          "p95": 941.985
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_allocation_operations": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 443,
+        "rejected": 0,
+        "report_records_published": 230,
+        "settlement_boundary_allocation_operations": {
+          "median": 182309.0,
+          "min": 182309.0,
+          "p95": 182309.0
+        }
+      },
+      "entries": 64
+    },
+    "all": {
+      "boundaries": {
+        "admission_boundary_allocation_operations": {
+          "median": 6486520.0,
+          "min": 6486520.0,
+          "p95": 6486520.0
+        },
+        "applied": 50000,
+        "audit_after_allocation_operations": {
+          "median": 2044.612,
+          "min": 2044.612,
+          "p95": 2044.612
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_allocation_operations": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 63326,
+        "rejected": 0,
+        "report_records_published": 12416,
+        "settlement_boundary_allocation_operations": {
+          "median": 26340480.0,
+          "min": 26340480.0,
+          "p95": 26340480.0
+        }
+      },
+      "entries": 50000
+    },
+    "spread_day": {
+      "boundaries": {
+        "admission_boundary_allocation_operations": {
+          "median": 60953.0,
+          "min": 60953.0,
+          "p95": 60953.0
+        },
+        "applied": 137,
+        "audit_after_allocation_operations": {
+          "median": 969.044,
+          "min": 969.044,
+          "p95": 969.044
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_allocation_operations": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 854,
+        "rejected": 0,
+        "report_records_published": 458,
+        "settlement_boundary_allocation_operations": {
+          "median": 331821.0,
+          "min": 331821.0,
+          "p95": 331821.0
+        }
+      },
+      "entries": 137
+    }
+  },
+  "close_every_book": {
+    "admission_boundary_allocation_operations": {
+      "median": 7480230.0,
+      "min": 7480230.0,
+      "p95": 7480230.0
+    },
+    "applied": 50000,
+    "audit_after_allocation_operations": {
+      "median": 2682.574,
+      "min": 2682.574,
+      "p95": 2682.574
+    },
+    "drain_boundaries": 0,
+    "drain_boundaries_allocation_operations": {
+      "median": 0.0,
+      "min": 0.0,
+      "p95": 0.0
+    },
+    "record_changes": 55126,
+    "rejected": 0,
+    "report_records_published": 0,
+    "settlement_boundary_allocation_operations": {
+      "median": 23646210.0,
+      "min": 23646210.0,
+      "p95": 23646210.0
+    }
+  },
+  "dimensions": {
+    "courts": "scope",
+    "cycle": "annual, one cycle",
+    "institutions": 4200,
+    "largest_partition_scopes": 6000,
+    "observers": 4000,
+    "partitions": 200,
+    "report_cadence": "on change",
+    "scopes": 50000
+  },
+  "idle_boundary": {
+    "every_scope_assessed": {
+      "boundary_allocation_operations": {
+        "median": 422.0,
+        "min": 422.0,
+        "p95": 423.0
+      }
+    },
+    "initial": {
+      "boundary_allocation_operations": {
+        "median": 422.0,
+        "min": 421.0,
+        "p95": 423.0
+      }
+    }
+  },
+  "initial_report_publication": {
+    "applied": 0,
+    "audit_after_allocation_operations": {
+      "median": 959.961,
+      "min": 959.961,
+      "p95": 959.961
+    },
+    "drain_boundaries": 0,
+    "drain_boundaries_allocation_operations": {
+      "median": 0.0,
+      "min": 0.0,
+      "p95": 0.0
+    },
+    "record_changes": 2563,
+    "rejected": 0,
+    "report_records_published": 0,
+    "settlement_boundary_allocation_operations": {
+      "median": 480659.0,
+      "min": 480659.0,
+      "p95": 480659.0
+    }
+  },
+  "machine": "local-windows-x86_64",
+  "metric": "allocation_operations",
+  "preset": "world",
+  "profile": "fiscal-world",
+  "receipt_boundaries": {
+    "1024": {
+      "applied": 1024,
+      "audit_after_allocation_operations": {
+        "median": 2494.092,
+        "min": 2494.092,
+        "p95": 2494.092
+      },
+      "drain_boundaries": 0,
+      "drain_boundaries_allocation_operations": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "record_changes": 4359,
+      "rejected": 0,
+      "report_records_published": 2519,
+      "settlement_boundary_allocation_operations": {
+        "median": 4235798.0,
+        "min": 4235798.0,
+        "p95": 4235798.0
+      }
+    },
+    "16384": {
+      "applied": 16384,
+      "audit_after_allocation_operations": {
+        "median": 3760.97,
+        "min": 3760.97,
+        "p95": 3760.97
+      },
+      "drain_boundaries": 0,
+      "drain_boundaries_allocation_operations": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "record_changes": 40973,
+      "rejected": 0,
+      "report_records_published": 11271,
+      "settlement_boundary_allocation_operations": {
+        "median": 19568599.0,
+        "min": 19568599.0,
+        "p95": 19568599.0
+      }
+    }
+  },
+  "recorded_on": "2026-12-05",
+  "samples": 3,
+  "seed": 4049338390,
+  "state": {
+    "activation_allocation_operations": 35472612.0,
+    "audit_every_record_allocation_operations": 975.5212,
+    "every_scope_assessed": {
+      "fiscal_record_json_bytes": 57874522,
+      "fiscal_records": 67991,
+      "largest_record": {
+        "json_bytes": 68023,
+        "record": "canwu.fiscal.catalog:primary"
+      },
+      "per_kind": {
+        "archive": {
+          "json_bytes": 125,
+          "largest_json_bytes": 125,
+          "records": 1
+        },
+        "catalog": {
+          "json_bytes": 68023,
+          "largest_json_bytes": 68023,
+          "records": 1
+        },
+        "directory": {
+          "json_bytes": 284368,
+          "largest_json_bytes": 427,
+          "records": 2612
+        },
+        "index": {
+          "json_bytes": 1909994,
+          "largest_json_bytes": 15431,
+          "records": 4414
+        },
+        "jurisdiction": {
+          "json_bytes": 29672,
+          "largest_json_bytes": 154,
+          "records": 200
+        },
+        "ledger": {
+          "json_bytes": 51371792,
+          "largest_json_bytes": 1029,
+          "records": 50000
+        },
+        "observer": {
+          "json_bytes": 2392125,
+          "largest_json_bytes": 10449,
+          "records": 4000
+        },
+        "office": {
+          "json_bytes": 1812950,
+          "largest_json_bytes": 441,
+          "records": 4200
+        },
+        "report-queue": {
+          "json_bytes": 5122,
+          "largest_json_bytes": 2,
+          "records": 2561
+        },
+        "report-schedule": {
+          "json_bytes": 2,
+          "largest_json_bytes": 2,
+          "records": 1
+        },
+        "root": {
+          "json_bytes": 349,
+          "largest_json_bytes": 349,
+          "records": 1
+        }
+      }
+    },
+    "fork_allocation_operations": 1502.0,
+    "initial": {
+      "fiscal_record_json_bytes": 34073587,
+      "fiscal_records": 67991,
+      "largest_record": {
+        "json_bytes": 68023,
+        "record": "canwu.fiscal.catalog:primary"
+      },
+      "per_kind": {
+        "archive": {
+          "json_bytes": 125,
+          "largest_json_bytes": 125,
+          "records": 1
+        },
+        "catalog": {
+          "json_bytes": 68023,
+          "largest_json_bytes": 68023,
+          "records": 1
+        },
+        "directory": {
+          "json_bytes": 284368,
+          "largest_json_bytes": 427,
+          "records": 2612
+        },
+        "index": {
+          "json_bytes": 1909994,
+          "largest_json_bytes": 15431,
+          "records": 4414
+        },
+        "jurisdiction": {
+          "json_bytes": 29672,
+          "largest_json_bytes": 154,
+          "records": 200
+        },
+        "ledger": {
+          "json_bytes": 28221792,
+          "largest_json_bytes": 566,
+          "records": 50000
+        },
+        "observer": {
+          "json_bytes": 1972637,
+          "largest_json_bytes": 3632,
+          "records": 4000
+        },
+        "office": {
+          "json_bytes": 1341449,
+          "largest_json_bytes": 327,
+          "records": 4200
+        },
+        "report-queue": {
+          "json_bytes": 209293,
+          "largest_json_bytes": 321,
+          "records": 2561
+        },
+        "report-schedule": {
+          "json_bytes": 35868,
+          "largest_json_bytes": 35868,
+          "records": 1
+        },
+        "root": {
+          "json_bytes": 366,
+          "largest_json_bytes": 366,
+          "records": 1
+        }
+      }
+    },
+    "partition_allocation_operations": 5967967.0,
+    "restore_allocation_operations": 182891765.0,
+    "snapshot_encode_allocation_operations": 3791.7474,
+    "snapshot_json_bytes": 990172299
+  }
+}

@@ -1,0 +1,852 @@
+{
+  "archive_commits": {
+    "256": {
+      "acknowledgement_boundary_ms": {
+        "median": 0.258,
+        "min": 0.254,
+        "p95": 0.258
+      },
+      "applied": 256,
+      "audit_after_ms": {
+        "median": 1792.465,
+        "min": 1792.465,
+        "p95": 1792.465
+      },
+      "books": 256,
+      "drain_boundaries": 0,
+      "drain_boundaries_ms": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "finalize_retention_ms": {
+        "median": 0.034,
+        "min": 0.033,
+        "p95": 0.034
+      },
+      "prepare_ms": {
+        "median": 63.199,
+        "min": 63.176,
+        "p95": 63.199
+      },
+      "record_changes": 423,
+      "rejected": 0,
+      "report_records_published": 97,
+      "settlement_boundary_ms": {
+        "median": 190.575,
+        "min": 188.628,
+        "p95": 190.575
+      },
+      "settlement_engine_ms": {
+        "median": 175.549,
+        "min": 174.947,
+        "p95": 175.549
+      },
+      "settlement_fiscal_handler_ms": {
+        "materialize-fiscal-reports-v1": {
+          "median": 1.983,
+          "min": 1.964,
+          "p95": 1.983
+        },
+        "settle-fiscal-ingress-v1": {
+          "median": 12.467,
+          "min": 11.714,
+          "p95": 12.467
+        }
+      },
+      "settlement_fiscal_handlers_ms": {
+        "median": 14.45,
+        "min": 13.678,
+        "p95": 14.45
+      },
+      "store_object_bytes": 427004,
+      "store_objects": 210,
+      "verify_and_enqueue_ms": {
+        "median": 385.404,
+        "min": 383.221,
+        "p95": 385.404
+      }
+    },
+    "4096": {
+      "acknowledgement_boundary_ms": {
+        "median": 1.101,
+        "min": 1.051,
+        "p95": 1.101
+      },
+      "applied": 4096,
+      "audit_after_ms": {
+        "median": 1745.158,
+        "min": 1745.158,
+        "p95": 1745.158
+      },
+      "books": 4096,
+      "drain_boundaries": 0,
+      "drain_boundaries_ms": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "finalize_retention_ms": {
+        "median": 0.078,
+        "min": 0.068,
+        "p95": 0.078
+      },
+      "prepare_ms": {
+        "median": 158.586,
+        "min": 158.136,
+        "p95": 158.586
+      },
+      "record_changes": 5505,
+      "rejected": 0,
+      "report_records_published": 1193,
+      "settlement_boundary_ms": {
+        "median": 477.879,
+        "min": 471.872,
+        "p95": 477.879
+      },
+      "settlement_engine_ms": {
+        "median": 309.284,
+        "min": 304.491,
+        "p95": 309.284
+      },
+      "settlement_fiscal_handler_ms": {
+        "materialize-fiscal-reports-v1": {
+          "median": 17.341,
+          "min": 17.135,
+          "p95": 17.341
+        },
+        "settle-fiscal-ingress-v1": {
+          "median": 150.568,
+          "min": 150.242,
+          "p95": 150.568
+        }
+      },
+      "settlement_fiscal_handlers_ms": {
+        "median": 168.591,
+        "min": 167.377,
+        "p95": 168.591
+      },
+      "store_object_bytes": 6213397,
+      "store_objects": 2997,
+      "verify_and_enqueue_ms": {
+        "median": 614.325,
+        "min": 604.503,
+        "p95": 614.325
+      }
+    }
+  },
+  "assessing_bursts": {
+    "1024": {
+      "boundaries": {
+        "admission_boundary_ms": {
+          "median": 31.263,
+          "min": 30.078,
+          "p95": 31.263
+        },
+        "admission_fiscal_handlers_ms": {
+          "median": 11.029,
+          "min": 10.488,
+          "p95": 11.029
+        },
+        "applied": 1024,
+        "audit_after_ms": {
+          "median": 1012.539,
+          "min": 1012.539,
+          "p95": 1012.539
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_ms": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 4043,
+        "rejected": 0,
+        "report_records_published": 2519,
+        "settlement_boundary_ms": {
+          "median": 242.084,
+          "min": 233.143,
+          "p95": 242.084
+        },
+        "settlement_engine_ms": {
+          "median": 131.18,
+          "min": 126.879,
+          "p95": 131.18
+        },
+        "settlement_fiscal_handler_ms": {
+          "materialize-fiscal-reports-v1": {
+            "median": 67.812,
+            "min": 65.582,
+            "p95": 67.812
+          },
+          "settle-fiscal-ingress-v1": {
+            "median": 41.245,
+            "min": 40.629,
+            "p95": 41.245
+          }
+        },
+        "settlement_fiscal_handlers_ms": {
+          "median": 110.852,
+          "min": 106.211,
+          "p95": 110.852
+        }
+      },
+      "entries": 1024
+    },
+    "16384": {
+      "boundaries": {
+        "admission_boundary_ms": {
+          "median": 253.924,
+          "min": 253.594,
+          "p95": 253.924
+        },
+        "admission_fiscal_handlers_ms": {
+          "median": 111.647,
+          "min": 110.652,
+          "p95": 111.647
+        },
+        "applied": 16384,
+        "audit_after_ms": {
+          "median": 1283.706,
+          "min": 1283.706,
+          "p95": 1283.706
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_ms": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 28214,
+        "rejected": 0,
+        "report_records_published": 11271,
+        "settlement_boundary_ms": {
+          "median": 2220.958,
+          "min": 2076.474,
+          "p95": 2220.958
+        },
+        "settlement_engine_ms": {
+          "median": 941.019,
+          "min": 930.011,
+          "p95": 941.019
+        },
+        "settlement_fiscal_handler_ms": {
+          "materialize-fiscal-reports-v1": {
+            "median": 286.337,
+            "min": 282.914,
+            "p95": 286.337
+          },
+          "settle-fiscal-ingress-v1": {
+            "median": 934.281,
+            "min": 863.147,
+            "p95": 934.281
+          }
+        },
+        "settlement_fiscal_handlers_ms": {
+          "median": 1220.618,
+          "min": 1146.061,
+          "p95": 1220.618
+        }
+      },
+      "entries": 16384
+    },
+    "4096": {
+      "boundaries": {
+        "admission_boundary_ms": {
+          "median": 92.045,
+          "min": 90.698,
+          "p95": 92.045
+        },
+        "admission_fiscal_handlers_ms": {
+          "median": 35.509,
+          "min": 34.712,
+          "p95": 35.509
+        },
+        "applied": 4096,
+        "audit_after_ms": {
+          "median": 1052.682,
+          "min": 1052.682,
+          "p95": 1052.682
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_ms": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 10809,
+        "rejected": 0,
+        "report_records_published": 6642,
+        "settlement_boundary_ms": {
+          "median": 704.298,
+          "min": 690.505,
+          "p95": 704.298
+        },
+        "settlement_engine_ms": {
+          "median": 372.833,
+          "min": 363.775,
+          "p95": 372.833
+        },
+        "settlement_fiscal_handler_ms": {
+          "materialize-fiscal-reports-v1": {
+            "median": 152.457,
+            "min": 152.338,
+            "p95": 152.457
+          },
+          "settle-fiscal-ingress-v1": {
+            "median": 178.97,
+            "min": 174.103,
+            "p95": 178.97
+          }
+        },
+        "settlement_fiscal_handlers_ms": {
+          "median": 331.308,
+          "min": 326.56,
+          "p95": 331.308
+        }
+      },
+      "entries": 4096
+    },
+    "64": {
+      "boundaries": {
+        "admission_boundary_ms": {
+          "median": 2.839,
+          "min": 2.529,
+          "p95": 2.839
+        },
+        "admission_fiscal_handlers_ms": {
+          "median": 0.597,
+          "min": 0.573,
+          "p95": 0.597
+        },
+        "applied": 64,
+        "audit_after_ms": {
+          "median": 919.992,
+          "min": 919.992,
+          "p95": 919.992
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_ms": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 443,
+        "rejected": 0,
+        "report_records_published": 230,
+        "settlement_boundary_ms": {
+          "median": 20.445,
+          "min": 18.129,
+          "p95": 20.445
+        },
+        "settlement_engine_ms": {
+          "median": 12.881,
+          "min": 11.417,
+          "p95": 12.881
+        },
+        "settlement_fiscal_handler_ms": {
+          "materialize-fiscal-reports-v1": {
+            "median": 5.061,
+            "min": 4.334,
+            "p95": 5.061
+          },
+          "settle-fiscal-ingress-v1": {
+            "median": 2.454,
+            "min": 2.372,
+            "p95": 2.454
+          }
+        },
+        "settlement_fiscal_handlers_ms": {
+          "median": 7.56,
+          "min": 6.706,
+          "p95": 7.56
+        }
+      },
+      "entries": 64
+    },
+    "all": {
+      "boundaries": {
+        "admission_boundary_ms": {
+          "median": 575.366,
+          "min": 565.31,
+          "p95": 575.366
+        },
+        "admission_fiscal_handlers_ms": {
+          "median": 292.26,
+          "min": 284.2,
+          "p95": 292.26
+        },
+        "applied": 50000,
+        "audit_after_ms": {
+          "median": 1911.565,
+          "min": 1911.565,
+          "p95": 1911.565
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_ms": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 63326,
+        "rejected": 0,
+        "report_records_published": 12416,
+        "settlement_boundary_ms": {
+          "median": 5572.448,
+          "min": 5477.865,
+          "p95": 5572.448
+        },
+        "settlement_engine_ms": {
+          "median": 1975.312,
+          "min": 1967.095,
+          "p95": 1975.312
+        },
+        "settlement_fiscal_handler_ms": {
+          "materialize-fiscal-reports-v1": {
+            "median": 476.977,
+            "min": 473.713,
+            "p95": 476.977
+          },
+          "settle-fiscal-ingress-v1": {
+            "median": 3033.055,
+            "min": 3032.865,
+            "p95": 3033.055
+          }
+        },
+        "settlement_fiscal_handlers_ms": {
+          "median": 3520.717,
+          "min": 3510.032,
+          "p95": 3520.717
+        }
+      },
+      "entries": 50000
+    },
+    "spread_day": {
+      "boundaries": {
+        "admission_boundary_ms": {
+          "median": 5.427,
+          "min": 5.334,
+          "p95": 5.427
+        },
+        "admission_fiscal_handlers_ms": {
+          "median": 1.457,
+          "min": 1.296,
+          "p95": 1.457
+        },
+        "applied": 137,
+        "audit_after_ms": {
+          "median": 932.9,
+          "min": 932.9,
+          "p95": 932.9
+        },
+        "drain_boundaries": 0,
+        "drain_boundaries_ms": {
+          "median": 0.0,
+          "min": 0.0,
+          "p95": 0.0
+        },
+        "record_changes": 854,
+        "rejected": 0,
+        "report_records_published": 458,
+        "settlement_boundary_ms": {
+          "median": 38.825,
+          "min": 38.405,
+          "p95": 38.825
+        },
+        "settlement_engine_ms": {
+          "median": 23.167,
+          "min": 22.932,
+          "p95": 23.167
+        },
+        "settlement_fiscal_handler_ms": {
+          "materialize-fiscal-reports-v1": {
+            "median": 10.583,
+            "min": 10.188,
+            "p95": 10.583
+          },
+          "settle-fiscal-ingress-v1": {
+            "median": 5.029,
+            "min": 5.022,
+            "p95": 5.029
+          }
+        },
+        "settlement_fiscal_handlers_ms": {
+          "median": 15.882,
+          "min": 15.217,
+          "p95": 15.882
+        }
+      },
+      "entries": 137
+    }
+  },
+  "close_every_book": {
+    "admission_boundary_ms": {
+      "median": 745.764,
+      "min": 736.177,
+      "p95": 745.764
+    },
+    "admission_fiscal_handlers_ms": {
+      "median": 311.199,
+      "min": 310.541,
+      "p95": 311.199
+    },
+    "applied": 50000,
+    "audit_after_ms": {
+      "median": 2613.212,
+      "min": 2613.212,
+      "p95": 2613.212
+    },
+    "drain_boundaries": 0,
+    "drain_boundaries_ms": {
+      "median": 0.0,
+      "min": 0.0,
+      "p95": 0.0
+    },
+    "record_changes": 55126,
+    "rejected": 0,
+    "report_records_published": 0,
+    "settlement_boundary_ms": {
+      "median": 5438.804,
+      "min": 5372.919,
+      "p95": 5438.804
+    },
+    "settlement_engine_ms": {
+      "median": 1591.959,
+      "min": 1566.213,
+      "p95": 1591.959
+    },
+    "settlement_fiscal_handler_ms": {
+      "materialize-fiscal-reports-v1": {
+        "median": 361.205,
+        "min": 358.274,
+        "p95": 361.205
+      },
+      "settle-fiscal-ingress-v1": {
+        "median": 3513.836,
+        "min": 3417.947,
+        "p95": 3513.836
+      }
+    },
+    "settlement_fiscal_handlers_ms": {
+      "median": 3872.11,
+      "min": 3780.552,
+      "p95": 3872.11
+    }
+  },
+  "dimensions": {
+    "courts": "scope",
+    "cycle": "annual, one cycle",
+    "institutions": 4200,
+    "largest_partition_scopes": 6000,
+    "observers": 4000,
+    "partitions": 200,
+    "report_cadence": "on change",
+    "scopes": 50000
+  },
+  "idle_boundary": {
+    "every_scope_assessed": {
+      "boundary_ms": {
+        "median": 0.033,
+        "min": 0.032,
+        "p95": 0.041
+      },
+      "fiscal_handlers_ms": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      }
+    },
+    "initial": {
+      "boundary_ms": {
+        "median": 0.033,
+        "min": 0.032,
+        "p95": 0.039
+      },
+      "fiscal_handlers_ms": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      }
+    }
+  },
+  "initial_report_publication": {
+    "applied": 0,
+    "audit_after_ms": {
+      "median": 910.165,
+      "min": 910.165,
+      "p95": 910.165
+    },
+    "drain_boundaries": 0,
+    "drain_boundaries_ms": {
+      "median": 0.0,
+      "min": 0.0,
+      "p95": 0.0
+    },
+    "record_changes": 2563,
+    "rejected": 0,
+    "report_records_published": 0,
+    "settlement_boundary_ms": {
+      "median": 75.875,
+      "min": 75.875,
+      "p95": 75.875
+    },
+    "settlement_engine_ms": {
+      "median": 33.788,
+      "min": 33.788,
+      "p95": 33.788
+    },
+    "settlement_fiscal_handler_ms": {
+      "materialize-fiscal-reports-v1": {
+        "median": 42.072,
+        "min": 42.072,
+        "p95": 42.072
+      },
+      "settle-fiscal-ingress-v1": {
+        "median": 0.007,
+        "min": 0.007,
+        "p95": 0.007
+      }
+    },
+    "settlement_fiscal_handlers_ms": {
+      "median": 42.079,
+      "min": 42.079,
+      "p95": 42.079
+    }
+  },
+  "machine": "local-windows-x86_64",
+  "metric": "elapsed_ms",
+  "preset": "world",
+  "profile": "fiscal-world",
+  "receipt_boundaries": {
+    "1024": {
+      "applied": 1024,
+      "audit_after_ms": {
+        "median": 2394.287,
+        "min": 2394.287,
+        "p95": 2394.287
+      },
+      "drain_boundaries": 0,
+      "drain_boundaries_ms": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "record_changes": 4359,
+      "rejected": 0,
+      "report_records_published": 2519,
+      "settlement_boundary_ms": {
+        "median": 701.067,
+        "min": 637.647,
+        "p95": 701.067
+      },
+      "settlement_engine_ms": {
+        "median": 438.558,
+        "min": 399.181,
+        "p95": 438.558
+      },
+      "settlement_fiscal_handler_ms": {
+        "materialize-fiscal-reports-v1": {
+          "median": 178.179,
+          "min": 176.787,
+          "p95": 178.179
+        },
+        "settle-fiscal-ingress-v1": {
+          "median": 62.703,
+          "min": 61.676,
+          "p95": 62.703
+        }
+      },
+      "settlement_fiscal_handlers_ms": {
+        "median": 240.882,
+        "min": 238.463,
+        "p95": 240.882
+      }
+    },
+    "16384": {
+      "applied": 16384,
+      "audit_after_ms": {
+        "median": 3722.13,
+        "min": 3722.13,
+        "p95": 3722.13
+      },
+      "drain_boundaries": 0,
+      "drain_boundaries_ms": {
+        "median": 0.0,
+        "min": 0.0,
+        "p95": 0.0
+      },
+      "record_changes": 40973,
+      "rejected": 0,
+      "report_records_published": 11271,
+      "settlement_boundary_ms": {
+        "median": 3584.845,
+        "min": 3545.367,
+        "p95": 3584.845
+      },
+      "settlement_engine_ms": {
+        "median": 1830.37,
+        "min": 1820.49,
+        "p95": 1830.37
+      },
+      "settlement_fiscal_handler_ms": {
+        "materialize-fiscal-reports-v1": {
+          "median": 539.641,
+          "min": 533.088,
+          "p95": 539.641
+        },
+        "settle-fiscal-ingress-v1": {
+          "median": 1224.71,
+          "min": 1181.902,
+          "p95": 1224.71
+        }
+      },
+      "settlement_fiscal_handlers_ms": {
+        "median": 1764.351,
+        "min": 1714.99,
+        "p95": 1764.351
+      }
+    }
+  },
+  "recorded_on": "2026-12-05",
+  "samples": 3,
+  "seed": 4049338390,
+  "state": {
+    "activation_ms": 5862.2284,
+    "audit_every_record_ms": 955.1638,
+    "every_scope_assessed": {
+      "fiscal_record_json_bytes": 57874522,
+      "fiscal_records": 67991,
+      "largest_record": {
+        "json_bytes": 68023,
+        "record": "canwu.fiscal.catalog:primary"
+      },
+      "per_kind": {
+        "archive": {
+          "json_bytes": 125,
+          "largest_json_bytes": 125,
+          "records": 1
+        },
+        "catalog": {
+          "json_bytes": 68023,
+          "largest_json_bytes": 68023,
+          "records": 1
+        },
+        "directory": {
+          "json_bytes": 284368,
+          "largest_json_bytes": 427,
+          "records": 2612
+        },
+        "index": {
+          "json_bytes": 1909994,
+          "largest_json_bytes": 15431,
+          "records": 4414
+        },
+        "jurisdiction": {
+          "json_bytes": 29672,
+          "largest_json_bytes": 154,
+          "records": 200
+        },
+        "ledger": {
+          "json_bytes": 51371792,
+          "largest_json_bytes": 1029,
+          "records": 50000
+        },
+        "observer": {
+          "json_bytes": 2392125,
+          "largest_json_bytes": 10449,
+          "records": 4000
+        },
+        "office": {
+          "json_bytes": 1812950,
+          "largest_json_bytes": 441,
+          "records": 4200
+        },
+        "report-queue": {
+          "json_bytes": 5122,
+          "largest_json_bytes": 2,
+          "records": 2561
+        },
+        "report-schedule": {
+          "json_bytes": 2,
+          "largest_json_bytes": 2,
+          "records": 1
+        },
+        "root": {
+          "json_bytes": 349,
+          "largest_json_bytes": 349,
+          "records": 1
+        }
+      }
+    },
+    "fork_ms": 0.17029999999999998,
+    "initial": {
+      "fiscal_record_json_bytes": 34073587,
+      "fiscal_records": 67991,
+      "largest_record": {
+        "json_bytes": 68023,
+        "record": "canwu.fiscal.catalog:primary"
+      },
+      "per_kind": {
+        "archive": {
+          "json_bytes": 125,
+          "largest_json_bytes": 125,
+          "records": 1
+        },
+        "catalog": {
+          "json_bytes": 68023,
+          "largest_json_bytes": 68023,
+          "records": 1
+        },
+        "directory": {
+          "json_bytes": 284368,
+          "largest_json_bytes": 427,
+          "records": 2612
+        },
+        "index": {
+          "json_bytes": 1909994,
+          "largest_json_bytes": 15431,
+          "records": 4414
+        },
+        "jurisdiction": {
+          "json_bytes": 29672,
+          "largest_json_bytes": 154,
+          "records": 200
+        },
+        "ledger": {
+          "json_bytes": 28221792,
+          "largest_json_bytes": 566,
+          "records": 50000
+        },
+        "observer": {
+          "json_bytes": 1972637,
+          "largest_json_bytes": 3632,
+          "records": 4000
+        },
+        "office": {
+          "json_bytes": 1341449,
+          "largest_json_bytes": 327,
+          "records": 4200
+        },
+        "report-queue": {
+          "json_bytes": 209293,
+          "largest_json_bytes": 321,
+          "records": 2561
+        },
+        "report-schedule": {
+          "json_bytes": 35868,
+          "largest_json_bytes": 35868,
+          "records": 1
+        },
+        "root": {
+          "json_bytes": 366,
+          "largest_json_bytes": 366,
+          "records": 1
+        }
+      }
+    },
+    "partition_ms": 691.2321000000001,
+    "restore_ms": 34903.8024,
+    "snapshot_encode_ms": 3880.7506,
+    "snapshot_json_bytes": 990172299
+  }
+}

@@ -31,10 +31,10 @@ cargo run -p canwu-reference-world --example starter
 The first build takes a few minutes. The program prints one line:
 
 ```text
-army_location=3 checkpoint=d94eea8fd39af597e254a73ad8c03cda35a38358c987b11a729d307a139bfc6e
+army_location=3 checkpoint=f43b59b7baaabdf8d675f57a6cfa88925effbd3d4cc1efdbd6e105efab9804b4
 ```
 
-Territory `3` is Eastwatch, the army's destination. The `checkpoint` value is the checkpoint hash, a hash of the whole simulation state. The run is deterministic, so running it again prints the same hash.
+Territory `3` is Eastwatch, the army's destination. The `checkpoint` value is the checkpoint hash, a hash of the whole simulation state. The run is deterministic, so running it again prints the same hash. The hash includes the engine and plugin versions, so another Canwu version prints a different one.
 
 ## How it works
 

@@ -1,0 +1,2613 @@
+{
+  "benchmark": "canwu-keyed-draw-retention",
+  "engine_version": "0.28.0",
+  "environment": {
+    "arch": "x86_64",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "cargo_features": [
+      "allocation-counting"
+    ],
+    "logical_cpus": 16,
+    "os": "windows",
+    "profile": "release",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-pc-windows-msvc\nrelease: 1.99.0\nLLVM version: 23.1.1"
+  },
+  "machine": "local-windows-x86_64",
+  "method": {
+    "allocation_scope": "thread-local allocator calls and requested bytes during the operation; setup and post-measurement drops are excluded",
+    "boundary_samples": 3,
+    "checkpoint_journal_restore": "Canwu::from_checkpoint_journal_with_plugins of the run's checkpoint journal",
+    "compact_persistence": "after one seal of the whole run: checkpoint(), prepare_paged_checkpoint against an empty page store, CompactedCanwu::fork where compiled, and seal_evidence of one more Daily boundary",
+    "due_systems": [
+      1,
+      8,
+      32
+    ],
+    "elapsed_scope": "not collected in the allocation-instrumented build",
+    "fresh_keyed_draws_per_system": 1,
+    "keyed_draws_per_filling_boundary": 1000,
+    "live_boundary": "one Daily boundary on a fork of the run, after one unmeasured boundary on that fork",
+    "restore_samples": 1,
+    "run_heap_bytes": "allocation build only: bytes allocated while building the run and still held by it",
+    "sealed_boundary": "one Daily boundary on the sealed run; before each sample the evidence is sealed again and one unmeasured boundary settles",
+    "snapshot_restore": "Canwu::from_snapshot_json_with_plugins of the run's snapshot JSON",
+    "warmup_iterations": 1
+  },
+  "metric_mode": "allocations",
+  "recorded_on": "2026-12-05",
+  "scales": [
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 245,
+              "allocated_bytes": 50234,
+              "allocation_operations": 258,
+              "dealloc_calls": 220,
+              "deallocated_bytes": 49298,
+              "net_retained_bytes_delta": 936,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 245,
+              "allocated_bytes": 50234,
+              "allocation_operations": 258,
+              "dealloc_calls": 220,
+              "deallocated_bytes": 49298,
+              "net_retained_bytes_delta": 936,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 245,
+              "allocated_bytes": 50234,
+              "allocation_operations": 258,
+              "dealloc_calls": 220,
+              "deallocated_bytes": 49298,
+              "net_retained_bytes_delta": 936,
+              "realloc_calls": 13
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 50234,
+            "allocation_operations_median": 258
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 1480,
+              "allocated_bytes": 459157,
+              "allocation_operations": 1496,
+              "dealloc_calls": 1248,
+              "deallocated_bytes": 241510,
+              "net_retained_bytes_delta": 217647,
+              "realloc_calls": 16
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 459157,
+            "allocation_operations_median": 1496
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 909,
+              "allocated_bytes": 353371,
+              "allocation_operations": 919,
+              "dealloc_calls": 813,
+              "deallocated_bytes": 183233,
+              "net_retained_bytes_delta": 170138,
+              "realloc_calls": 10
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 353371,
+            "allocation_operations_median": 919
+          }
+        }
+      ],
+      "due_systems": 1,
+      "retained_keyed_draws": 0,
+      "run_heap_bytes": 202063
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 246,
+              "allocated_bytes": 51826,
+              "allocation_operations": 259,
+              "dealloc_calls": 221,
+              "deallocated_bytes": 50890,
+              "net_retained_bytes_delta": 936,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 246,
+              "allocated_bytes": 51826,
+              "allocation_operations": 259,
+              "dealloc_calls": 221,
+              "deallocated_bytes": 50890,
+              "net_retained_bytes_delta": 936,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 246,
+              "allocated_bytes": 51826,
+              "allocation_operations": 259,
+              "dealloc_calls": 221,
+              "deallocated_bytes": 50890,
+              "net_retained_bytes_delta": 936,
+              "realloc_calls": 13
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 51826,
+            "allocation_operations_median": 259
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 85825,
+              "allocated_bytes": 12350479,
+              "allocation_operations": 95861,
+              "dealloc_calls": 68549,
+              "deallocated_bytes": 10966548,
+              "net_retained_bytes_delta": 1383931,
+              "realloc_calls": 10036
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 12350479,
+            "allocation_operations_median": 95861
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 15191,
+              "allocated_bytes": 4176761,
+              "allocation_operations": 25205,
+              "dealloc_calls": 7063,
+              "deallocated_bytes": 3468231,
+              "net_retained_bytes_delta": 708530,
+              "realloc_calls": 10014
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 4176761,
+            "allocation_operations_median": 25205
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 8941,
+            "allocation_operations_median": 137
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 84014,
+              "allocation_operations": 217,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 73285,
+              "net_retained_bytes_delta": 10729,
+              "realloc_calls": 17
+            },
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 84014,
+              "allocation_operations": 217,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 73285,
+              "net_retained_bytes_delta": 10729,
+              "realloc_calls": 17
+            },
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 84014,
+              "allocation_operations": 217,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 73285,
+              "net_retained_bytes_delta": 10729,
+              "realloc_calls": 17
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 84014,
+            "allocation_operations_median": 217
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 28107,
+            "allocation_operations_median": 151
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 290,
+              "allocated_bytes": 499089,
+              "allocation_operations": 297,
+              "dealloc_calls": 270,
+              "deallocated_bytes": 501288,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            },
+            {
+              "alloc_calls": 301,
+              "allocated_bytes": 502769,
+              "allocation_operations": 308,
+              "dealloc_calls": 278,
+              "deallocated_bytes": 501800,
+              "net_retained_bytes_delta": 969,
+              "realloc_calls": 7
+            },
+            {
+              "alloc_calls": 309,
+              "allocated_bytes": 503281,
+              "allocation_operations": 316,
+              "dealloc_calls": 289,
+              "deallocated_bytes": 505480,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 502769,
+            "allocation_operations_median": 308
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 248,
+              "allocated_bytes": 55010,
+              "allocation_operations": 261,
+              "dealloc_calls": 222,
+              "deallocated_bytes": 52482,
+              "net_retained_bytes_delta": 2528,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 246,
+              "allocated_bytes": 51832,
+              "allocation_operations": 259,
+              "dealloc_calls": 221,
+              "deallocated_bytes": 50894,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 246,
+              "allocated_bytes": 51832,
+              "allocation_operations": 259,
+              "dealloc_calls": 221,
+              "deallocated_bytes": 50894,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 51832,
+            "allocation_operations_median": 259
+          }
+        }
+      ],
+      "due_systems": 1,
+      "retained_keyed_draws": 1000,
+      "run_heap_bytes": 1382994
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 247,
+              "allocated_bytes": 53424,
+              "allocation_operations": 260,
+              "dealloc_calls": 222,
+              "deallocated_bytes": 52486,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 247,
+              "allocated_bytes": 53424,
+              "allocation_operations": 260,
+              "dealloc_calls": 222,
+              "deallocated_bytes": 52486,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 247,
+              "allocated_bytes": 53424,
+              "allocation_operations": 260,
+              "dealloc_calls": 222,
+              "deallocated_bytes": 52486,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 53424,
+            "allocation_operations_median": 260
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 844419,
+              "allocated_bytes": 130228213,
+              "allocation_operations": 944551,
+              "dealloc_calls": 673802,
+              "deallocated_bytes": 114990858,
+              "net_retained_bytes_delta": 15237355,
+              "realloc_calls": 100132
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 130228213,
+            "allocation_operations_median": 944551
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 143272,
+              "allocated_bytes": 38343312,
+              "allocation_operations": 243299,
+              "dealloc_calls": 62875,
+              "deallocated_bytes": 32800034,
+              "net_retained_bytes_delta": 5543278,
+              "realloc_calls": 100027
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 38343312,
+            "allocation_operations_median": 243299
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 8941,
+            "allocation_operations_median": 137
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 100411,
+              "allocation_operations": 218,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 89669,
+              "net_retained_bytes_delta": 10742,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 100411,
+              "allocation_operations": 218,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 89669,
+              "net_retained_bytes_delta": 10742,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 100411,
+              "allocation_operations": 218,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 89669,
+              "net_retained_bytes_delta": 10742,
+              "realloc_calls": 18
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 100411,
+            "allocation_operations_median": 218
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 28107,
+            "allocation_operations_median": 151
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 293,
+              "allocated_bytes": 502258,
+              "allocation_operations": 300,
+              "dealloc_calls": 273,
+              "deallocated_bytes": 504457,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            },
+            {
+              "alloc_calls": 301,
+              "allocated_bytes": 502770,
+              "allocation_operations": 308,
+              "dealloc_calls": 281,
+              "deallocated_bytes": 504969,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            },
+            {
+              "alloc_calls": 309,
+              "allocated_bytes": 503282,
+              "allocation_operations": 316,
+              "dealloc_calls": 289,
+              "deallocated_bytes": 505481,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 502770,
+            "allocation_operations_median": 308
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 247,
+              "allocated_bytes": 53424,
+              "allocation_operations": 260,
+              "dealloc_calls": 222,
+              "deallocated_bytes": 52486,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 247,
+              "allocated_bytes": 53424,
+              "allocation_operations": 260,
+              "dealloc_calls": 222,
+              "deallocated_bytes": 52486,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 247,
+              "allocated_bytes": 53424,
+              "allocation_operations": 260,
+              "dealloc_calls": 222,
+              "deallocated_bytes": 52486,
+              "net_retained_bytes_delta": 938,
+              "realloc_calls": 13
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 53424,
+            "allocation_operations_median": 260
+          }
+        }
+      ],
+      "due_systems": 1,
+      "retained_keyed_draws": 10000,
+      "run_heap_bytes": 15098097
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 248,
+              "allocated_bytes": 55022,
+              "allocation_operations": 261,
+              "dealloc_calls": 223,
+              "deallocated_bytes": 54082,
+              "net_retained_bytes_delta": 940,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 248,
+              "allocated_bytes": 55022,
+              "allocation_operations": 261,
+              "dealloc_calls": 223,
+              "deallocated_bytes": 54082,
+              "net_retained_bytes_delta": 940,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 248,
+              "allocated_bytes": 55022,
+              "allocation_operations": 261,
+              "dealloc_calls": 223,
+              "deallocated_bytes": 54082,
+              "net_retained_bytes_delta": 940,
+              "realloc_calls": 13
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 55022,
+            "allocation_operations_median": 261
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 8430424,
+              "allocated_bytes": 1271976785,
+              "allocation_operations": 9431384,
+              "dealloc_calls": 6726399,
+              "deallocated_bytes": 1138166054,
+              "net_retained_bytes_delta": 133810731,
+              "realloc_calls": 1000960
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 1271976785,
+            "allocation_operations_median": 9431384
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 1424147,
+              "allocated_bytes": 380130806,
+              "allocation_operations": 2424270,
+              "dealloc_calls": 621062,
+              "deallocated_bytes": 326137032,
+              "net_retained_bytes_delta": 53993774,
+              "realloc_calls": 1000123
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 380130806,
+            "allocation_operations_median": 2424270
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 137,
+              "allocated_bytes": 8941,
+              "allocation_operations": 137,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 8637,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 8941,
+            "allocation_operations_median": 137
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 100424,
+              "allocation_operations": 218,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 89669,
+              "net_retained_bytes_delta": 10755,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 100424,
+              "allocation_operations": 218,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 89669,
+              "net_retained_bytes_delta": 10755,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 200,
+              "allocated_bytes": 100424,
+              "allocation_operations": 218,
+              "dealloc_calls": 182,
+              "deallocated_bytes": 89669,
+              "net_retained_bytes_delta": 10755,
+              "realloc_calls": 18
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 100424,
+            "allocation_operations_median": 218
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 151,
+              "allocated_bytes": 28107,
+              "allocation_operations": 151,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 28107,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 28107,
+            "allocation_operations_median": 151
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 293,
+              "allocated_bytes": 502259,
+              "allocation_operations": 300,
+              "dealloc_calls": 273,
+              "deallocated_bytes": 504458,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            },
+            {
+              "alloc_calls": 301,
+              "allocated_bytes": 502771,
+              "allocation_operations": 308,
+              "dealloc_calls": 281,
+              "deallocated_bytes": 504970,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            },
+            {
+              "alloc_calls": 309,
+              "allocated_bytes": 503283,
+              "allocation_operations": 316,
+              "dealloc_calls": 289,
+              "deallocated_bytes": 505482,
+              "net_retained_bytes_delta": -2199,
+              "realloc_calls": 7
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 502771,
+            "allocation_operations_median": 308
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 248,
+              "allocated_bytes": 55022,
+              "allocation_operations": 261,
+              "dealloc_calls": 223,
+              "deallocated_bytes": 54082,
+              "net_retained_bytes_delta": 940,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 248,
+              "allocated_bytes": 55022,
+              "allocation_operations": 261,
+              "dealloc_calls": 223,
+              "deallocated_bytes": 54082,
+              "net_retained_bytes_delta": 940,
+              "realloc_calls": 13
+            },
+            {
+              "alloc_calls": 248,
+              "allocated_bytes": 55022,
+              "allocation_operations": 261,
+              "dealloc_calls": 223,
+              "deallocated_bytes": 54082,
+              "net_retained_bytes_delta": 940,
+              "realloc_calls": 13
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 55022,
+            "allocation_operations_median": 261
+          }
+        }
+      ],
+      "due_systems": 1,
+      "retained_keyed_draws": 100000,
+      "run_heap_bytes": 132789575
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 770,
+              "allocated_bytes": 128669,
+              "allocation_operations": 869,
+              "dealloc_calls": 626,
+              "deallocated_bytes": 119242,
+              "net_retained_bytes_delta": 9427,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 770,
+              "allocated_bytes": 128669,
+              "allocation_operations": 869,
+              "dealloc_calls": 626,
+              "deallocated_bytes": 119242,
+              "net_retained_bytes_delta": 9427,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 770,
+              "allocated_bytes": 128669,
+              "allocation_operations": 869,
+              "dealloc_calls": 626,
+              "deallocated_bytes": 119242,
+              "net_retained_bytes_delta": 9427,
+              "realloc_calls": 99
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 128669,
+            "allocation_operations_median": 869
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 3195,
+              "allocated_bytes": 639724,
+              "allocation_operations": 3229,
+              "dealloc_calls": 2844,
+              "deallocated_bytes": 412234,
+              "net_retained_bytes_delta": 227490,
+              "realloc_calls": 34
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 639724,
+            "allocation_operations_median": 3229
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2330,
+              "allocated_bytes": 508105,
+              "allocation_operations": 2354,
+              "dealloc_calls": 2157,
+              "deallocated_bytes": 331694,
+              "net_retained_bytes_delta": 176411,
+              "realloc_calls": 24
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 508105,
+            "allocation_operations_median": 2354
+          }
+        }
+      ],
+      "due_systems": 8,
+      "retained_keyed_draws": 0,
+      "run_heap_bytes": 211906
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 778,
+              "allocated_bytes": 133341,
+              "allocation_operations": 876,
+              "dealloc_calls": 634,
+              "deallocated_bytes": 127946,
+              "net_retained_bytes_delta": 5395,
+              "realloc_calls": 98
+            },
+            {
+              "alloc_calls": 778,
+              "allocated_bytes": 133341,
+              "allocation_operations": 876,
+              "dealloc_calls": 634,
+              "deallocated_bytes": 127946,
+              "net_retained_bytes_delta": 5395,
+              "realloc_calls": 98
+            },
+            {
+              "alloc_calls": 778,
+              "allocated_bytes": 133341,
+              "allocation_operations": 876,
+              "dealloc_calls": 634,
+              "deallocated_bytes": 127946,
+              "net_retained_bytes_delta": 5395,
+              "realloc_calls": 98
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 133341,
+            "allocation_operations_median": 876
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 87540,
+              "allocated_bytes": 12531046,
+              "allocation_operations": 97594,
+              "dealloc_calls": 70145,
+              "deallocated_bytes": 11137272,
+              "net_retained_bytes_delta": 1393774,
+              "realloc_calls": 10054
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 12531046,
+            "allocation_operations_median": 97594
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 16612,
+              "allocated_bytes": 4331495,
+              "allocation_operations": 26640,
+              "dealloc_calls": 8407,
+              "deallocated_bytes": 3616692,
+              "net_retained_bytes_delta": 714803,
+              "realloc_calls": 10028
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 4331495,
+            "allocation_operations_median": 26640
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 12423,
+            "allocation_operations_median": 179
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107192,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14041,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107192,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14041,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107192,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14041,
+              "realloc_calls": 18
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 107192,
+            "allocation_operations_median": 260
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 34372,
+            "allocation_operations_median": 242
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 453,
+              "allocated_bytes": 513164,
+              "allocation_operations": 463,
+              "dealloc_calls": 426,
+              "deallocated_bytes": 511891,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            },
+            {
+              "alloc_calls": 464,
+              "allocated_bytes": 516844,
+              "allocation_operations": 474,
+              "dealloc_calls": 434,
+              "deallocated_bytes": 512403,
+              "net_retained_bytes_delta": 4441,
+              "realloc_calls": 10
+            },
+            {
+              "alloc_calls": 472,
+              "allocated_bytes": 517356,
+              "allocation_operations": 482,
+              "dealloc_calls": 445,
+              "deallocated_bytes": 516083,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 516844,
+            "allocation_operations_median": 474
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 778,
+              "allocated_bytes": 141405,
+              "allocation_operations": 877,
+              "dealloc_calls": 634,
+              "deallocated_bytes": 131978,
+              "net_retained_bytes_delta": 9427,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 780,
+              "allocated_bytes": 144637,
+              "allocation_operations": 879,
+              "dealloc_calls": 635,
+              "deallocated_bytes": 133602,
+              "net_retained_bytes_delta": 11035,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 778,
+              "allocated_bytes": 141453,
+              "allocation_operations": 877,
+              "dealloc_calls": 634,
+              "deallocated_bytes": 132010,
+              "net_retained_bytes_delta": 9443,
+              "realloc_calls": 99
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 141453,
+            "allocation_operations_median": 877
+          }
+        }
+      ],
+      "due_systems": 8,
+      "retained_keyed_draws": 1000,
+      "run_heap_bytes": 1392837
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 786,
+              "allocated_bytes": 146125,
+              "allocation_operations": 884,
+              "dealloc_calls": 642,
+              "deallocated_bytes": 140714,
+              "net_retained_bytes_delta": 5411,
+              "realloc_calls": 98
+            },
+            {
+              "alloc_calls": 786,
+              "allocated_bytes": 146125,
+              "allocation_operations": 884,
+              "dealloc_calls": 642,
+              "deallocated_bytes": 140714,
+              "net_retained_bytes_delta": 5411,
+              "realloc_calls": 98
+            },
+            {
+              "alloc_calls": 786,
+              "allocated_bytes": 146125,
+              "allocation_operations": 884,
+              "dealloc_calls": 642,
+              "deallocated_bytes": 140714,
+              "net_retained_bytes_delta": 5411,
+              "realloc_calls": 98
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 146125,
+            "allocation_operations_median": 884
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 846134,
+              "allocated_bytes": 130408780,
+              "allocation_operations": 946284,
+              "dealloc_calls": 675398,
+              "deallocated_bytes": 115161582,
+              "net_retained_bytes_delta": 15247198,
+              "realloc_calls": 100150
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 130408780,
+            "allocation_operations_median": 946284
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 144693,
+              "allocated_bytes": 38498046,
+              "allocation_operations": 244734,
+              "dealloc_calls": 64219,
+              "deallocated_bytes": 32948495,
+              "net_retained_bytes_delta": 5549551,
+              "realloc_calls": 100041
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 38498046,
+            "allocation_operations_median": 244734
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 12423,
+            "allocation_operations_median": 179
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107205,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14054,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107205,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14054,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107205,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14054,
+              "realloc_calls": 18
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 107205,
+            "allocation_operations_median": 260
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 34372,
+            "allocation_operations_median": 242
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 456,
+              "allocated_bytes": 516340,
+              "allocation_operations": 466,
+              "dealloc_calls": 429,
+              "deallocated_bytes": 515067,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            },
+            {
+              "alloc_calls": 464,
+              "allocated_bytes": 516852,
+              "allocation_operations": 474,
+              "dealloc_calls": 437,
+              "deallocated_bytes": 515579,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            },
+            {
+              "alloc_calls": 472,
+              "allocated_bytes": 517364,
+              "allocation_operations": 482,
+              "dealloc_calls": 445,
+              "deallocated_bytes": 516091,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 516852,
+            "allocation_operations_median": 474
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 790,
+              "allocated_bytes": 160557,
+              "allocation_operations": 889,
+              "dealloc_calls": 644,
+              "deallocated_bytes": 147930,
+              "net_retained_bytes_delta": 12627,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 786,
+              "allocated_bytes": 154189,
+              "allocation_operations": 885,
+              "dealloc_calls": 642,
+              "deallocated_bytes": 144746,
+              "net_retained_bytes_delta": 9443,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 786,
+              "allocated_bytes": 154189,
+              "allocation_operations": 885,
+              "dealloc_calls": 642,
+              "deallocated_bytes": 144746,
+              "net_retained_bytes_delta": 9443,
+              "realloc_calls": 99
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 154189,
+            "allocation_operations_median": 885
+          }
+        }
+      ],
+      "due_systems": 8,
+      "retained_keyed_draws": 10000,
+      "run_heap_bytes": 15107940
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 794,
+              "allocated_bytes": 158909,
+              "allocation_operations": 892,
+              "dealloc_calls": 650,
+              "deallocated_bytes": 153482,
+              "net_retained_bytes_delta": 5427,
+              "realloc_calls": 98
+            },
+            {
+              "alloc_calls": 794,
+              "allocated_bytes": 158909,
+              "allocation_operations": 892,
+              "dealloc_calls": 650,
+              "deallocated_bytes": 153482,
+              "net_retained_bytes_delta": 5427,
+              "realloc_calls": 98
+            },
+            {
+              "alloc_calls": 794,
+              "allocated_bytes": 158909,
+              "allocation_operations": 892,
+              "dealloc_calls": 650,
+              "deallocated_bytes": 153482,
+              "net_retained_bytes_delta": 5427,
+              "realloc_calls": 98
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 158909,
+            "allocation_operations_median": 892
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 8432139,
+              "allocated_bytes": 1272157352,
+              "allocation_operations": 9433117,
+              "dealloc_calls": 6727995,
+              "deallocated_bytes": 1138336778,
+              "net_retained_bytes_delta": 133820574,
+              "realloc_calls": 1000978
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 1272157352,
+            "allocation_operations_median": 9433117
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 1425568,
+              "allocated_bytes": 380285540,
+              "allocation_operations": 2425705,
+              "dealloc_calls": 622406,
+              "deallocated_bytes": 326285493,
+              "net_retained_bytes_delta": 54000047,
+              "realloc_calls": 1000137
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 380285540,
+            "allocation_operations_median": 2425705
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 179,
+              "allocated_bytes": 12423,
+              "allocation_operations": 179,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 12119,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 12423,
+            "allocation_operations_median": 179
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107218,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14067,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107218,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14067,
+              "realloc_calls": 18
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 107218,
+              "allocation_operations": 260,
+              "dealloc_calls": 224,
+              "deallocated_bytes": 93151,
+              "net_retained_bytes_delta": 14067,
+              "realloc_calls": 18
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 107218,
+            "allocation_operations_median": 260
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 242,
+              "allocated_bytes": 34372,
+              "allocation_operations": 242,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 34372,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 34372,
+            "allocation_operations_median": 242
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 456,
+              "allocated_bytes": 516348,
+              "allocation_operations": 466,
+              "dealloc_calls": 429,
+              "deallocated_bytes": 515075,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            },
+            {
+              "alloc_calls": 464,
+              "allocated_bytes": 516860,
+              "allocation_operations": 474,
+              "dealloc_calls": 437,
+              "deallocated_bytes": 515587,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            },
+            {
+              "alloc_calls": 472,
+              "allocated_bytes": 517372,
+              "allocation_operations": 482,
+              "dealloc_calls": 445,
+              "deallocated_bytes": 516099,
+              "net_retained_bytes_delta": 1273,
+              "realloc_calls": 10
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 516860,
+            "allocation_operations_median": 474
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 796,
+              "allocated_bytes": 170157,
+              "allocation_operations": 895,
+              "dealloc_calls": 651,
+              "deallocated_bytes": 159106,
+              "net_retained_bytes_delta": 11051,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 794,
+              "allocated_bytes": 166973,
+              "allocation_operations": 893,
+              "dealloc_calls": 650,
+              "deallocated_bytes": 157514,
+              "net_retained_bytes_delta": 9459,
+              "realloc_calls": 99
+            },
+            {
+              "alloc_calls": 794,
+              "allocated_bytes": 166973,
+              "allocation_operations": 893,
+              "dealloc_calls": 650,
+              "deallocated_bytes": 157514,
+              "net_retained_bytes_delta": 9459,
+              "realloc_calls": 99
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 166973,
+            "allocation_operations_median": 893
+          }
+        }
+      ],
+      "due_systems": 8,
+      "retained_keyed_draws": 100000,
+      "run_heap_bytes": 132799418
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2574,
+              "allocated_bytes": 421445,
+              "allocation_operations": 2963,
+              "dealloc_calls": 2022,
+              "deallocated_bytes": 384634,
+              "net_retained_bytes_delta": 36811,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2574,
+              "allocated_bytes": 421445,
+              "allocation_operations": 2963,
+              "dealloc_calls": 2022,
+              "deallocated_bytes": 384634,
+              "net_retained_bytes_delta": 36811,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2574,
+              "allocated_bytes": 421445,
+              "allocation_operations": 2963,
+              "dealloc_calls": 2022,
+              "deallocated_bytes": 384634,
+              "net_retained_bytes_delta": 36811,
+              "realloc_calls": 389
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 421445,
+            "allocation_operations_median": 2963
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 15619,
+              "allocated_bytes": 2709360,
+              "allocation_operations": 15705,
+              "dealloc_calls": 14855,
+              "deallocated_bytes": 2437838,
+              "net_retained_bytes_delta": 271522,
+              "realloc_calls": 86
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 2709360,
+            "allocation_operations_median": 15705
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 13746,
+              "allocated_bytes": 2488293,
+              "allocation_operations": 13818,
+              "dealloc_calls": 13304,
+              "deallocated_bytes": 2280090,
+              "net_retained_bytes_delta": 208203,
+              "realloc_calls": 72
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 2488293,
+            "allocation_operations_median": 13818
+          }
+        }
+      ],
+      "due_systems": 32,
+      "retained_keyed_draws": 0,
+      "run_heap_bytes": 255938
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2608,
+              "allocated_bytes": 443317,
+              "allocation_operations": 2996,
+              "dealloc_calls": 2055,
+              "deallocated_bytes": 421042,
+              "net_retained_bytes_delta": 22275,
+              "realloc_calls": 388
+            },
+            {
+              "alloc_calls": 2608,
+              "allocated_bytes": 443317,
+              "allocation_operations": 2996,
+              "dealloc_calls": 2055,
+              "deallocated_bytes": 421042,
+              "net_retained_bytes_delta": 22275,
+              "realloc_calls": 388
+            },
+            {
+              "alloc_calls": 2608,
+              "allocated_bytes": 443317,
+              "allocation_operations": 2996,
+              "dealloc_calls": 2055,
+              "deallocated_bytes": 421042,
+              "net_retained_bytes_delta": 22275,
+              "realloc_calls": 388
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 443317,
+            "allocation_operations_median": 2996
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 99964,
+              "allocated_bytes": 14600682,
+              "allocation_operations": 110070,
+              "dealloc_calls": 82156,
+              "deallocated_bytes": 13162876,
+              "net_retained_bytes_delta": 1437806,
+              "realloc_calls": 10106
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 14600682,
+            "allocation_operations_median": 110070
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 28028,
+              "allocated_bytes": 6311683,
+              "allocation_operations": 38104,
+              "dealloc_calls": 19554,
+              "deallocated_bytes": 5565088,
+              "net_retained_bytes_delta": 746595,
+              "realloc_calls": 10076
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 6311683,
+            "allocation_operations_median": 38104
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 24663,
+            "allocation_operations_median": 323
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163544,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25385,
+              "realloc_calls": 19
+            },
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163544,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25385,
+              "realloc_calls": 19
+            },
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163544,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25385,
+              "realloc_calls": 19
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 163544,
+            "allocation_operations_median": 405
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 61748,
+            "allocation_operations_median": 559
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 1012,
+              "allocated_bytes": 567052,
+              "allocation_operations": 1024,
+              "dealloc_calls": 961,
+              "deallocated_bytes": 559059,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            },
+            {
+              "alloc_calls": 1023,
+              "allocated_bytes": 570732,
+              "allocation_operations": 1035,
+              "dealloc_calls": 969,
+              "deallocated_bytes": 559571,
+              "net_retained_bytes_delta": 11161,
+              "realloc_calls": 12
+            },
+            {
+              "alloc_calls": 1031,
+              "allocated_bytes": 571244,
+              "allocation_operations": 1043,
+              "dealloc_calls": 980,
+              "deallocated_bytes": 563251,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 570732,
+            "allocation_operations_median": 1035
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2608,
+              "allocated_bytes": 475573,
+              "allocation_operations": 2997,
+              "dealloc_calls": 2055,
+              "deallocated_bytes": 437170,
+              "net_retained_bytes_delta": 38403,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2608,
+              "allocated_bytes": 475765,
+              "allocation_operations": 2997,
+              "dealloc_calls": 2055,
+              "deallocated_bytes": 437298,
+              "net_retained_bytes_delta": 38467,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2608,
+              "allocated_bytes": 475765,
+              "allocation_operations": 2997,
+              "dealloc_calls": 2055,
+              "deallocated_bytes": 437298,
+              "net_retained_bytes_delta": 38467,
+              "realloc_calls": 389
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 475765,
+            "allocation_operations_median": 2997
+          }
+        }
+      ],
+      "due_systems": 32,
+      "retained_keyed_draws": 1000,
+      "run_heap_bytes": 1436869
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2642,
+              "allocated_bytes": 497637,
+              "allocation_operations": 3030,
+              "dealloc_calls": 2088,
+              "deallocated_bytes": 473706,
+              "net_retained_bytes_delta": 23931,
+              "realloc_calls": 388
+            },
+            {
+              "alloc_calls": 2642,
+              "allocated_bytes": 497637,
+              "allocation_operations": 3030,
+              "dealloc_calls": 2088,
+              "deallocated_bytes": 473706,
+              "net_retained_bytes_delta": 23931,
+              "realloc_calls": 388
+            },
+            {
+              "alloc_calls": 2642,
+              "allocated_bytes": 497637,
+              "allocation_operations": 3030,
+              "dealloc_calls": 2088,
+              "deallocated_bytes": 473706,
+              "net_retained_bytes_delta": 23931,
+              "realloc_calls": 388
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 497637,
+            "allocation_operations_median": 3030
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 858558,
+              "allocated_bytes": 132478416,
+              "allocation_operations": 958760,
+              "dealloc_calls": 687409,
+              "deallocated_bytes": 117187186,
+              "net_retained_bytes_delta": 15291230,
+              "realloc_calls": 100202
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 132478416,
+            "allocation_operations_median": 958760
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 156109,
+              "allocated_bytes": 40478234,
+              "allocation_operations": 256198,
+              "dealloc_calls": 75366,
+              "deallocated_bytes": 34896891,
+              "net_retained_bytes_delta": 5581343,
+              "realloc_calls": 100089
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 40478234,
+            "allocation_operations_median": 256198
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 24663,
+            "allocation_operations_median": 323
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163557,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25398,
+              "realloc_calls": 19
+            },
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163557,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25398,
+              "realloc_calls": 19
+            },
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163557,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25398,
+              "realloc_calls": 19
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 163557,
+            "allocation_operations_median": 405
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 61748,
+            "allocation_operations_median": 559
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 1015,
+              "allocated_bytes": 570252,
+              "allocation_operations": 1027,
+              "dealloc_calls": 964,
+              "deallocated_bytes": 562259,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            },
+            {
+              "alloc_calls": 1023,
+              "allocated_bytes": 570764,
+              "allocation_operations": 1035,
+              "dealloc_calls": 972,
+              "deallocated_bytes": 562771,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            },
+            {
+              "alloc_calls": 1031,
+              "allocated_bytes": 571276,
+              "allocation_operations": 1043,
+              "dealloc_calls": 980,
+              "deallocated_bytes": 563283,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 570764,
+            "allocation_operations_median": 1035
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2642,
+              "allocated_bytes": 529893,
+              "allocation_operations": 3031,
+              "dealloc_calls": 2088,
+              "deallocated_bytes": 489834,
+              "net_retained_bytes_delta": 40059,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2640,
+              "allocated_bytes": 526709,
+              "allocation_operations": 3029,
+              "dealloc_calls": 2087,
+              "deallocated_bytes": 488242,
+              "net_retained_bytes_delta": 38467,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2638,
+              "allocated_bytes": 523525,
+              "allocation_operations": 3027,
+              "dealloc_calls": 2086,
+              "deallocated_bytes": 486650,
+              "net_retained_bytes_delta": 36875,
+              "realloc_calls": 389
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 526709,
+            "allocation_operations_median": 3029
+          }
+        }
+      ],
+      "due_systems": 32,
+      "retained_keyed_draws": 10000,
+      "run_heap_bytes": 15151972
+    },
+    {
+      "cases": [
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2672,
+              "allocated_bytes": 545589,
+              "allocation_operations": 3060,
+              "dealloc_calls": 2119,
+              "deallocated_bytes": 523186,
+              "net_retained_bytes_delta": 22403,
+              "realloc_calls": 388
+            },
+            {
+              "alloc_calls": 2672,
+              "allocated_bytes": 545589,
+              "allocation_operations": 3060,
+              "dealloc_calls": 2119,
+              "deallocated_bytes": 523186,
+              "net_retained_bytes_delta": 22403,
+              "realloc_calls": 388
+            },
+            {
+              "alloc_calls": 2672,
+              "allocated_bytes": 545589,
+              "allocation_operations": 3060,
+              "dealloc_calls": 2119,
+              "deallocated_bytes": 523186,
+              "net_retained_bytes_delta": 22403,
+              "realloc_calls": 388
+            }
+          ],
+          "name": "live_boundary",
+          "summary": {
+            "allocated_bytes_median": 545589,
+            "allocation_operations_median": 3060
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 8444563,
+              "allocated_bytes": 1274226988,
+              "allocation_operations": 9445593,
+              "dealloc_calls": 6740006,
+              "deallocated_bytes": 1140362382,
+              "net_retained_bytes_delta": 133864606,
+              "realloc_calls": 1001030
+            }
+          ],
+          "name": "snapshot_restore",
+          "summary": {
+            "allocated_bytes_median": 1274226988,
+            "allocation_operations_median": 9445593
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 1436984,
+              "allocated_bytes": 382265728,
+              "allocation_operations": 2437169,
+              "dealloc_calls": 633553,
+              "deallocated_bytes": 328233889,
+              "net_retained_bytes_delta": 54031839,
+              "realloc_calls": 1000185
+            }
+          ],
+          "name": "checkpoint_journal_restore",
+          "summary": {
+            "allocated_bytes_median": 382265728,
+            "allocation_operations_median": 2437169
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 323,
+              "allocated_bytes": 24663,
+              "allocation_operations": 323,
+              "dealloc_calls": 5,
+              "deallocated_bytes": 304,
+              "net_retained_bytes_delta": 24359,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 24663,
+            "allocation_operations_median": 323
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163570,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25411,
+              "realloc_calls": 19
+            },
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163570,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25411,
+              "realloc_calls": 19
+            },
+            {
+              "alloc_calls": 386,
+              "allocated_bytes": 163570,
+              "allocation_operations": 405,
+              "dealloc_calls": 368,
+              "deallocated_bytes": 138159,
+              "net_retained_bytes_delta": 25411,
+              "realloc_calls": 19
+            }
+          ],
+          "name": "compact_paged_checkpoint",
+          "summary": {
+            "allocated_bytes_median": 163570,
+            "allocation_operations_median": 405
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            },
+            {
+              "alloc_calls": 559,
+              "allocated_bytes": 61748,
+              "allocation_operations": 559,
+              "dealloc_calls": 0,
+              "deallocated_bytes": 0,
+              "net_retained_bytes_delta": 61748,
+              "realloc_calls": 0
+            }
+          ],
+          "name": "compact_fork",
+          "summary": {
+            "allocated_bytes_median": 61748,
+            "allocation_operations_median": 559
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 1015,
+              "allocated_bytes": 570284,
+              "allocation_operations": 1027,
+              "dealloc_calls": 964,
+              "deallocated_bytes": 562291,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            },
+            {
+              "alloc_calls": 1023,
+              "allocated_bytes": 570796,
+              "allocation_operations": 1035,
+              "dealloc_calls": 972,
+              "deallocated_bytes": 562803,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            },
+            {
+              "alloc_calls": 1031,
+              "allocated_bytes": 571308,
+              "allocation_operations": 1043,
+              "dealloc_calls": 980,
+              "deallocated_bytes": 563315,
+              "net_retained_bytes_delta": 7993,
+              "realloc_calls": 12
+            }
+          ],
+          "name": "compact_seal",
+          "summary": {
+            "allocated_bytes_median": 570796,
+            "allocation_operations_median": 1035
+          }
+        },
+        {
+          "allocation_samples": [
+            {
+              "alloc_calls": 2674,
+              "allocated_bytes": 581029,
+              "allocation_operations": 3063,
+              "dealloc_calls": 2120,
+              "deallocated_bytes": 540906,
+              "net_retained_bytes_delta": 40123,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2672,
+              "allocated_bytes": 577845,
+              "allocation_operations": 3061,
+              "dealloc_calls": 2119,
+              "deallocated_bytes": 539314,
+              "net_retained_bytes_delta": 38531,
+              "realloc_calls": 389
+            },
+            {
+              "alloc_calls": 2670,
+              "allocated_bytes": 574661,
+              "allocation_operations": 3059,
+              "dealloc_calls": 2118,
+              "deallocated_bytes": 537722,
+              "net_retained_bytes_delta": 36939,
+              "realloc_calls": 389
+            }
+          ],
+          "name": "sealed_boundary",
+          "summary": {
+            "allocated_bytes_median": 577845,
+            "allocation_operations_median": 3061
+          }
+        }
+      ],
+      "due_systems": 32,
+      "retained_keyed_draws": 100000,
+      "run_heap_bytes": 132843450
+    }
+  ],
+  "schema_version": 1,
+  "source": {
+    "content_hash": "19cc83906c83de034762c283745f90575e1724716c4ab1ff04aaf966fed95c8d",
+    "label": "base-183ab38"
+  }
+}

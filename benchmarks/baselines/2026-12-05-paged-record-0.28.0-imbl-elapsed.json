@@ -1,0 +1,425 @@
+{
+  "benchmark": "canwu-paged-records",
+  "engine_version": "0.28.0",
+  "environment": {
+    "arch": "x86_64",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "cargo_features": [],
+    "logical_cpus": 16,
+    "os": "windows",
+    "profile": "release",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-pc-windows-msvc\nrelease: 1.99.0\nLLVM version: 23.1.1"
+  },
+  "machine": "local-windows-x86_64",
+  "method": {
+    "allocation_scope": "not collected in this uninstrumented build",
+    "elapsed_scope": "wall-clock nanoseconds in a build with the default system allocator; setup and post-measurement drops are excluded",
+    "fork": "Canwu::fork of the filled run; the fork is dropped outside the measurement",
+    "fork_first_boundary": "the first Daily boundary on a fresh fork of the filled run, which replaces one small record",
+    "idle_boundary": "one Daily boundary whose system proposes nothing, measured as the writes are",
+    "paged_prepare": "Canwu::prepare_paged_checkpoint into an empty page store, of a run whose store holds exactly the listed records",
+    "paged_restore": "Canwu::from_paged_checkpoint_and_journal_with_plugins from a store that holds the prepared pages",
+    "paged_samples": 5,
+    "records_per_filling_boundary": 4096,
+    "warmup_iterations": 3,
+    "write": "one Daily boundary that replaces one small record with a record whose payload text has the stated bytes, on a fork of the filled run, after one unmeasured boundary on that fork",
+    "write_payload_bytes": [
+      1024,
+      8192,
+      65536,
+      1048576
+    ],
+    "write_samples": 31,
+    "write_store_records": 65536
+  },
+  "metric_mode": "elapsed",
+  "paged": [
+    {
+      "cases": [
+        {
+          "elapsed_samples_ns": [
+            612800,
+            407100,
+            397800,
+            391100,
+            428800
+          ],
+          "name": "paged_prepare",
+          "summary": {
+            "elapsed_ns_max": 612800,
+            "elapsed_ns_median": 407100,
+            "elapsed_ns_min": 391100,
+            "elapsed_ns_p95": 612800
+          }
+        },
+        {
+          "elapsed_samples_ns": [
+            6418200,
+            4996400,
+            5383800,
+            5891900,
+            5209600
+          ],
+          "name": "paged_restore",
+          "summary": {
+            "elapsed_ns_max": 6418200,
+            "elapsed_ns_median": 5383800,
+            "elapsed_ns_min": 4996400,
+            "elapsed_ns_p95": 6418200
+          }
+        }
+      ],
+      "delta_page_bytes": 908421,
+      "delta_pages": 5,
+      "largest_page_bytes": 900407,
+      "payload_bytes": [
+        900000
+      ]
+    },
+    {
+      "cases": [
+        {
+          "elapsed_samples_ns": [
+            19076000,
+            19114200,
+            18932600,
+            19279600,
+            19132800
+          ],
+          "name": "paged_prepare",
+          "summary": {
+            "elapsed_ns_max": 19279600,
+            "elapsed_ns_median": 19114200,
+            "elapsed_ns_min": 18932600,
+            "elapsed_ns_p95": 19279600
+          }
+        },
+        {
+          "elapsed_samples_ns": [
+            195336200,
+            196728700,
+            195568300,
+            196824000,
+            196378800
+          ],
+          "name": "paged_restore",
+          "summary": {
+            "elapsed_ns_max": 196824000,
+            "elapsed_ns_median": 196378800,
+            "elapsed_ns_min": 195336200,
+            "elapsed_ns_p95": 196824000
+          }
+        }
+      ],
+      "delta_page_bytes": 33210436,
+      "delta_pages": 40,
+      "largest_page_bytes": 1048581,
+      "payload_bytes": [
+        1200000,
+        32000000
+      ]
+    }
+  ],
+  "recorded_on": "2026-12-05",
+  "schema_version": 1,
+  "source": {
+    "content_hash": "e99a07561489c60569269a687b6b4686403358925435a288b881147f2149d53c",
+    "label": "after-im-fix1"
+  },
+  "writes": [
+    {
+      "elapsed_samples_ns": [
+        23000,
+        24900,
+        21100,
+        20300,
+        22100,
+        20300,
+        17100,
+        17200,
+        25600,
+        23800,
+        21800,
+        19900,
+        18000,
+        16700,
+        18200,
+        17200,
+        31500,
+        25400,
+        19500,
+        18600,
+        19100,
+        17300,
+        25300,
+        17700,
+        17200,
+        19200,
+        20500,
+        18000,
+        19100,
+        24400,
+        17800
+      ],
+      "name": "fork",
+      "summary": {
+        "elapsed_ns_max": 31500,
+        "elapsed_ns_median": 19500,
+        "elapsed_ns_min": 16700,
+        "elapsed_ns_p95": 25600
+      }
+    },
+    {
+      "elapsed_samples_ns": [
+        57764800,
+        54287000,
+        48562800,
+        46767000,
+        46004600,
+        43645700,
+        39929600,
+        40671500,
+        43265100,
+        45740900,
+        43563500,
+        42606500,
+        40074900,
+        39096300,
+        48324500,
+        38401000,
+        43802500,
+        44637000,
+        42146300,
+        40840900,
+        40343100,
+        39278600,
+        39680100,
+        38592100,
+        38041100,
+        39115800,
+        49410800,
+        38257900,
+        40547700,
+        41969800,
+        39354300
+      ],
+      "name": "fork_first_boundary",
+      "summary": {
+        "elapsed_ns_max": 57764800,
+        "elapsed_ns_median": 41969800,
+        "elapsed_ns_min": 38041100,
+        "elapsed_ns_p95": 54287000
+      }
+    },
+    {
+      "elapsed_samples_ns": [
+        34900,
+        37600,
+        34200,
+        39200,
+        34800,
+        42600,
+        36100,
+        45100,
+        35300,
+        33900,
+        52800,
+        34700,
+        47500,
+        36700,
+        32800,
+        34000,
+        32800,
+        33500,
+        37100,
+        33300,
+        32900,
+        35300,
+        35200,
+        32100,
+        41900,
+        36000,
+        34500,
+        35000,
+        33800,
+        41100,
+        40000
+      ],
+      "name": "idle_boundary",
+      "summary": {
+        "elapsed_ns_max": 52800,
+        "elapsed_ns_median": 35200,
+        "elapsed_ns_min": 32100,
+        "elapsed_ns_p95": 47500
+      }
+    },
+    {
+      "elapsed_samples_ns": [
+        145700,
+        99600,
+        89000,
+        89200,
+        80900,
+        78100,
+        77700,
+        81200,
+        77200,
+        77900,
+        81800,
+        75500,
+        76400,
+        72700,
+        100000,
+        82800,
+        79100,
+        81100,
+        74400,
+        93100,
+        81400,
+        75400,
+        77700,
+        76400,
+        95600,
+        76800,
+        74600,
+        75900,
+        77300,
+        75500,
+        83900
+      ],
+      "name": "write_1024",
+      "summary": {
+        "elapsed_ns_max": 145700,
+        "elapsed_ns_median": 78100,
+        "elapsed_ns_min": 72700,
+        "elapsed_ns_p95": 100000
+      }
+    },
+    {
+      "elapsed_samples_ns": [
+        86100,
+        112200,
+        88400,
+        92100,
+        91700,
+        86300,
+        95000,
+        83800,
+        87800,
+        84600,
+        96200,
+        86600,
+        84700,
+        90400,
+        87000,
+        89700,
+        86900,
+        90400,
+        85600,
+        86100,
+        97000,
+        88000,
+        87500,
+        103700,
+        87100,
+        84600,
+        101500,
+        92400,
+        88500,
+        123900,
+        86900
+      ],
+      "name": "write_8192",
+      "summary": {
+        "elapsed_ns_max": 123900,
+        "elapsed_ns_median": 88000,
+        "elapsed_ns_min": 83800,
+        "elapsed_ns_p95": 112200
+      }
+    },
+    {
+      "elapsed_samples_ns": [
+        119800,
+        142500,
+        123400,
+        190300,
+        133000,
+        155900,
+        121500,
+        129700,
+        118800,
+        115100,
+        117200,
+        119100,
+        119500,
+        138600,
+        122800,
+        206900,
+        139900,
+        168500,
+        174700,
+        191300,
+        153100,
+        163400,
+        135000,
+        135800,
+        129500,
+        127800,
+        122600,
+        124500,
+        116500,
+        126300,
+        119600
+      ],
+      "name": "write_65536",
+      "summary": {
+        "elapsed_ns_max": 206900,
+        "elapsed_ns_median": 129500,
+        "elapsed_ns_min": 115100,
+        "elapsed_ns_p95": 191300
+      }
+    },
+    {
+      "elapsed_samples_ns": [
+        1127800,
+        1240500,
+        1182300,
+        1145300,
+        1153400,
+        1181800,
+        1118200,
+        1103000,
+        1145900,
+        1104900,
+        1095800,
+        1099300,
+        1099300,
+        1112700,
+        1107100,
+        1165400,
+        1102400,
+        1087300,
+        1070700,
+        1081400,
+        1095100,
+        1080900,
+        1087000,
+        1343400,
+        1472000,
+        1155000,
+        1144800,
+        1089200,
+        1108200,
+        1068400,
+        1078800
+      ],
+      "name": "write_1048576",
+      "summary": {
+        "elapsed_ns_max": 1472000,
+        "elapsed_ns_median": 1107100,
+        "elapsed_ns_min": 1068400,
+        "elapsed_ns_p95": 1343400
+      }
+    }
+  ]
+}

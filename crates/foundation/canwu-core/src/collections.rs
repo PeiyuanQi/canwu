@@ -104,9 +104,11 @@ impl<K, V> PersistentOrdMap<K, V> {
     }
 
     /// Whether `self` and `other` share the same root, that is, one is an
-    /// unmodified clone of the other. Equal content does not imply sharing,
-    /// but any two empty collections compare as shared, even ones built
-    /// apart, so a test of sharing needs at least one entry.
+    /// unmodified clone of the other. Equal content does not imply sharing.
+    /// Two empty collections that never held an entry, or that were
+    /// cleared, compare as shared even when built apart; one emptied by
+    /// removing its entries does not. So a test of sharing needs at least
+    /// one entry.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -601,9 +603,11 @@ impl<A> PersistentOrdSet<A> {
     }
 
     /// Whether `self` and `other` share the same root, that is, one is an
-    /// unmodified clone of the other. Equal content does not imply sharing,
-    /// but any two empty collections compare as shared, even ones built
-    /// apart, so a test of sharing needs at least one entry.
+    /// unmodified clone of the other. Equal content does not imply sharing.
+    /// Two empty collections that never held an entry, or that were
+    /// cleared, compare as shared even when built apart; one emptied by
+    /// removing its entries does not. So a test of sharing needs at least
+    /// one entry.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -1236,9 +1240,11 @@ impl<K, V> PersistentHashMap<K, V> {
     }
 
     /// Whether `self` and `other` share the same root, that is, one is an
-    /// unmodified clone of the other. Equal content does not imply sharing,
-    /// but any two empty collections compare as shared, even ones built
-    /// apart, so a test of sharing needs at least one entry.
+    /// unmodified clone of the other. Equal content does not imply sharing.
+    /// Two empty collections that never held an entry, or that were
+    /// cleared, compare as shared even when built apart; one emptied by
+    /// removing its entries does not. So a test of sharing needs at least
+    /// one entry.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -1559,9 +1565,11 @@ impl<A> PersistentHashSet<A> {
     }
 
     /// Whether `self` and `other` share the same root, that is, one is an
-    /// unmodified clone of the other. Equal content does not imply sharing,
-    /// but any two empty collections compare as shared, even ones built
-    /// apart, so a test of sharing needs at least one entry.
+    /// unmodified clone of the other. Equal content does not imply sharing.
+    /// Two empty collections that never held an entry, or that were
+    /// cleared, compare as shared even when built apart; one emptied by
+    /// removing its entries does not. So a test of sharing needs at least
+    /// one entry.
     #[inline]
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
