@@ -62,6 +62,16 @@
 //!    partition) at the canonical 32,768 buckets, so a change to the
 //!    placement hash or to a key's text, which would move stored records
 //!    between buckets without a format change, fails it.
+//! 10. `a_kept_whole_reader_reattaches_across_an_epoch_and_a_budget_revision`
+//!     keeps a whole reader (G-139) and re-attaches it after a lease admission
+//!     gives the keeper's partition its admission epoch, after a second lease
+//!     of the keeper changes that entry again, after the merchant takes and
+//!     releases a lease (an epoch, no acquisition), and after a budget
+//!     revision retires the merchant's partition with its epoch and adds the
+//!     newcomer's. Each
+//!     re-attach decodes only the changed buckets, attaches only their
+//!     entries, and equals the whole root, partitions, epochs, and budget
+//!     totals included.
 
 #![allow(
     clippy::needless_pass_by_value,
@@ -1915,4 +1925,185 @@ fn live_bucket_placement_is_pinned() {
     for (key, bucket) in pinned {
         assert_eq!(resource_live_bucket(&key, buckets), bucket, "{key:?}");
     }
+}
+
+/// The bucket records of `after` that `before` did not hold as they are,
+/// and the entries they store.
+fn changed_bucket_entries(
+    before: &BTreeMap<String, DomainRecord>,
+    after: &BTreeMap<String, DomainRecord>,
+) -> (usize, usize) {
+    let changed: Vec<&DomainRecord> = after
+        .iter()
+        .filter(|(reference, record)| {
+            record.reference.kind.matches_type::<ResourceBucketRecord>()
+                && before.get(*reference) != Some(*record)
+        })
+        .map(|(_, record)| record)
+        .collect();
+    let entries = changed
+        .iter()
+        .map(|record| record.payload["entries"].as_array().map_or(0, Vec::len))
+        .sum();
+    (changed.len(), entries)
+}
+
+/// Re-attaches `kept`, a whole reader kept when the run held `before`, and
+/// checks that it decoded and attached only the changed buckets and equals
+/// the whole root. Returns the changed bucket count and what it kept.
+fn reattached_whole(
+    canwu: &Canwu,
+    kept: KeptResourceRoot,
+    before: &BTreeMap<String, DomainRecord>,
+) -> (usize, KeptResourceRoot) {
+    let (changed, entries) = changed_bucket_entries(before, &resource_records(canwu));
+    let reader = ResourceRootReader::reattach(canwu, kept)
+        .expect("the kept whole reader re-attaches")
+        .expect("resource root");
+    assert_eq!(reader.buckets_decoded(), changed);
+    assert_eq!(reader.records_attached(), entries);
+    let (live, whole) = resource_state(canwu)
+        .expect("resource query")
+        .expect("resource root");
+    assert_eq!(reader.state(), &whole);
+    assert_eq!(reader.live_record(), &live);
+    assert_eq!(reader.state().partition_count(), whole.partition_count());
+    assert_eq!(reader.state().run_budget, whole.run_budget);
+    assert_eq!(
+        reader.state().completion_leases.epochs,
+        whole.completion_leases.epochs
+    );
+    (changed, reader.keep())
+}
+
+#[test]
+fn a_kept_whole_reader_reattaches_across_an_epoch_and_a_budget_revision() {
+    let resource_plugin = plugin();
+    let mut canwu = runtime(139, &resource_plugin, world());
+    let mut reader = ResourceRootReader::load_run(&canwu)
+        .expect("reader")
+        .expect("resource root");
+    reader.attach_all().expect("the whole root attaches");
+    let kept = reader.keep();
+    assert_eq!(
+        state(&canwu)
+            .admission_epoch(&partition_key(KEEPER))
+            .expect("whole"),
+        None
+    );
+
+    // A lease admission gives the keeper's partition its admission epoch.
+    let before = resource_records(&canwu);
+    let at = minute(1);
+    let boundary = next_boundary(&canwu);
+    enqueue_resource_completion_operation(
+        &mut canwu,
+        at,
+        &ResourceCompletionOperationV1::SingleStepLease(single_step(KEEPER, "read", at, boundary)),
+    )
+    .expect("completion ingress");
+    settle(&mut canwu, at);
+    assert!(
+        state(&canwu)
+            .admission_epoch(&partition_key(KEEPER))
+            .expect("whole")
+            .is_some(),
+        "the admission set the keeper's epoch"
+    );
+    let (changed, kept) = reattached_whole(&canwu, kept, &before);
+    assert!(changed >= 1);
+
+    // A second lease of the keeper: its partition entry, with an epoch, is
+    // taken out of the kept state and attached again.
+    let before = resource_records(&canwu);
+    let at = minute(3);
+    let boundary = next_boundary(&canwu);
+    enqueue_resource_completion_operation(
+        &mut canwu,
+        at,
+        &ResourceCompletionOperationV1::SingleStepLease(single_step(
+            KEEPER, "single", at, boundary,
+        )),
+    )
+    .expect("completion ingress");
+    settle(&mut canwu, at);
+    let keeper_bucket = live_bucket_of(&partition_key(KEEPER));
+    assert_ne!(
+        resource_records(&canwu).get(&keeper_bucket),
+        before.get(&keeper_bucket),
+        "the second admission applied and wrote the keeper's bucket"
+    );
+    let (_, kept) = reattached_whole(&canwu, kept, &before);
+
+    // The merchant takes a lease and gives it up before activation: its
+    // partition has an admission epoch and no acquisition is left.
+    let before = resource_records(&canwu);
+    let at = minute(4);
+    let written = step(
+        &mut canwu,
+        at,
+        ResourceCompletionOperationV1::Acquire(lease_request(MERCHANT, "released", at)),
+    );
+    assert!(
+        written.contains(&live_bucket_of(&partition_key(MERCHANT))),
+        "the merchant's admission wrote its bucket"
+    );
+    let boundary = next_boundary(&canwu);
+    let operation = grant_request(&state(&canwu), "released", boundary);
+    step(&mut canwu, at, operation);
+    assert!(
+        state(&canwu)
+            .completion_leases
+            .grants
+            .contains_key(&grant("released")),
+        "the grant applied"
+    );
+    let operation = release_request(&state(&canwu), "released");
+    step(&mut canwu, at, operation);
+    let whole = state(&canwu);
+    assert!(
+        !whole
+            .completion_leases
+            .acquisitions
+            .contains_key(&acquisition("released")),
+        "the release applied: the lease left the book"
+    );
+    assert!(
+        whole
+            .admission_epoch(&partition_key(MERCHANT))
+            .expect("whole")
+            .is_some(),
+        "the merchant's partition has an epoch before the swap"
+    );
+    let (_, kept) = reattached_whole(&canwu, kept, &before);
+
+    // A revision retires the merchant's partition, epoch and all, and adds
+    // the newcomer's: one live bucket loses an entry, another gains one, and
+    // the budget's header moves. The epoch comparison in `reattached_whole`
+    // fails if the re-attach leaves the retired partition's epoch behind.
+    let before = resource_records(&canwu);
+    let at = minute(5);
+    let swap = revision(&whole, "swap", &[MERCHANT], &[NEWCOMER]);
+    enqueue_resource_run_budget_revision(&mut canwu, at, &swap).expect("revision ingress");
+    settle(&mut canwu, at);
+    let whole = state(&canwu);
+    assert!(
+        whole
+            .holds_partition(&partition_key(NEWCOMER))
+            .expect("whole")
+    );
+    assert!(
+        !whole
+            .holds_partition(&partition_key(MERCHANT))
+            .expect("whole")
+    );
+    assert!(
+        !whole
+            .completion_leases
+            .epochs
+            .contains_key(&(holder(MERCHANT), NAMESPACE.to_owned())),
+        "the retired partition's epoch left with it"
+    );
+    let (changed, _) = reattached_whole(&canwu, kept, &before);
+    assert!(changed >= 1, "the partitions' buckets changed");
 }

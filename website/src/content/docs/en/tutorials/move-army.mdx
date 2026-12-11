@@ -31,7 +31,7 @@ cargo run -p canwu-reference-world --example starter
 The first build takes a few minutes. The program prints one line:
 
 ```text
-army_location=3 checkpoint=f43b59b7baaabdf8d675f57a6cfa88925effbd3d4cc1efdbd6e105efab9804b4
+army_location=3 checkpoint=62fff20e98542b04101459ca6b1ba29fccebfc9ca9df19e243117900bcb31271
 ```
 
 Territory `3` is Eastwatch, the army's destination. The `checkpoint` value is the checkpoint hash, a hash of the whole simulation state. The run is deterministic, so running it again prints the same hash. The hash includes the engine and plugin versions, so another Canwu version prints a different one.

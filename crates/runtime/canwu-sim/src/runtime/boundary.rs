@@ -409,6 +409,22 @@ pub struct BoundarySystemContract {
     pub calendar: Option<String>,
     pub reads: Vec<StateKey>,
     pub writes: Vec<StateKey>,
+    /// The record kinds of `writes` whose records this system creates (G-137).
+    /// Required for a kind that mints its identities in order
+    /// ([`crate::DomainRecordIdentityReuse::Watermarked`]): a boundary
+    /// refuses a create of such a kind from a system that does not list it,
+    /// and registration refuses such a kind whose creating systems sit in two
+    /// write stages. Other kinds may list it or not; nothing reads it for
+    /// them. Updates, retirements and deletes need only `writes`. Every
+    /// entry must be in `writes`; an entry that is not a watermarked record
+    /// kind (another kind, a component or a core state) is ignored but
+    /// still encoded, so listing one changes the plugin descriptor and an
+    /// older save of the plugin no longer rehydrates exactly.
+    /// Owner-authorized maintenance creates without a declaration: its
+    /// commit is verified against, and applied only on, the exact source
+    /// root before any system of the boundary runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub creates: Vec<StateKey>,
     pub emits: Vec<String>,
     pub reservation_offers: Vec<StateKey>,
     pub reservation_requests: Vec<StateKey>,
@@ -436,6 +452,16 @@ pub struct BoundarySystemContract {
     /// non-zero horizon requires the `canwu.core.boundary_schedule` read.
     #[serde(default, skip_serializing_if = "is_zero_duration")]
     pub boundary_schedule_horizon: SimDuration,
+    /// The domain-record kinds whose changes this system reads through
+    /// [`SimulationView::domain_record_changes_of_kind`] and
+    /// [`SimulationView::domain_record_kinds_changed`] (gap G-129). The run
+    /// indexes the changes of a kind only while some registered boundary
+    /// system declares it here, and only for its
+    /// [`crate::RunConfiguration::record_change_window`]; changes to every
+    /// other kind cost nothing. Each kind's state key must also be in
+    /// `reads`. Sorted and deduplicated at registration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_change_reads: Vec<canwu_core::DomainRecordKind>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -457,6 +483,7 @@ impl BoundarySystemContract {
             calendar: None,
             reads: Vec::new(),
             writes: Vec::new(),
+            creates: Vec::new(),
             emits: Vec::new(),
             reservation_offers: Vec::new(),
             reservation_requests: Vec::new(),
@@ -467,6 +494,7 @@ impl BoundarySystemContract {
             plugin_ingress_targets: Vec::new(),
             visibility: StateVisibility::NextBoundary,
             boundary_schedule_horizon: SimDuration::ZERO,
+            record_change_reads: Vec::new(),
         }
     }
 }

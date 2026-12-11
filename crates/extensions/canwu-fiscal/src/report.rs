@@ -879,7 +879,8 @@ struct PartRows {
 /// boundary.
 ///
 /// A scope row's institution is its block's: an office's index lists only
-/// the scopes of the office's institution, and is never rewritten.
+/// the scopes of the office's institution; an install rewrites it in the
+/// settlement phase, before the report system reads it.
 fn part_rows(
     working: &mut Working<'_, SimulationView<'_>>,
     reads: &mut ReportReads,

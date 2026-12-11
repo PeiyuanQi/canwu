@@ -1033,7 +1033,7 @@ fn subject_matches(
     subject: &KnowledgeSubject,
     schema: &KnowledgeSubjectSchema,
     current: &RuntimeCurrentState,
-    _record_schemas: &DomainRecordSchemas,
+    record_schemas: &DomainRecordSchemas,
 ) -> bool {
     match &subject.target {
         KnowledgeSubjectTarget::Event(_) => {
@@ -1061,7 +1061,15 @@ fn subject_matches(
                 && current.domain_records.get(reference).is_some_and(|record| {
                     !record.is_deleted() && record.class == DomainRecordClass::Entity
                 });
-            (exact || any) && current.domain_records.contains_key(reference)
+            // A watermarked kind's dropped marker stays a known identity,
+            // as a kept marker is.
+            (exact || any)
+                && (current.domain_records.contains_key(reference)
+                    || super::records::released_domain_record_identity(
+                        &current.domain_records,
+                        record_schemas,
+                        reference,
+                    ))
         }
     }
 }

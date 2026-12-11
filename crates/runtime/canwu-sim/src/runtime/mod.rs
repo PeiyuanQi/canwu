@@ -21,6 +21,7 @@ mod plugins;
 mod policy;
 mod profile;
 mod random;
+mod record_changes;
 mod records;
 mod replay;
 mod revision;
@@ -86,8 +87,8 @@ pub use continuation::{
     SettledCommandRequest, SettledDecisionRequest, SettledQueuedCommand, UnadmittedEvidence,
 };
 pub use decision::{
-    DECISION_REQUEST_COMMITMENT_DOMAIN, DecisionEvaluation, DecisionIngressRequest,
-    PreparedDecisionIngress,
+    DECISION_REQUEST_COMMITMENT_DOMAIN, DECISION_REVISION_MISALIGNED, DecisionEvaluation,
+    DecisionIngressRequest, PreparedDecisionIngress,
 };
 pub use evaluation::{BoundaryEvaluationTrace, EvaluationLimitsV1};
 pub use ingress::{
@@ -155,12 +156,16 @@ pub use random::{
     RandomDrawProducer, RandomDrawRecord, RandomOperationAddressV1, RandomOperationDraw,
     RandomOperationTarget, RandomSample, RandomStreamKey, RandomStreamState,
 };
+pub use record_changes::{
+    DomainRecordChangeCursor, DomainRecordChangeEntry, DomainRecordChangeKind,
+    DomainRecordChangePage, DomainRecordKindsChanged, MAX_RECORD_CHANGE_WINDOW,
+};
 pub use records::{
     DomainRecord, DomainRecordChange, DomainRecordClass, DomainRecordCommitmentRoots,
-    DomainRecordDraft, DomainRecordLifecycle, DomainRecordMutation, DomainRecordMutationPolicy,
-    DomainRecordOperation, DomainRecordPageRoots, DomainRecordSchema, DomainReference,
-    DomainReferenceSchema, DomainReferenceTarget, DomainReferenceTargetKind, PatriciaStoreMetrics,
-    PersistentDomainRecordStore, format8_patricia_scale_probe,
+    DomainRecordDraft, DomainRecordIdentityReuse, DomainRecordLifecycle, DomainRecordMutation,
+    DomainRecordMutationPolicy, DomainRecordOperation, DomainRecordPageRoots, DomainRecordSchema,
+    DomainReference, DomainReferenceSchema, DomainReferenceTarget, DomainReferenceTargetKind,
+    PatriciaStoreMetrics, PersistentDomainRecordStore, format8_patricia_scale_probe,
 };
 pub use seat::{
     BoundarySeatRebinding, SEAT_REBOUND_REASON, SeatRebindingOutcome, SeatRebindingRequest,
@@ -1710,6 +1715,7 @@ impl Simulation {
                     cancelled_ingress: PersistentOrdSet::new(),
                     transition_manifests: PersistentOrdMap::new(),
                     settled_boundaries: PersistentList::new(),
+                    record_changes: record_changes::RecordChangeIndex::default(),
                 },
                 counters: RuntimeCounters {
                     next_event_id: 1,
@@ -1746,6 +1752,7 @@ impl Simulation {
                 evidence: RuntimeEvidence {
                     archived: EvidenceCursor::default(),
                     archived_boundary_head: None,
+                    archived_maintenance_root: None,
                     archived_legacy_commands: false,
                     archived_tracked_attempts: false,
                     archived_unqueued_command_history: false,
@@ -2894,6 +2901,7 @@ impl Simulation {
         let mut evidence = RuntimeEvidence {
             archived: EvidenceCursor::default(),
             archived_boundary_head: None,
+            archived_maintenance_root: None,
             archived_legacy_commands: false,
             archived_tracked_attempts: false,
             archived_unqueued_command_history: false,
@@ -2936,6 +2944,15 @@ impl Simulation {
                 &simulation.state.evidence,
                 simulation.plugins.boundary_schedule_horizon(),
             )?;
+        simulation.state.scheduler.record_changes = record_changes::RecordChangeIndex::rebuild(
+            &simulation.state.evidence,
+            simulation
+                .state
+                .metadata
+                .run_configuration
+                .record_change_window(),
+            &simulation.plugins.record_change_kinds,
+        );
         // Validation built the keyed-draw ledger from the full draw journal;
         // a restore builds it once.
         simulation.state.evidence.keyed_draws = keyed_draws;
@@ -3050,6 +3067,7 @@ impl Simulation {
                         .map(|manifest| (manifest.id(), manifest))
                         .collect(),
                     settled_boundaries: PersistentList::new(),
+                    record_changes: record_changes::RecordChangeIndex::default(),
                 },
                 counters: RuntimeCounters {
                     next_event_id: snapshot.next_event_id,
@@ -4142,6 +4160,7 @@ const fn is_expected_command_rejection(code: &ErrorCode) -> bool {
             | ErrorCode::MixedCommandIngress
             | ErrorCode::NoRoute
             | ErrorCode::PluginCommandNotFound
+            | ErrorCode::RecordChangeWindowExceeded
             | ErrorCode::SimulationRevisionConflict
             | ErrorCode::SimulationTimeConflict
             | ErrorCode::ValueOutOfRange

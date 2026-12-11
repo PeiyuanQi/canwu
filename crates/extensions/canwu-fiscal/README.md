@@ -323,7 +323,7 @@ makes the engine re-validate no other:
 | Kind | Identity | Holds |
 | --- | --- | --- |
 | `catalog` | `primary` | the compiled catalog, create-only |
-| `root` | `primary` | the historical context and its revision, the approved evidence kinds, the earliest due time of the report queue, whether a queued entry is parked, and the parked rotation's cursor |
+| `root` | `primary` | the historical context and its revision, the approved evidence kinds, the scope count, the earliest due time of the report queue, whether a queued entry is parked, and the parked rotation's cursor |
 | `archive` | `primary` | the fiscal archive head (`FiscalArchiveHeadV1`) |
 | `office` | `fiscal_office_key` of the institution | revision and outcome ring, authority and audit bindings, appointment policy and proposals, per hot cycle its hot-book count, partition keys, and archived totals, the cycle watermark, the scope count, the mechanisms of its scopes, the observers that see it with each one's first row, granularity, and cadence |
 | `ledger` | scope binding ID | the scope binding, its office key and rank, revision and outcome ring, adoptions, one `FiscalCycleBook` per hot accounting cycle (with per-assessment figures of the requests that settled out of it), the cycle watermark |
@@ -331,9 +331,36 @@ makes the engine re-validate no other:
 | `jurisdiction` | catalog region ID | revision and outcome ring, scope counts per mechanism, adoption counts per rule, transition candidates |
 | `observer` | observer binding ID | the binding, revision and outcome ring, its row layout, and its report bookkeeping (cycle slots and a digest per part) |
 | `directory` | `dir.` and 3 hex digits | the office of every binding, policy, and proposal ID whose digest names the bucket |
-| `index` | `index.`, the owner's digest, and a page number | the scopes of one office in rank order, or of one region, 1,024 to a page; create-only |
+| `index` | `index.`, the owner's digest, and a page number | the scopes of one office in rank order, or of one region, 1,024 to a page; an `InstallScope` rewrites the pages from its place on, and adds a page when the last is full |
 | `report-queue` | `queue.` and 3 hex digits | the report work owed to every observer whose binding ID's digest names the page |
 | `report-schedule` | `primary` | each report-queue page's earliest due time and the pages that hold parked entries |
+
+**Installing a scope at runtime.** Since 0.31.0
+`FiscalAction::InstallScope { binding }` adds a scope to a running campaign.
+Its target is the office of `binding.institution`, and its issuer must act
+under an authority binding of that institution, as principal or acting
+actor. Settlement does what `FiscalState::add_scope` does on an authored
+state: it makes an empty ledger at revision 1, ranked in ID order, makes the
+region's jurisdiction if the region had no scope, and updates the office and
+jurisdiction counts, both scope indexes, the root's scope count, and the
+rows of every observer of the office, who are owed their reports again.
+
+- An ID already bound, at genesis or by an install, is a recorded rejection
+  with `FISCAL_SCOPE_ALREADY_BOUND`. An ID is never reused.
+- An action on the new scope waits for the boundary after the install. Sent
+  as its own command in the install's boundary, it alone is refused at
+  admission ("fiscal action scope is unavailable"). In the same batch as the
+  install, the whole batch is refused.
+- A refused install keeps nothing: no ledger, index page, jurisdiction, or
+  observer row.
+- An install rewrites the office's ledgers that sort after the new ID (each
+  for its rank), the affected observers' rows, and the index pages from its
+  place on. An ID that sorts last rewrites no other ledger and one index
+  page, so give a new scope an ID that sorts after the office's existing
+  ones.
+- There is no runtime removal or transfer of a scope.
+
+The contract is `docs/proposals/fiscal-runtime-scope-install.md`.
 
 `FiscalState` is the logical model and the authoring model: the root, the
 archive head, the offices, ledgers, jurisdictions, observers, and report
@@ -516,7 +543,24 @@ kinds share names the same object it did when everything was hot.
   institution's totals of a cycle, or a maintenance receipt by
   `FiscalArchiveKeyV1`, through the cumulative lookup index whose pages the
   directory root authenticates; `audit_fiscal_archive` checks the whole
-  archive against the head.
+  archive against the head. Since 0.31.0 the lookup returns
+  `canwu_api::ArchivedRecordV1`: `Found`, `BehindHorizon`, or `Absent`.
+- Since 0.31.0 a root that sets `FiscalRoot::archive_horizon_min_age` can
+  take an archive horizon. Applied commits are stamped from boundary time,
+  and a horizon commit (`prepare_fiscal_archive_horizon`) moves the archive's
+  base to the newest commit stamped before `now − min_age`. Its lookup index
+  covers the base onward, and walks and audits stop at the base. Once a
+  horizon has applied, every lookup miss is `BehindHorizon`, a key never
+  archived included. The host sweeps its store with
+  `canwu_api::archive_sweep_keep_set` and the floor from
+  `fiscal_archive_sweep_floor`, deleting only in the namespaces of the
+  registered archive plugins (fiscal's own are the five
+  `FISCAL_ARCHIVE_*_NAMESPACE`s); decision blobs, decision bucket pages, state
+  pages, and evidence segments in the same store are outside the sweep (the
+  helper's rustdoc, step 4), and runs `check_fiscal_archive_restore` on
+  every load; after a sweep only the latest save lineage restores. Without
+  the limit nothing changes. The contract is
+  `docs/proposals/archive-horizon.md`.
 - A store reports failures as `FiscalArchiveError`; the store trait and the
   error are the fiscal crate's own, and the lookup index uses the
   `canwu-resource` lookup-page functions behind them. `()` is a store that

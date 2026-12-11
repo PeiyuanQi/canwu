@@ -2633,3 +2633,118 @@ fn request_outcomes_retire_by_simulated_time_alike_in_every_run() {
     assert_eq!(sealed.checkpoint_hash(), unsealed.checkpoint_hash());
     assert_eq!(restored.checkpoint_hash(), unsealed.checkpoint_hash());
 }
+
+/// A watermarked kind created in phase 7 and swept in phase 12 (G-137).
+struct WatermarkAuditPlugin;
+
+fn watermark_audit_kind() -> DomainRecordKind {
+    DomainRecordKind::new("fixture-watermark-audit", "ledger")
+}
+
+fn watermark_audit_state() -> StateKey {
+    DomainRecordSchema::new(watermark_audit_kind(), DomainRecordClass::Record).state_key()
+}
+
+fn watermark_audit_create(
+    _view: &SimulationView<'_>,
+    context: &BoundaryContext,
+) -> Result<BoundaryProposal, CanwuError> {
+    let n = context.boundary_id.get();
+    Ok(BoundaryProposal {
+        directives: vec![BoundaryDirective::MutateRecord {
+            mutation: DomainRecordMutation::Create {
+                record: DomainRecordDraft::new(
+                    DomainRecordRef::new("fixture-watermark-audit", "ledger", format!("{n:04}")),
+                    serde_json::json!({ "n": n }),
+                ),
+            },
+            summary: "Create the next entry".to_owned(),
+        }],
+        ..BoundaryProposal::default()
+    })
+}
+
+fn watermark_audit_sweep(
+    _view: &SimulationView<'_>,
+    _context: &BoundaryContext,
+) -> Result<BoundaryProposal, CanwuError> {
+    Ok(BoundaryProposal::default())
+}
+
+impl SimulationPlugin for WatermarkAuditPlugin {
+    fn name(&self) -> &'static str {
+        "fixture-watermark-audit"
+    }
+
+    test_plugin_identity!("00000000000000000000000000000000000000000000000000000000000137a5");
+
+    fn register(&self, registrar: &mut PluginRegistrar<'_>) -> Result<(), CanwuError> {
+        let mut schema = DomainRecordSchema::new(watermark_audit_kind(), DomainRecordClass::Record);
+        schema.identity_reuse = DomainRecordIdentityReuse::Watermarked;
+        registrar.register_record_schema(schema)?;
+        let state = watermark_audit_state();
+        let mut creator = BoundarySystemContract::new(
+            "a-create",
+            BoundaryPhase::DomainDeltaProposal,
+            SystemCadence::Daily,
+        );
+        creator.reads = vec![state.clone()];
+        creator.writes = vec![state.clone()];
+        creator.creates = vec![state.clone()];
+        creator.visibility = StateVisibility::SameBoundary;
+        registrar.register_boundary_system(creator, watermark_audit_create)?;
+        let mut sweeper = BoundarySystemContract::new(
+            "c-sweep",
+            BoundaryPhase::StrategicAggregation,
+            SystemCadence::Daily,
+        );
+        sweeper.reads = vec![state.clone()];
+        sweeper.writes = vec![state];
+        sweeper.visibility = StateVisibility::SameBoundary;
+        registrar.register_boundary_system(sweeper, watermark_audit_sweep)
+    }
+}
+
+/// G-137 review r3 R10: a full snapshot whose history moves a create of a
+/// watermarked kind to a system that writes the kind but does not declare
+/// its creates (the phase-12 sweep, the kind's Aggregation writer) is
+/// refused on load, as live settlement refuses that create. Every other
+/// authorization clause of the audit holds for the forged change, so only
+/// the `creates` clause can refuse it.
+#[test]
+fn a_rehashed_snapshot_with_an_undeclared_watermarked_create_is_refused() {
+    let (scenario, _) = demo_scenario();
+    let mut simulation = Simulation::new(137, scenario).expect("the demo scenario should load");
+    simulation
+        .register_plugin(&WatermarkAuditPlugin)
+        .expect("watermark plugin");
+    for day in 1..=2 {
+        simulation
+            .settle_boundary(
+                BoundaryRequest::at(SimTime::EPOCH + SimDuration::days(day))
+                    .with_cadence(SystemCadence::Daily),
+            )
+            .expect("watermarked boundary");
+    }
+    let valid = simulation.snapshot();
+    let mut rehashed = valid.clone();
+    rehash_tampered_snapshot(&mut rehashed);
+    assert_eq!(rehashed, valid, "an untouched snapshot rehashes to itself");
+    Simulation::from_snapshot(valid.clone()).expect("the untouched snapshot restores");
+
+    let mut forged = valid;
+    let change = forged
+        .boundaries
+        .iter_mut()
+        .flat_map(|boundary| &mut boundary.record_changes)
+        .find(|change| change.operation == DomainRecordOperation::Created)
+        .expect("a boundary created an entry");
+    assert_eq!(change.system, "a-create");
+    change.system = "c-sweep".to_owned();
+    rehash_tampered_snapshot(&mut forged);
+    let Err(error) = Simulation::from_snapshot(forged) else {
+        panic!("a create from a system that does not declare it must be refused");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidSnapshot);
+    assert!(error.message.contains("unauthorized"), "{}", error.message);
+}

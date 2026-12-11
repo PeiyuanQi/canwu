@@ -8,12 +8,12 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.30.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.31.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
 - checkpoint/evidence-journal format `6`;
-- paged-checkpoint envelope format `7` and continuation checkpoint format `4`;
+- paged-checkpoint envelope format `7` and continuation checkpoint format `5`;
 - state revision format `3`;
 - admission cursor format `3`;
 - exact replay revision format `3`;
@@ -25,6 +25,839 @@ The workspace version is `0.30.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.31.0 is a pre-1.0 minor release with thirteen packages, each
+described below under its own lead. Twelve answer downstream gap rows (G-115,
+G-121 to G-126, G-129, G-130, and G-136 to G-139; G-126 and G-115 share a
+package, and G-138 ships its step A). One fixes an engine fault found in
+0.30.0, the production input-leg restore. The release also fixes a second
+0.30.0 fault, in the maintenance terminal root after a seal, a release, or a
+continuation restore; it has its own lead below. The continuation checkpoint
+format moves from 4 to 5. Four plugins move their identity: `canwu-military`
+(payload schema 4, plugin version `0.31.0`), `canwu-fiscal` (runtime schema 8,
+plugin version `0.8.0-experimental`), `canwu-resource` (state format 9), and
+`canwu-production`. The last three change their semantic hash and the military
+hash follows its version, so every checkpoint hash of a run that registers one
+of them changes. The snapshot, commitment, checkpoint/evidence-journal, and
+paged-checkpoint formats stay. The release is source-incompatible: new public
+fields break struct literals, `InterceptMode` and `FiscalAction` each gain a
+variant, and the production and fiscal archive lookups return
+`ArchivedRecordV1` in place of `Option` (see "The source-incompatible changes"
+below). So pin `=0.31.0` and write fresh saves; nothing written by 0.30.0
+loads.
+
+Each package has a proposal under `docs/proposals`. The proposal, this entry,
+and the rustdoc of the new items are the contract:
+
+- The decision archive through `canwu-api` (`canwu-api`, `canwu-sim`,
+  `canwu-decision`: downstream gap G-136; `decision-archive-api.md`).
+- A crossing's running interception sum and its own wave size
+  (`canwu-military`: downstream gaps G-126 and G-115;
+  `crossing-running-sum-and-wave-capacity.md`).
+- A fiscal scope installed at runtime (`canwu-fiscal`: downstream gap G-124;
+  `fiscal-runtime-scope-install.md`).
+- A resource-root re-attach that costs what changed (`canwu-resource`:
+  downstream gap G-139; `resource-reattach-by-changed-buckets.md`).
+- A bounded route search and a one-to-many reach (`canwu-routing`: downstream
+  gap G-123; `routing-bounded-search-and-reach.md`).
+- The knowledge arrivals read (`canwu-knowledge`, `canwu-sim`, `canwu-api`:
+  downstream gap G-130; `knowledge-arrivals-read.md`).
+- The record change index (`canwu-sim`, `canwu-api`: downstream gap G-129;
+  `domain-record-change-index.md`).
+- The production input-leg archive fallback (`canwu-production`: an engine
+  fix; `production-input-leg-archive-fallback.md`).
+- Decisions of several issuers admitted in one boundary (`canwu-sim`,
+  `canwu-api`: downstream gap G-121; `fiscal-rounds-across-issuers.md`).
+- One completion lease for several operations (`canwu-resource`: downstream
+  gap G-125; `resource-multi-operation-lease.md`).
+- A demand that expires at its instant without an allocation pass
+  (`canwu-resource`: downstream gap G-122;
+  `resource-demand-expiry-at-instant.md`).
+- Watermarked record identities (`canwu-sim`, `canwu-api`: downstream gap
+  G-137; `deleted-record-watermarks.md`).
+- Production and fiscal archive horizons (`canwu-api`, `canwu-production`,
+  `canwu-fiscal`, `canwu-sim`, `canwu-decision`: downstream gap G-138, step A;
+  `archive-horizon.md`).
+
+Formats and hashes that change, with one row for each plugin whose identity
+moves:
+
+| Item | 0.30.0 | 0.31.0 | What changed |
+| --- | --- | --- | --- |
+| Snapshot, commitment, checkpoint/evidence-journal, and paged-checkpoint formats; state revision, admission cursor, and exact replay formats | 9, 9, 6, 7; 3, 3, 3 | 9, 9, 6, 7; 3, 3, 3 | unchanged; the engine version in every checkpoint hash changes, as with any version change |
+| Continuation checkpoint format (`CONTINUATION_CHECKPOINT_FORMAT_VERSION`) | 4 | 5 | the new field `ContinuationCheckpoint::record_changes` carries the record change index (G-129), and the new field `ContinuationCheckpoint::maintenance_root` carries the maintenance terminal root of the last boundary, omitted when the run has settled no owner-authorized maintenance (the maintenance-root fix, below); a 0.30.0 continuation checkpoint is refused by its format number; a run that does not opt in and that settled no maintenance writes a checkpoint that differs only in `format_version` |
+| Run configuration (format 2) | — | `record_change_window`, omitted at 0 | a run that does not opt in writes the same snapshot bytes as before (G-129) |
+| Plugin descriptor (every plugin) | — | `DomainRecordSchema::identity_reuse`, omitted when `Refused`; `BoundarySystemContract::creates` and `BoundarySystemContract::record_change_reads`, each omitted when empty | part of the persisted and hashed descriptor, so of the run's identity; a schema or contract that uses none encodes byte for byte as in 0.30.0 (G-137, G-129) |
+| `canwu-resource` plugin | version `0.30.0` (the crate version); `RESOURCE_STATE_FORMAT_VERSION` 8; `RESOURCE_SEMANTIC_HASH` `b80ec39c…8dee` | version `0.31.0`; `RESOURCE_STATE_FORMAT_VERSION` 9; `RESOURCE_SEMANTIC_HASH` `d4e29955e8b7dc765986c0fbf8f020d562f2d7a3f1c197f2827a6b1cb9d89b9b` | state format 9 for batch leases (`EligibilityEnvelopeV1::operation_batch`, `CompletionLeaseBookV1::batch_members`), both omitted while empty, so a root without batch leases encodes as before apart from the number (G-125); one semantic hash line for G-122 and G-125 (below); the descriptor gains the ingress `resource_demand_expiry_wake_v1`, the lifecycle's target for it, and the event `canwu.resource.demand_expiry_deferred.v1` in the lifecycle's `emits`; the hot terminal bucket format (2) and the live bucket format (3) are unchanged |
+| `canwu-production` plugin | version `0.30.0` (the crate version); `PRODUCTION_ARCHIVE_BLOB_FORMAT_VERSION` 4; `PRODUCTION_SEMANTIC_HASH` `54026053…567f` | version `0.31.0`; `PRODUCTION_ARCHIVE_BLOB_FORMAT_VERSION` 4; `PRODUCTION_SEMANTIC_HASH` `ca46aef37a7f82776123f0f1721b15362799abeb1bd9fa81a035c0b4d512753c` | no format number moves; the hash line names the archive horizon (G-138 step A, below); `ProductionLimitsV1.archive_horizon_min_age`, the archive head's `horizon` and `commit_stamps`, the directory's `horizon`, and `VerifiedProductionArchiveCommitV1.horizon` are new and omitted when unset; the input-leg fix adds nothing to the hash line |
+| `canwu-fiscal` plugin | version `0.7.0-experimental`; `FISCAL_RUNTIME_SCHEMA_VERSION` 7; semantic hash `c0ec6a49…1475` | version `0.8.0-experimental`; `FISCAL_RUNTIME_SCHEMA_VERSION` 8; semantic hash `52a26ae351e7334034c49cc9a8ee389e73dcc175b2ecf07c17429adc5bc54bf4` | schema 8 covers the root's new `scope_count`, index pages that are no longer create-only (G-124), and the horizon fields `FiscalRoot.archive_horizon_min_age`, the archive head's `horizon` and `commit_stamps`, the directory's `horizon`, and `VerifiedFiscalArchiveCommitV1.horizon`, all omitted when unset (G-138 step A); one semantic hash line for both packages (below); the `canwu.fiscal:index` schema drops `DomainRecordMutationPolicy::CreateOnly` and the settle system writes it; `FISCAL_CONTENT_SCHEMA_VERSION` (1) and the fiscal archive blob format (1) are unchanged |
+| `canwu-military` plugin | version `0.24.0`; payloads at `SCHEMA_VERSION` 3 | version `0.31.0`; payloads at `SCHEMA_VERSION` 4 | the crossing record gains `wave_men` and `intercept_sum_bp`; the rulebook gains `wave_awaits_host`, so every rulebook's `rules_hash` moves, even with the flag off; the plugin version is part of its semantic hash, so the hash changes for every resolver; the plugin keeps one schema version for all its payloads, so no 0.30.0 military record or rulebook loads; commands carry no schema number, and no random stream is added (G-126, G-115) |
+| `canwu.ming-fiscal-reference` plugin identity | `2`, semantic hash `e5bde20a…2855` | `2`, semantic hash `e5bde20a…2855` | unchanged |
+| `ROUTING_ALGORITHM_VERSION` | `canwu-routing.v2` | `canwu-routing.v2` | unchanged: a bounded plan is byte-identical to the unbounded one, and `canwu-routing` persists nothing (G-123) |
+
+Plugin semantic hashes (BLAKE3, lowercase hex, of one line, with one space
+after each comma and colon):
+
+- `canwu-resource`: `b80ec39c…8dee` →
+  `d4e29955e8b7dc765986c0fbf8f020d562f2d7a3f1c197f2827a6b1cb9d89b9b`, of
+  `canwu-resource plugin semantic hash 0.31.0: a demand expires at its instant
+  without an allocation pass, the lifecycle sweeps expired demands before and
+  after the operations of each boundary it runs in, chooses and sizes the due
+  demands from the live root first and expires those that fit the free room in
+  expiry order, passing over the rest, walking past the budget only to find a
+  demand it can expire now, copies the root once after every attach, schedules
+  no timed retry for want of room, emits a demand expiry deferral event in
+  each boundary that leaves demands due, and keeps one wake at the earliest
+  expiry instant after the boundary, withdrawing superseded wakes, batch
+  completion leases bind several operations of one holder in one single-step
+  lease, each member settles under its own key and names exactly its own
+  targets against the records as earlier members left them, a batch lease
+  reserves at most the terminal records its members and its release write, by
+  kind with the closure reservations and intermediate links they declare, up
+  to 64, and once a member settles only what its unsettled members and its
+  release may still write, the lease's locks follow those records while a
+  member waits, a refused member is refused alone, a demand closure or
+  transfer link past what its member reserved is refused alone, a release
+  frees at once the targets only released members name`. The line names both
+  resource packages, G-122 and G-125, and the integration fix X1 (a batch
+  lease frees a settled member's room at once). `canwu-economy-reference` takes this constant, so its projection
+  hash follows it.
+- `canwu-production`: `54026053…567f` →
+  `ca46aef37a7f82776123f0f1721b15362799abeb1bd9fa81a035c0b4d512753c`, of
+  `canwu-production 0.31.0 semantics: an archive horizon commit moves the
+  archive base, archive walks stop at the base, applied archive commits are
+  stamped while the horizon limit is set`.
+- `canwu-fiscal`: `c0ec6a49…1475` →
+  `52a26ae351e7334034c49cc9a8ee389e73dcc175b2ecf07c17429adc5bc54bf4`, of
+  `canwu-fiscal plugin semantic hash 0.8.0-experimental: a fiscal scope
+  installed in a running campaign, an archive horizon commit moves the archive
+  base, archive walks stop at the base, applied archive commits are stamped
+  while the horizon limit is set`. The line names both fiscal packages, G-124
+  and G-138 step A.
+
+**The decision archive through `canwu-api` (`canwu-api`, `canwu-sim`,
+`canwu-decision`: downstream gap G-136).** Additive. No format number and no
+semantic hash moves.
+
+- **Three calls on both handles.** `Canwu` and `CompactedCanwu` gain
+  `prepare_decision_archive(&[DecisionHistoryKey])`,
+  `commit_decision_archive(&PreparedDecisionArchive, &dyn
+  DecisionArchiveProvider)`, and `load_decision_history(&DecisionHistoryKey,
+  &dyn DecisionArchiveProvider)`. A host on `canwu-api` can archive closed
+  tickets, attempts, and traces, and load them back. `Simulation` gains the
+  same three and `CompactedSimulation` gains `load_decision_history`. Every
+  type in the signatures was already re-exported.
+  `Canwu::commit_decision_archive` is the one new `&mut self` method on
+  `Canwu`, and it goes through `gated!`.
+- **The commit is maintenance ingress.** It is the existing canonical
+  maintenance ingress, due now at priority 0. The next boundary applies it or
+  records it `RejectedStale`. One archive commit applies per boundary, so a
+  backlog over 4,096 keys takes one boundary per batch, and a later batch in
+  the same boundary is `RejectedStale`.
+- **What makes a commit stale in its boundary.** A decision admitted earlier,
+  a seat rebinding that cancels an open ticket, or another archive commit
+  applied earlier. A preparation that went stale before the commit call fails
+  the call with `InvalidDecision`, and nothing is queued.
+- **The "already queued" check matches pending ingress only.** A commit that
+  was already decided, applied or `RejectedStale`, no longer blocks a new
+  commit with the same token. `Canwu` and a sealed or released run now answer
+  alike.
+- **A never-held key.** `load_decision_history` returns `None` for a key the
+  run never held when the key's bucket is resident, and
+  `decision_history_location` answers `Absent` for it. Before, a blob-only
+  provider got an error. It also returns hot records, so one call serves
+  before and after an archive. A cold bucket still needs a provider that
+  serves bucket pages. A bucket is cold after a paged-checkpoint restore, in
+  every run that descends from that restore, until the run archives into it
+  again.
+- **Errors.** The commit calls can return `InvalidDecision`,
+  `IdempotencyConflict`, `MixedCommandIngress`, and `PluginNotActive`.
+
+**A crossing's running interception sum and its own wave size
+(`canwu-military`: downstream gaps G-126 and G-115).** Military
+`SCHEMA_VERSION` 4 and plugin version `0.31.0` (see the table).
+
+- **`InterceptMode::RunningSum`.** A third intercept mode that intercepts with
+  no draw. Each crossing record keeps `intercept_sum_bp`, which starts at
+  5,000 (`INTERCEPT_SUM_START_BP`). Each judged wave adds its score, clamped
+  to 0..=10,000, and the wave is intercepted when the sum passes a multiple of
+  10,000. Sixteen waves at 2,020 intercept waves 3, 8, and 13.
+  `intercept_running_sum` is the pure rule. `Threshold` and `KeyedDraw` are
+  unchanged.
+- **Only a judged wave moves the sum.** A wave is judged when an eligible
+  interceptor is present and a fight is possible. A zero slot, no interceptor,
+  an ineligible interceptor, and an interceptor with no fight possible all
+  leave the sum. The sum exists in every mode but moves only under
+  `RunningSum`.
+- **A wave size per crossing.** `wave_men: Option<u64>` on `OrderCrossingV1`,
+  on `CrossingStateV1`, and on `MilitaryCommandV1::ReviseCrossing`. `None`
+  means the rulebook's figure. Zero passes the slot, as a closed river does.
+  The river band applies after the capacity.
+- **A host-set sum.** `ReviseCrossing { intercept_sum_bp }` sets a crossing's
+  sum, so a host can carry a sum across a cancel and re-order. The range is
+  5,000..=`MAX_INTERCEPT_SUM_BP` (5,000 + 10,000 × `u32::MAX`); a value
+  outside it is refused at admission with `ValueOutOfRange`. Only the sum
+  modulo 10,000 decides. A stored record may hold up to twice the ceiling,
+  because waves judged after a host value keep adding.
+- **Only a trusted issuer sets either.** A non-trusted order or revision that
+  carries `wave_men` or `intercept_sum_bp` is a recorded `InvalidAuthority`
+  rejection, and a host cut stands.
+- **`CrossingRulesV1.wave_awaits_host`.** An opt-in rulebook flag, `false` by
+  default and when missing from the JSON. With it on, a crossing whose
+  `wave_men` is `None` passes its slots like a closed river until the host
+  sets it. A trusted `OrderCrossing` that names `wave_men` lands from its
+  first slot.
+- With `RunningSum` not chosen and `wave_awaits_host` off, a crossing behaves
+  as in 0.30.0.
+
+**A fiscal scope installed at runtime (`canwu-fiscal`: downstream gap
+G-124).** Fiscal runtime schema 8 and plugin version `0.8.0-experimental` (see
+the table).
+
+- **`FiscalAction::InstallScope { binding: FiscalScopeBinding }`** (serde tag
+  `install_scope`) installs a scope in a running campaign, under the office of
+  `binding.institution`. Its target is
+  `FiscalActionTarget::Office(institution)`. The issuer must act under an
+  authority binding of that institution, as principal or acting actor; an
+  install under a binding of another institution is refused at admission.
+- **Settlement does what `FiscalState::add_scope` does on an authored state.**
+  It makes an empty ledger at revision 1, ranked in ID order. It makes the
+  region's jurisdiction if the region had no scope. It updates the office and
+  jurisdiction counts, both scope indexes, the root's new `scope_count`, and
+  the rows of every observer of the office.
+- **Index pages are no longer create-only.** An install rewrites them from its
+  place on, and adds a page when the last is full.
+- **An ID is never reused.** An ID already bound, at genesis or by an install,
+  is a recorded rejection with `FISCAL_SCOPE_ALREADY_BOUND`. Re-installing a
+  genesis ID with the same binding is refused too.
+  `FISCAL_SCOPE_BINDINGS_EXHAUSTED` names the scope cap.
+- **An action on the new scope waits one boundary.** As a separate command in
+  the install's boundary, it alone is refused at admission ("fiscal action
+  scope is unavailable"), and the install still settles. In the same batch,
+  the whole batch is refused, the install included. The action applies in the
+  boundary after, against revision 1.
+- **Refusal order.** Stale revision; the ledger-write limit; issuer authority;
+  the per-boundary and per-record action limits; already bound; the
+  institution re-check; the scope cap; record validity, budgets, and the
+  observer row cap. A refused install keeps nothing.
+- **Cost.** An install rewrites the office's ledgers that sort after the new
+  ID, the affected observers' rows, and the index pages from its place on. An
+  ID that sorts last rewrites no other ledger and one index page. Observers of
+  the office are owed their reports again; only changed parts publish.
+
+**A resource-root re-attach that costs what changed (`canwu-resource`:
+downstream gap G-139).** A host read path. No signature, format number, or
+semantic hash changes.
+
+- **An unchanged live root costs nothing.** While the run holds the same live
+  root allocation the kept reader read, `ResourceRootReader::reattach` checks
+  no bucket, decodes nothing, attaches nothing, and takes the kept state. The
+  live root's identity is the run's allocation, not its version; the rustdoc
+  of `reattach` and of `CanwuRun::domain_record_shared` states this as a
+  contract for anyone who implements `CanwuRun`.
+- **A changed live root costs its changed buckets.** When the kept reader read
+  the whole root, the re-attach decodes and attaches only the changed buckets,
+  and the unchanged buckets' records move with their maps. Unchanged buckets
+  are not validated again. Other re-attaches (named records, a view, a failed
+  request, changed bucket counts) work as in 0.30.0.
+- **One new refusal.** A whole re-attach refuses a new live root whose
+  participant grants collide with a hot terminal participant in an unchanged
+  bucket, with the error a fresh whole read gives ("resource bucket ledgers
+  differ from the stored entries").
+- **Diagnostics.** `ResourceRootReader::buckets_checked` and
+  `records_attached`, both `#[doc(hidden)]`.
+
+**A bounded route search and a one-to-many reach (`canwu-routing`: downstream
+gap G-123).** Two methods on `RoutingIndex`. No new public type, no format
+number, no semantic hash; `ROUTING_ALGORITHM_VERSION` stays
+`canwu-routing.v2`.
+
+- **`RoutingIndex::plan_route_with_bound(&RoutingRequest, &EdgeConditionSet,
+  impl FnMut(&RoutingNodeRef) -> SimDuration)`.** A goal-directed search keyed
+  on arrival plus a caller bound. Under a consistent bound it returns exactly
+  the plan, digest, and refusal of `plan_route_with_conditions`. It checks the
+  bound on every connection it relaxes and falls back to the unbounded search
+  on the first violation: the same answer in more time. A bound that is wrong
+  only on connections the search never relaxes goes unseen, and the answer may
+  then be another valid route or a refusal. The bound is read once per node
+  per call; the destination's bound is 0 and a negative bound counts as 0.
+  `BoundedLabelCorrectingV1` with a bound is planned unbounded.
+- **`RoutingIndex::reach(&RoutingNodeRef, SimTime, SimDuration,
+  &RoutingPolicy, &EdgeConditionSet)`.** One search lists every node reached
+  within the horizon, with the arrival the per-node plan gives, sorted by node
+  ID. It ignores `policy.algorithm`. A negative horizon gives an empty list, a
+  horizon that overflows `SimTime` means no limit, and the limit is inclusive.
+  It reports the arrival of the label the search keeps; it is not a search of
+  every route within the policy's limits.
+- **The node budget.** `max_expanded_nodes` counts settled nodes in both new
+  searches, where the existing search counts every pop. So a bounded plan may
+  answer a request the existing search refuses for its budget, never the
+  reverse.
+- **Timing.** The acceptance is 10,000 bounded plans at p99 ≤ 0.5 ms in a
+  release build, on a network of 4,000 nodes and 20,000 connections with a
+  200-entry overlay. The release run measured p50 82 µs and p99 394 µs for
+  the bounded search, p50 1,477 µs and p99 3,652 µs for the unbounded search
+  on the same requests, and 991 µs for one `reach`. The figures are for that
+  network and its bound, not a promise for every network.
+- **Memory.** The compiled network keeps search workspaces for bounded plans
+  in a pool. Clones of an index and its `reobserve` cuts share one pool. A
+  workspace is made on first use and freed with the last clone or cut of the
+  index. Between queries one workspace holds about 544 B per node plus
+  32 KiB, about 2.2 MB at 4,000 nodes. The pool is capped at
+  `available_parallelism()`, or 4 when that is unknown, so it holds about
+  35 MB at 16 threads. A running exhaustive search uses at most about 11 MB
+  on that network, and its workspace is shrunk back when the search ends.
+
+**The knowledge arrivals read (`canwu-knowledge`, `canwu-sim`, `canwu-api`:
+downstream gap G-130).** Additive. No format number and no semantic hash
+moves, and the knowledge commitment root is unchanged.
+
+- **`SimulationView::knowledge_arrivals(schemas, learned_after, after,
+  limit)`** returns one page of `KnowledgeArrival { holder, record, local,
+  schema, learned_at }` for every held entry of the named schemas learned
+  strictly after the cut, in holder order and then the holder's page order. It
+  never returns a payload. Its pages equal the union of one `FullHistory`
+  `knowledge_records` page per holder at the same cut, staged entries of the
+  settling boundary included. An empty `schemas` names every schema, and the
+  limit is 1 to 1,000.
+- **The grant.** The read needs the existing `canwu.core.knowledge` read;
+  without it the call is refused with `UndeclaredStateRead`. It is an
+  omniscient boundary-system read that lists every holder, not an actor-facing
+  API. A cursor is valid within one view, which is one handler call.
+- **New types.** `KnowledgeArrival`, `KnowledgeArrivalCursor`, and
+  `KnowledgeArrivalPage`, re-exported by `canwu-api`;
+  `StagedKnowledgeArrivals` and `HolderLedgers::arrivals` in
+  `canwu-knowledge`.
+- **A derived index, not saved.** A run made fresh maintains the index on
+  every change. A loaded run builds it once, on its first arrivals read after
+  the load, from held entries only. It tracks held entries: retiring an entry
+  removes its index entry.
+- **Memory**, from the types (64-bit, `imbl` 7.0.2), not from a heap profile:
+  47 to 94 bytes per held entry (near 90 for append-ordered writes), 0 per
+  (schema, instant) group, about 150 to 250 per schema ever seen, and per
+  holder an 8-byte pointer plus one shared `Arc`.
+- **Cost of a read.** One seek per named schema and instant after the cut that
+  has an entry, per page, plus one seek to the window, plus the entries in the
+  window. A schema with no arrival after the cut costs one seek and opens no
+  holder ledger. A cut far in the past is not cheap.
+- **The cut rule**, word for word from the rustdoc: "A reader whose last read
+  was at a boundary of time `T` reads next with `learned_after` one minute
+  before `T` (`SimTime::from_minutes(T.as_minutes() - 1)`), so the read
+  returns every arrival learned at `T` or later. It must remember every
+  (holder, record) pair it has seen with a learned time of `T`, seen at any of
+  its reads at any boundary at `T`, not only the last one, and drop those
+  pairs from what the read returns. Pairs learned before `T` may be forgotten.
+  A first read uses `SimTime::from_minutes(i64::MIN)` and remembers nothing.
+  Read so, every entry held at a read is reported once, at the first read that
+  sees it, whatever the boundary instants. An entry that leaves its holder
+  (retired or removed) before any read sees it is never reported."
+
+**The record change index (`canwu-sim`, `canwu-api`: downstream gap G-129).**
+Continuation checkpoint format 5 (see the table). No other format number and
+no semantic hash moves.
+
+- **Opt in per run.** `RunConfiguration::record_change_window` is a count of
+  boundaries: 0, the default, is off, and the maximum is
+  `MAX_RECORD_CHANGE_WINDOW` (4,096). Set it with `with_record_change_window`;
+  `RunConfigurationSnapshot::record_change_window()` reads it. The run then
+  keeps the domain-record changes of its last N settled boundaries.
+- **Opt in per kind.** A boundary system lists the kinds it wants in
+  `BoundarySystemContract::record_change_reads`. Only kinds some registered
+  boundary system lists are indexed. A change read without the kind's
+  state-key read, or a list that is not sorted and deduplicated, fails
+  registration with `InvalidPluginRegistration`.
+- **Two reads.** `SimulationView::domain_record_changes_of_kind(kind, since,
+  after, limit)` returns a `DomainRecordChangePage { kind, since, through,
+  changes, next }` of every change in boundary and position order.
+  `SimulationView::domain_record_kinds_changed(since)` returns
+  `DomainRecordKindsChanged { since, through, kinds }`. New types:
+  `DomainRecordChangeKind { Created, Updated, Retired }`,
+  `DomainRecordChangeCursor`, and `DomainRecordChangeEntry`.
+- **`since`.** It means changes of boundaries with ID greater than `since`,
+  and it is answerable while `since >= latest − window`. An older `since`
+  fails closed with the new `ErrorCode::RecordChangeWindowExceeded`
+  (`record_change_window_exceeded`); a `since` past the latest is
+  `ValueOutOfRange`. A boundary system's latest is the boundary before its
+  own.
+- **A boundary system reads the changes only of the kinds it lists itself.**
+  The page read refuses another kind with `UndeclaredStateRead`, and the kinds
+  read leaves it out. Plugin commands and event systems may read any kind some
+  boundary system lists.
+- **Deletions.** A deletion reads `Retired`, so a record retired and then
+  deleted reads `Retired` twice at consecutive versions. A marker that a
+  watermarked kind drops (G-137) reads nothing.
+- **Derived, like the settled-boundary ledger.** The index is kept across a
+  seal and a release, shared by a fork, rebuilt on snapshot restore, and
+  carried and checked by the continuation checkpoint.
+- **Byte cost.** A run that sets the window to N keeps the changes of its last
+  N settled boundaries for every listed kind. Memory and
+  continuation-checkpoint size grow with N times the indexed changes per
+  boundary: about 280 bytes of memory and 164 bytes of checkpoint JSON per
+  change, or about 14 MB and 8.4 MB at N = 1,024 with 50 indexed changes a
+  boundary. Kinds no system lists, and a window of 0, cost nothing.
+- **For plugin authors.** `record_change_reads` is part of the plugin
+  descriptor. A plugin build that adds or removes a change read no longer
+  loads saves written by the previous build (`PluginManifestMismatch`), as
+  with any contract change.
+
+**The production input-leg archive fallback (`canwu-production`: an engine
+fix).** No format number and no semantic hash moves, and nothing is added to
+the production hash line. Only a private function body changed.
+
+- **The fix.** A held input's consumed allocation leg is read from the
+  resource archive once an archive commit takes it, with the same version and
+  `Consumed` check as before. The consumption and the outcome beside the leg
+  already had this fallback.
+- **The load failure on 0.30.0.** Once an ordinary archive commit took a held
+  input's consumed allocation leg, every production restore of that root
+  failed with "production input allocation leg is unavailable at restore":
+  `from_production_snapshot_json`, `from_production_checkpoint_journal`, and
+  `replay_production_from_journal`, with and without `_with_archives`, and the
+  host-side `validate_production_resource_continuation`.
+- **The live-run stall on 0.30.0.** Once an archive commit took a facility
+  project's input consumption and leg,
+  `enqueue_production_resource_continuation` and its `_in_scope` form refused.
+  The project had no continuation witness, so every `AdvanceFacilityProject`
+  was a recorded rejection and the project never advanced.
+- Both effects are in host-called APIs only. With no resource archive provider
+  and a missing leg, the error text is now the shared "production continuation
+  requires the resource archive provider after evidence compaction".
+
+**Decisions of several issuers admitted in one boundary (`canwu-sim`,
+`canwu-api`: downstream gap G-121).** No signature, format number, or semantic
+hash changes. The behaviour changes below apply to every host.
+
+- **An ahead revision, when due now.** `enqueue_decision` accepts an
+  `expected_revision` ahead of the current revision, but only for a decision
+  due at the current instant. A host can queue N issuers' decisions with
+  nested commands for one instant, the k-th naming revision `R + k − 1`. One
+  boundary admits all N and the next settles every fiscal batch: two
+  boundaries per instant whatever N is, instead of N + 1. A revision behind
+  the current one, or ahead for a later instant, is refused at enqueue with
+  `SimulationRevisionConflict`, and nothing is queued. 0.30.0 refused every
+  revision other than the current one, so this is only a widening. Admission
+  still requires the exact revision.
+- **The counting rule.** The boundary at the current instant starts at
+  revision `R`. Before the k-th decision due at that instant come every
+  tracked command due at that instant, whenever it was queued, and every
+  decision ahead of it in priority and queue order that carries a nested
+  command, whether the host queued it or a boundary generated it. A chain with
+  an uncounted step fails closed: each decision is rejected with
+  `SimulationRevisionConflict`, and no command runs.
+- **A refused decision's command takes a revision.** When a decision that
+  carries a nested command is refused, the boundary gains one rejected
+  `CommandAttemptRecord`, listed in `boundary.admitted_attempts`. Its code is
+  mapped from the decision's refusal, or is the command's own ingress error
+  first. Its message is `decision request <id> was refused before its command:
+  …`. The revision after the boundary is one higher. So the command journal
+  root, the checkpoint hash, and the authoritative state hash differ from
+  0.30.0 for the same inputs, and any cross-version golden digest moves. This
+  holds also for a host that queues one decision per boundary.
+- **Request semantics.** The nested command request ID now has an outcome:
+  `command_outcome` returns the rejection. After the retention period it
+  retires, so a later request with that ID gets `RequestOutcomeRetired`.
+  Before, it stayed in use and got `IdempotencyConflict`.
+- **Messages.** Every revision conflict that arises inside the admitting
+  boundary carries the suffix `; misaligned in this boundary: …`, which names
+  the cause. That includes a lone decision beaten by a same-instant tracked
+  command, and a boundary-generated random decision. The new constant
+  `DECISION_REVISION_MISALIGNED`, re-exported from `canwu-sim` and
+  `canwu-api`, marks it. The code is unchanged.
+- **Fiscal limits.** The fiscal per-boundary limits (65,536 actions, 64 per
+  record, 65,536 ledger writes) now cover all N issuers together. Two issuers
+  that touch one target at one instant: in one round the later overwrite is
+  stale.
+- **A snapshot fix.** Snapshot validation left a refused decision with a
+  nested command in its rebuilt queue, so a later boundary failed validation.
+  Validation now takes a decision's nested-command expectation from the
+  command journal, so a restore after a decision attempt is archived succeeds.
+
+**One completion lease for several operations (`canwu-resource`: downstream
+gap G-125).** Resource state format 9 (see the table). The semantic hash line
+is the combined one above.
+
+- **A batch lease.** A completion lease can bind a batch of up to 6 operations
+  of one holder (`MAX_COMPLETION_BATCH_MEMBERS`):
+  `EligibilityEnvelopeV1::operation_batch`, built with `bound_to_batch`. It is
+  taken in a single step, and the resource plugin is its only participant. The
+  four-step `Acquire` path refuses a batch. One lease a minute per holder
+  stays the rule.
+- **Members settle alone.** Each member settles once, at the lease's instant,
+  under its own key, with its own outcome and receipt. A failing member is a
+  recorded rejection on its own, and the rest settle. Members settle in
+  canonical ingress order, not key order.
+- **Member kinds.** `Credit`, `ExternalOutflow`, `Loss`, `BeginTransfer`, and
+  `CompleteTransfer`. `Consume`, `ConsumeBatch`, and `BeginExchange` are not
+  batch members. A tracked command, an external-inflow `Credit` included, may
+  redeem a batch lease under a member's key.
+- **Targets.** The activation refuses a batch whose grant does not lock
+  exactly the union of its members' targets. At redemption an operation's
+  targets must equal its member's targets exactly; a mismatch is refused at
+  settlement as `invalid_authority`, and the key is spent. A member names an
+  account or transfer revision as the lease found it, and the engine rebases
+  it onto the record as earlier members left it. Only account and transfer
+  revisions are followed.
+- **What a batch lease reserves.** 2 records for its closing `Release`
+  (`COMPLETION_BATCH_LEASE_RECORDS`), plus each member's: `Credit` or
+  `ExternalOutflow` 2; `Loss` 3; `BeginTransfer` 5 + L, where L is the
+  intermediate links the host declares (at most 13,
+  `MAX_BATCH_MEMBER_INTERMEDIATE_LINKS`); `CompleteTransfer` 5 + 2k, where k
+  is the demand's reservations the host declares. The total is capped at 64
+  (`MAX_BATCH_COMPLETION_RECEIPTS`). The lease's `recipe.receipts` must equal
+  that sum exactly, or the lease is refused as `limit_exceeded`. A lease of
+  one operation still reserves 16.
+- **Past what a member declared.** An intermediate advance past a cart's
+  declared L is refused as `limit_exceeded`. An acceptance whose demand closes
+  with more reservations than the declared k is refused alone as
+  `limit_exceeded`, before anything is written, and the key is spent.
+- **Release.** A `Release` ends the members left. It gives up at once the
+  targets that only released members name. The lease ends when its last
+  started transfer ends. An activated lease never expires, as in 0.30.0.
+- **New API.** `CompletionBatchMemberV1` (with `targets`,
+  `closure_reservations`, `intermediate_links`, the builders
+  `with_closure_reservations` and `with_intermediate_links`, and
+  `terminal_records()`), `CompletionBatchMemberStateV1`,
+  `CompletionBatchBudgetReasonV1`, `completion_batch_member_records`,
+  `batch_lease_can_fit(&[CompletionBatchMemberV1]) -> Result<u16,
+  CompletionBatchBudgetReasonV1>`,
+  `CompletionCapacityRecipeV1::batch_lease_units()`,
+  `EligibilityEnvelopeV1::batch_member`, `CompletionLeaseBookV1::is_batch` and
+  `batch_member_state`, and
+  `ResourceState::demand_closure_reservations(&ResourceTransferId)`.
+- Leases without a batch behave, encode, and digest as in 0.30.0.
+
+**A demand that expires at its instant without an allocation pass
+(`canwu-resource`: downstream gap G-122).** No format number moves and no
+persisted field is added. The semantic hash line is the combined one above. No
+public signature changed.
+
+- **The sweep.** The resource lifecycle expires every demand whose
+  `expires_at` is at or before the boundary's time, in every boundary it runs
+  in. It sweeps before the boundary's other resource packets and once more
+  after them. An expired demand reads `Expired`; its `fulfilled` quantity is
+  kept and its reservations are released. The records are the ones an
+  allocation-pass expiry writes. A sweep expiry writes no outcome record,
+  because it has no operation key.
+- **Choose first, then expire.** The sweep sizes each due demand's closure
+  from the live root: 1 + 2 × reservations, less records already hot, and 0
+  when an open transfer or a reserved leg holds the closure. In expiry order
+  it takes the demands that fit the free archive room and those whose closure
+  adds no record, and passes over the rest, so a large closure never holds
+  back a smaller one. It then attaches only the chosen closures, copies the
+  root once, and expires them.
+- **The budget.** A sweep chooses at most `limits.max_allocation_candidates`
+  demands, or passes over as many misfits. When the budget runs out, the walk
+  goes on only to find a demand it could expire now; if there is one, the
+  plugin queues one zero-delay wake at the same instant. Demands that can
+  never fit count against neither cap.
+- **The wake ingress.** `RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS`
+  (`resource_demand_expiry_wake_v1`, class `ScheduledSystem`, payload
+  `{"format_version":1}`) is public, and a host may queue it. The plugin keeps
+  one wake pending at the earliest expiry instant after each boundary and
+  withdraws the ones a settlement superseded. The expiry index holds no empty
+  key.
+- **The helper and its load rule.** `enqueue_resource_demand_expiry_wake(run)
+  -> Result<Option<IngressReceipt>, CanwuError>` queues the first wake for the
+  demands of the opening scenario. It leaves a loaded run unchanged. With the
+  head after now, it queues at the head unless a wake is pending there. With
+  the head at or before now, it queues at now only when no expiry wake is
+  pending and the run has settled no boundary. Otherwise it returns `None`.
+- **No timed retry.** A demand left due for want of room (an archive backlog,
+  lease reservations, or root bytes) reads `Open` past its instant. The
+  boundary of the resource write that frees room sweeps it: an archive commit,
+  a lease completion or release, or a settlement. A demand whose closure an
+  open transfer holds expires at its instant even when the room is full. A
+  closure that can never fit (more than 127 reservations at the canonical
+  room) never expires, as in 0.30.0.
+- **The deferral event.** A boundary whose sweep leaves demands due for want
+  of room emits one `canwu.resource.demand_expiry_deferred.v1` event
+  (`RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT`, read back with
+  `ResourceDemandExpiryDeferredV1::from_event`). Its fields are `at`, `due`,
+  `reason` (`archive_backlog`, `reserved_capacity`, or `root_limit`), and
+  `budget`. It names no packet and no entity. Sweep traces are not
+  `canwu.resource.ingress_skipped.v1` events; that event stays one per
+  admitted packet that settled nothing.
+- **Operations at or after the instant.** An amendment, cancellation,
+  consumption, transfer start, or batch item on an expired demand or its legs
+  finds it `Expired` and is refused. In 0.30.0 it found the demand open unless
+  a pass ran first. Expiry is at `expires_at <= now`, the instant itself. A
+  completion lease certified on such a leg keeps its reserved slots until the
+  host releases it.
+- **The visit obligation.** A host that steps with raw `settle_boundary` must
+  settle a boundary at each pending wake instant. Settling past one is refused
+  with `InvalidBoundary`. `advance_canonical` and `step_canonical` already
+  settle at each wake, so a host that advances time is not affected.
+- **Refusals that read differently.** A debit certified inside a grant window
+  but settled after the demand ended is refused as `version_conflict`. In
+  0.30.0 it was `invalid_authority`, "not current at the debit time", which
+  can no longer happen, because every granted demand ends inside its grant
+  window. A demand submitted after its own expiry instant reads `Expired` with
+  nothing fulfilled, because it expires in the boundary that settles it; in
+  0.30.0 such a granted demand read `RejectedMinimum` with
+  `access_grant_unavailable`. A lease cannot lock a demand at its own expiry
+  instant, because the sweep runs before any lease packet.
+- **Other effects.** An expiry moves the root revision, so an `Allocate`
+  queued earlier for a later instant is then refused as stale. A boundary with
+  nothing for the resource plugin now reads the expiry index of the live
+  root's encoded value (one key per distinct expiry instant); before, it read
+  nothing of the root. An allocation pass still expires the demands it finds
+  past their instant, under its 0.30.0 room rule.
+
+**Watermarked record identities (`canwu-sim`, `canwu-api`: downstream gap
+G-137).** No format number moves and no persisted struct changes shape. No
+Canwu semantic hash moves, because no Canwu plugin opts in.
+
+- **Opt in per kind.** A record schema can declare `identity_reuse:
+  DomainRecordIdentityReuse::Watermarked`. The default, `Refused`, behaves
+  exactly as before. Only `DomainRecordClass::Record` kinds can opt in.
+- **The watermark** of a watermarked kind is its greatest ID in the store,
+  live or marked, in the store's canonical byte order. Nothing new is
+  persisted. `SimulationView::domain_record_watermark(&DomainRecordKind)`
+  reads it and needs a read grant on the kind.
+- **A create at or below the watermark** is refused with the new
+  `ErrorCode::DomainRecordIdentityBelowWatermark`
+  (`domain_record_identity_below_watermark`). It fails the boundary, as a
+  duplicate create does. The expected refusal is the plugin's own pre-check
+  through `domain_record_watermark`.
+- **Markers leave in the commit.** After each validated mutation bundle (a
+  boundary or owner-authorized maintenance), the kernel removes every deleted
+  record of a watermarked kind except the kind's greatest ID. So a watermarked
+  kind keeps at most one marker. A release does not change state: fork, seal,
+  release, restore, and replay all see the same store.
+- **Creates stay in one write stage.** `BoundarySystemContract::creates:
+  Vec<StateKey>` declares which kinds a boundary system creates, and accepts
+  only entries that are also in `writes`. Registration refuses a watermarked
+  kind whose creating systems sit in two write stages, with
+  `InvalidPluginRegistration`. A create of a watermarked kind from a system
+  that does not list it fails the boundary with `UndeclaredStateWrite`.
+  Updates, retirements, and deletes may come from any stage. Owner-authorized
+  maintenance may create without a declaration.
+- **The snapshot audit checks `creates` too.** A full-snapshot restore refuses
+  a history in which a system created a watermarked kind it does not list in
+  `creates`, with `InvalidSnapshot`, as live settlement refuses it.
+- A downstream plugin that opts in changes its schema's encoding and should
+  move its own semantic hash.
+
+**Production and fiscal archive horizons (`canwu-api`, `canwu-production`,
+`canwu-fiscal`, `canwu-sim`, `canwu-decision`: downstream gap G-138, step
+A).** Kernel formats are unchanged. The production and fiscal semantic hashes
+move (see the table).
+
+- **Opt in.** `archive_horizon_min_age` on `ProductionLimitsV1` and on
+  `FiscalRoot`. Without it no key is added to any encoding. Only campaigns
+  activated with the limit get a horizon.
+- **Stamps and the base.** Applied archive commits are stamped from boundary
+  time, at most 64 stamps per minimum age (`ARCHIVE_HORIZON_STAMPS_PER_AGE`).
+  A horizon commit moves the archive's base to the newest commit stamped
+  before `now − min_age`. Its lookup index covers the base onward, and walks
+  and audits stop at the base. The base is never the horizon commit itself.
+  `prepare_production_archive_horizon` and `prepare_fiscal_archive_horizon`
+  prepare it; the fiscal horizon can be receipt-only (book limit 0).
+- **Plugin formats.** `ProductionLimitsV1.archive_horizon_min_age` and
+  `FiscalRoot.archive_horizon_min_age`; the archive heads' `horizon` and
+  `commit_stamps`; the directories' `horizon`;
+  `VerifiedProductionArchiveCommitV1.horizon` and
+  `VerifiedFiscalArchiveCommitV1.horizon`. All are omitted when unset.
+  `FISCAL_RUNTIME_SCHEMA_VERSION` stays at 8.
+- **The lookup answer.** `archived_production_terminal_record` and
+  `archived_fiscal_record` return `canwu_api::ArchivedRecordV1<T>`:
+  `Found(T)`, `BehindHorizon(B)`, or `Absent`, with `found()` and
+  `as_found()`. Once a horizon has applied, every miss is `BehindHorizon`, a
+  key never archived included. `Absent` is exact only before any horizon.
+- **The host's sweep.** `archive_sweep_keep_set` over `ArchiveSweepHandle`s
+  says what a store sweep must keep. A sweep deletes only in the namespaces of
+  the registered archive plugins: the keep set names plugin archive objects
+  only, and decision blobs, decision bucket pages, state pages, and evidence
+  segments are outside it, even in the same store. Once the run has archived
+  decisions, the manifest needs a decision provider that serves
+  `load_decision_archive_bucket_page`; with `&()` it fails closed.
+  `ArchiveSweepFloorV1` (`base`, `raise`, `merge`, `lowest`) is the host-kept
+  sweep floor, and `production_archive_sweep_floor` and
+  `fiscal_archive_sweep_floor` give each plugin's floor. The host takes the
+  lowest of the durable save's and the live run's floors, merges it into the
+  kept store floor, which only rises, and writes it durably before it deletes
+  anything.
+- **Restore checks.** `check_production_archive_restore` and
+  `check_fiscal_archive_restore` load at most three objects per root plus one
+  per pending handle. After a sweep only the latest save lineage restores. The
+  checks refuse a save outside it whose base, head, head index, or pending
+  handle directory left, with the new `ErrorCode::ArchiveBehindHorizon`
+  (`archive_behind_horizon`).
+- **Refusals of a horizon prepare.** Message prefixes `archive_horizon_unset`,
+  `archive_horizon_blocked`, `archive_horizon_empty`, and
+  `archive_horizon_unmoved` (production `ValueOutOfRange`, fiscal
+  `FiscalArchiveError::Mismatch`). A prepare is refused while a handle is
+  open.
+- **One change without the opt-in.** Production `store_and_verify` writes
+  lookup pages in chunks of at most 8,192 objects or 64 MiB, and no longer
+  refuses a batch whose lookup pages alone exceed the object budget. Ordinary
+  commits never reach that size.
+- **New API, `canwu-api`.** `ArchivedRecordV1`, `ArchiveBehindHorizonV1`,
+  `ArchiveSweepFloorV1`, `ArchiveSweepHandlePhase`, `ArchiveSweepHandle`,
+  `archive_sweep_keep_set`, and
+  `CompactedCanwu::archive_reachability_manifest`.
+- **New API, production.**
+  `ProductionState::prepare_production_archive_horizon`,
+  `production_archive_floor_key`, `production_archive_sweep_floor`,
+  `check_production_archive_restore`,
+  `ProductionArchiveRetentionHandleV1::sweep_handle`,
+  `ARCHIVE_HORIZON_STAMPS_PER_AGE`, `ProductionArchiveHorizonV1`, and
+  `ProductionArchiveCommitStampV1`.
+- **New API, fiscal.** `prepare_fiscal_archive_horizon`,
+  `fiscal_archive_floor_key`, `fiscal_archive_sweep_floor`,
+  `check_fiscal_archive_restore`,
+  `FiscalArchiveRetentionHandleV1::sweep_handle`,
+  `ARCHIVE_HORIZON_STAMPS_PER_AGE`, `FiscalArchiveHorizonV1`, and
+  `FiscalArchiveCommitStampV1`.
+- **New API, elsewhere.** `canwu-decision`: `impl DecisionArchiveProvider for
+  ()`.
+- The resource archive has no horizon in 0.31.0. Step B (G-140) follows in a
+  later release.
+
+**A fix to the maintenance terminal root after a seal, a release, or a
+continuation restore (`canwu-sim`).** The fault was present in 0.30.0, and the
+continuation gate found it.
+
+- **The fault.** Each boundary's maintenance terminal root chains from the
+  root of the boundary before it. After a seal, a release, or a restore from a
+  continuation checkpoint, the next boundary that settled maintenance chained
+  its root from genesis instead.
+- **The fix.** The run keeps the last root across a seal and a release, and
+  the continuation checkpoint carries it as
+  `ContinuationCheckpoint::maintenance_root`, in the continuation hash
+  material. The field is omitted while the run has settled no maintenance, and
+  a restore refuses a value that is not a canonical hash or that comes without
+  a boundary head. It ships in continuation checkpoint format 5.
+- **What changes.** Boundary hashes differ from 0.30.0 for a run that seals,
+  releases, or restores from a continuation and then settles maintenance.
+  Those hashes were wrong before: they differed from an unsealed run of the
+  same inputs. No snapshot format, commitment format, or semantic hash moves.
+
+The source-incompatible changes are these. New public fields break a struct
+literal outside the workspace: `RunConfiguration::record_change_window`,
+`ContinuationCheckpoint::record_changes` and `maintenance_root`,
+`BoundarySystemContract::record_change_reads` and `creates`,
+`DomainRecordSchema::identity_reuse`, `FiscalRoot::scope_count` and
+`archive_horizon_min_age`, `ProductionLimitsV1::archive_horizon_min_age`, the
+`horizon` and `commit_stamps` fields of both archive heads, the `horizon`
+field of both archive directories and of `VerifiedProductionArchiveCommitV1`
+and `VerifiedFiscalArchiveCommitV1`, `EligibilityEnvelopeV1::operation_batch`,
+`CompletionLeaseBookV1::batch_members`, `CrossingStateV1::wave_men` and
+`intercept_sum_bp`, `OrderCrossingV1::wave_men`,
+`MilitaryCommandV1::ReviseCrossing`'s `wave_men` and `intercept_sum_bp`, and
+`CrossingRulesV1::wave_awaits_host`. The `new` constructors fill each new
+field, and the workspace builds every one of these types through them. The new
+variants `InterceptMode::RunningSum` and `FiscalAction::InstallScope` break an
+exhaustive match. `archived_production_terminal_record` and
+`archived_fiscal_record` return `ArchivedRecordV1<T>` instead of `Option<T>`.
+`ErrorCode` is `#[non_exhaustive]`, so its three new codes
+(`RecordChangeWindowExceeded`, `DomainRecordIdentityBelowWatermark`, and
+`ArchiveBehindHorizon`) break no match. One `&mut self` method is added to
+`Canwu`, `commit_decision_archive`, and it goes through `gated!`. The release
+is therefore a minor version.
+
+Upgrade notes:
+
+- **Pin `=0.31.0`** for `canwu-api` and every extension, and write fresh saves
+  with 0.31.0. There is no migration: nothing from 0.30.0 loads. The exact
+  engine-version check refuses every 0.30.0 save, a 0.30.0 continuation
+  checkpoint is refused by its format as well, and a run that registers the
+  resource, production, fiscal, or military plugin would also be refused by
+  that plugin's identity. Keep the 0.30.0 engine to read 0.30.0 data.
+- Add the new fields to struct literals of the types listed above, or build
+  them through their `new` constructors.
+- Add arms to exhaustive matches on `InterceptMode` and `FiscalAction`.
+- Read `archived_production_terminal_record` and `archived_fiscal_record` as
+  `ArchivedRecordV1`, and treat `BehindHorizon` as "not available".
+- Rebuild military rulebooks with `wave_awaits_host`; every `rules_hash`
+  moves. Only the host sets `wave_men` and `intercept_sum_bp`. For every new
+  crossing at a ferry where a cut or a running sum stands, revise it before
+  its first wave, or order it yourself, or turn `wave_awaits_host` on: the
+  engine keeps no memory per ferry.
+- A host that uses resource demands calls
+  `enqueue_resource_demand_expiry_wake(run)` once after creating the run and
+  after every load, settles a boundary at each pending wake instant if it
+  steps with raw `settle_boundary`, and commits archive maintenance early
+  enough for the sweep to have room. It sends nothing again after a
+  `demand_expiry_deferred` event.
+- A host that takes a batch lease plans it with `batch_lease_can_fit`, sets
+  `recipe.receipts` to the answer, checks the units with `batch_lease_units`,
+  and releases a batch that has refused or unsent members.
+- A host that queues a decision chain counts revisions by the counting rule,
+  with one priority for the whole chain, and resends a failed chain with a new
+  decision request ID and a new nested command request ID. A host that keeps a
+  golden digest of a run with a refused decision that carries a nested command
+  records it again.
+- A host that installs a fiscal scope sends an action on the new scope in the
+  boundary after the install, never in the same batch, and gives the scope an
+  ID that sorts after the office's existing scopes to keep the install cheap.
+- A host that drives a re-read from `knowledge_arrivals` follows the cut rule
+  exactly and keeps `T` and the pairs seen at `T` as saved state.
+- A host that sets a record change window re-reads the kind in full on
+  `RecordChangeWindowExceeded`; a boundary system must not propagate the
+  error, which would fail its boundary.
+- A plugin that opts a kind in to `Watermarked` mints fixed-width, increasing
+  IDs, sets `contract.creates` on the one system that creates the kind,
+  pre-checks a create against `domain_record_watermark`, and moves its own
+  semantic hash.
+- A host that sets an archive horizon sets `archive_horizon_min_age` at
+  activation, builds the reachability manifest and each plugin's floor when a
+  durable save is written, writes `ArchiveSweepFloorV1` durably before a sweep
+  deletes anything, and runs both restore checks on every load.
+- A host that kept its own same-root shortcut around
+  `ResourceRootReader::reattach` can drop it.
+- A host that calls `plan_route_with_bound` passes a consistent bound, not
+  only an admissible one.
+
+Known limits:
+
+- **Decision archive.** The run keeps no list of closed tickets, attempts, or
+  traces, so the host tracks the IDs it may archive. An archived ticket can no
+  longer be named as `parent_ticket`. Unavailable archive history has no error
+  code of its own (`InvalidDecision`).
+- **Crossings.** The engine keeps no memory per ferry. `CrossingReportV1` does
+  not show the sum or the capacity, and the plugin derives no capacity from
+  hulls. Under `wave_awaits_host`, a crossing the host never prices stays
+  `Open` and never expires.
+- **Fiscal scopes.** There is no runtime removal or transfer of a scope. Many
+  observers of the office mean a report burst in the install's boundary,
+  within the usual publication limits.
+- **Re-attach.** Finding the changed buckets is one pass of address
+  comparisons over all stored buckets, so it is O(n) in buckets, not O(k) in
+  changes. A kept root from a loaded reader decodes both live roots on its
+  first changed re-attach.
+- **Routing.** `reach` does not take a mid-connection start; the host plans
+  the first leg itself and reaches from its `to` node. A plan with a smaller
+  node budget can refuse a node `reach` lists.
+- **Record change index.** `Canwu` and `CompactedCanwu` have no host-handle
+  read of it. The continuation restore cannot detect a wrong kind on a
+  non-latest change, other than the retirement before a deletion. At the 4,096
+  maximum with 50 indexed changes a boundary, the index takes about 57 MB of
+  memory and 34 MB of continuation JSON.
+- **Batch leases.** A batch is local to the resource plugin: a
+  provider-adapter `Accept`, or an `ExternalOutflow` under an external
+  participant's grant, cannot be batched. A refused or unsent member can no
+  longer settle, and the lease keeps its locks until the host releases it. A
+  corrected operation needs a new lease and a new operation key.
+- **Demand expiry.** While room is short a demand reads `Open` past its
+  instant, so a reader keeps its own `expires_at <= now` check. A demand that
+  can never fit stays due until cancelled: every event-bearing boundary
+  decodes the live root, sizes it in both sweeps, and emits one deferral
+  event. Demands behind as many misfits as the budget are not examined in that
+  sweep. A wake the host queued cannot be withdrawn by the plugin.
+- **Watermarked kinds.** An initial-scenario marker that is not the greatest
+  ID stays until a bundle deletes or passes it. A skipped ID is refused once a
+  greater one exists. `Canwu` and `CompactedCanwu` have no watermark getter;
+  the last item of `domain_records_of_kind` is the watermark. A `creates`
+  entry that is not a watermarked record kind is ignored but still encoded.
+- **Archive horizons.** `BehindHorizon` cannot tell "archived before the base"
+  from "never archived". Under the opt-in, walkers other than the restore
+  checks report any missing chain directory as `ArchiveBehindHorizon`, store
+  damage included. A horizon commit costs memory and time linear in its window
+  (about 20 MB at 40,000 production records), twice, and between it and the
+  next sweep the store holds two window indexes. A forged but consistent
+  initial root can date its pre-activation chain as old on its first day. The
+  resource archive keeps its growth until step B.
 
 Version 0.30.0 is a pre-1.0 minor release with one package: `imbl` in place
 of `im` as the engine's persistent collections, behind a private seam

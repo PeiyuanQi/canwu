@@ -609,3 +609,7 @@ restore of the archived ended participants. A late release after archive is not 
   bounds, and no step of a granted participant waits (see "Room").
 - **(c) Production's acknowledgement of a rejected participant** as a
   terminal acknowledgement from `Held` (as built). **Accepted** by the owner.
+- **Two details decided in the build**, confirmed by the owner on 2026-12-11 (card CW31-Q3 (a)): a late
+  `CompleteExternalParticipant` after the archive commit is a recorded `not_found` refusal that spends its key;
+  the bounds are 5 queued outcomes per participant and 5,120 in all. The term 归档队列 (archive queue) was
+  confirmed the same day.

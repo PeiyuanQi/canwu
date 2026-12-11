@@ -390,6 +390,7 @@ pub fn rulebook(identity: &ResolverIdentity, mode: InterceptMode) -> CombatRuleb
                 threshold_bp: 5_000,
                 mode,
             },
+            wave_awaits_host: false,
         },
         limits: CombatLimitsV1 {
             forces: 64,

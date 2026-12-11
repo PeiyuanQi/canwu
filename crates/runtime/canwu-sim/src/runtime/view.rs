@@ -1,7 +1,8 @@
 use super::{
     ActorKnowledge, Army, ArmyId, BoundaryId, BoundaryKnowledgeChange, CanwuError, CauseRef,
     CommandId, CommandRecord, CreatedPerson, DecisionAttemptRecord, DecisionControllerBinding,
-    DecisionRequestId, DecisionTicket, DecisionTicketId, DomainRecord, DomainRecordKind,
+    DecisionRequestId, DecisionTicket, DecisionTicketId, DomainRecord, DomainRecordChangeCursor,
+    DomainRecordChangeEntry, DomainRecordChangePage, DomainRecordKind, DomainRecordKindsChanged,
     DomainRecordRef, DomainRecordType, DomainRecordVersionRef, DomainRecordVersionSource,
     EntityRef, ErrorCode, EventId, EvidenceRef, Government, GovernmentId, HashSet, IngressId,
     IngressPayload, IngressQueueKey, IngressRecord, KnowledgeHolderRef, KnowledgeQuery, Person,
@@ -58,6 +59,13 @@ pub struct SimulationView<'a> {
     pub(super) state_owners: &'a BTreeMap<StateKey, String>,
     /// Registered domain record schemas, for the knowledge-holder rule.
     pub(super) record_schemas: &'a records::DomainRecordSchemas,
+    /// The kinds the run's record change index holds: those some registered
+    /// boundary system declares a change read of.
+    pub(super) record_change_kinds: &'a BTreeSet<DomainRecordKind>,
+    /// A boundary system's own `record_change_reads` (sorted): the only
+    /// kinds whose changes it may read. `None` for other readers, which may
+    /// read the changes of any indexed kind.
+    pub(super) allowed_change_reads: Option<&'a [DomainRecordKind]>,
     pub(super) reader: Option<&'a str>,
     pub(super) allowed_reads: Option<&'a [StateKey]>,
     pub(super) allowed_ingress: Option<&'a HashSet<IngressId>>,
@@ -69,6 +77,8 @@ pub struct SimulationView<'a> {
     pub(super) boundary_id: Option<BoundaryId>,
     pub(super) proposal_evidence: Option<&'a BTreeSet<EvidenceRef>>,
     pub(super) knowledge_overlay: Option<&'a canwu_knowledge::StagedKnowledgeEntries>,
+    /// The entries of `knowledge_overlay`, filed for an arrivals read.
+    pub(super) knowledge_arrivals_overlay: Option<&'a canwu_knowledge::StagedKnowledgeArrivals>,
     /// Registered knowledge schemas, for the retention a query reports.
     pub(super) knowledge_schemas: &'a super::knowledge::KnowledgeSchemas,
     /// The publication budget left at this view's cut.
@@ -392,6 +402,112 @@ impl SimulationView<'_> {
             self.knowledge_overlay,
             limit,
         ))
+    }
+
+    /// Lists, one page at a time, which holders learned a record of
+    /// `schemas` strictly after `learned_after`: one
+    /// [`canwu_knowledge::KnowledgeArrival`] per held entry (holder, global
+    /// and holder-local record ID, schema, learned time), never a payload, a
+    /// subject, or a relation. An empty `schemas` names every schema, as in a
+    /// [`KnowledgeQuery`].
+    ///
+    /// This is an omniscient read for boundary systems: it lists every
+    /// holder's arrivals, whoever the reader is, and is not an actor-facing
+    /// or authorization API. Code that acts for one actor must not show it
+    /// what other holders learned. It needs the declared
+    /// `canwu.core.knowledge` read, the grant every knowledge read of a
+    /// boundary system has, which covers every holder and every schema; a
+    /// reader without it is refused with [`ErrorCode::UndeclaredStateRead`].
+    ///
+    /// Arrivals come in canonical holder order, then each holder's page
+    /// order (learned time, then local ID), after the exclusive cursor
+    /// `after`, which is the last arrival of the previous page. A page is
+    /// 1 to [`canwu_knowledge::MAX_KNOWLEDGE_PAGE_SIZE`] arrivals; another
+    /// size is refused with [`ErrorCode::KnowledgeLimitExceeded`].
+    ///
+    /// The pages are exactly the union, over every holder in holder order,
+    /// of a [`canwu_knowledge::KnowledgeHistoryView::FullHistory`] page of
+    /// [`Self::knowledge_records`] with the same schemas and `learned_after`
+    /// at the same cut: the records the settling boundary staged with
+    /// same-boundary visibility are included as that read includes them, an
+    /// entry that has left its holder (retired or removed) is not, and a
+    /// superseded entry still held is.
+    ///
+    /// # Cut rule and cursor lifetime
+    ///
+    /// The cut is a learned time. An entry's learned time is the time of the
+    /// boundary that published it, in whole minutes, so nothing is learned
+    /// strictly between two boundary times; but entries learned at a time `T` can
+    /// commit after a reader at `T` ran: those published in phase 13, those with
+    /// next-boundary visibility, and those of a later boundary at the same instant
+    /// `T`. So a reader that cut at the time of its last read would lose them.
+    ///
+    /// The rule: a reader whose last read was at a boundary of time `T` reads
+    /// next with `learned_after` one minute before `T`
+    /// (`SimTime::from_minutes(T.as_minutes() - 1)`), so the read returns every
+    /// arrival learned at `T` or later. It must remember every (holder, record)
+    /// pair it has seen with a learned time of `T`, seen at any of its reads at
+    /// any boundary at `T`, not only the last one, and drop those pairs from
+    /// what the read returns. Pairs learned before `T` may be forgotten. A
+    /// first read uses `SimTime::from_minutes(i64::MIN)` and remembers nothing.
+    /// Read so, every entry held at a read is reported once, at the first read
+    /// that sees it, whatever the boundary instants. An entry that leaves its
+    /// holder (retired or removed) before any read sees it is never reported.
+    ///
+    /// A cursor is valid only within the view, and so the handler call, that
+    /// returned it: it pages one read and carries no read cut. Kept across
+    /// boundaries it would continue by position and skip the later arrivals of
+    /// every holder before it.
+    ///
+    /// # Cost
+    ///
+    /// The read never opens a holder ledger. The committed ledgers keep an
+    /// index of every held entry by schema, learned time, holder, and local
+    /// ID, derived from the entries and built on the first read after a
+    /// restore; the boundary keeps one of the same shape for what it
+    /// staged. A page seeks, in each, once per (named schema, instant after
+    /// the cut) that holds an entry and once to the page window inside that
+    /// instant (past the cursor), then reads at most `limit + 2` entries of
+    /// the instant; a schema with no arrival after the cut costs one seek,
+    /// and no page re-reads what lies before its cursor. The cost scales
+    /// with every holder's arrivals of the named schemas after the cut, not
+    /// with the holders a reader cares about.
+    ///
+    /// The answer depends only on the committed ledgers and the boundary
+    /// being settled, so a live run, a sealed run, a restored run, a fork,
+    /// and exact replay read the same pages.
+    pub fn knowledge_arrivals(
+        &self,
+        schemas: &[canwu_core::KnowledgeSchemaId],
+        learned_after: SimTime,
+        after: Option<&canwu_knowledge::KnowledgeArrivalCursor>,
+        limit: u32,
+    ) -> Result<canwu_knowledge::KnowledgeArrivalPage, CanwuError> {
+        self.require_read(&StateKey::core_knowledge())?;
+        self.state
+            .current()
+            .knowledge
+            .records
+            .arrivals(
+                schemas,
+                learned_after,
+                after,
+                limit,
+                self.knowledge_arrivals_overlay,
+            )
+            .map_err(|error| match error {
+                canwu_knowledge::KnowledgeQueryError::InvalidLimit => CanwuError::new(
+                    ErrorCode::KnowledgeLimitExceeded,
+                    "knowledge arrivals page size is outside the supported range",
+                ),
+                canwu_knowledge::KnowledgeQueryError::ReadCutUnavailable
+                | canwu_knowledge::KnowledgeQueryError::InvalidCursor
+                | canwu_knowledge::KnowledgeQueryError::InvalidLedger
+                | canwu_knowledge::KnowledgeQueryError::Encoding => CanwuError::new(
+                    ErrorCode::InvalidKnowledgeRecord,
+                    "knowledge arrivals read is invalid",
+                ),
+            })
     }
 
     /// Resolves an exact command ID from the retained runtime journal in O(1).
@@ -1270,6 +1386,195 @@ impl SimulationView<'_> {
             }
         }
         Ok(records.into_values().take(limit).collect())
+    }
+
+    /// Returns one bounded page of the changes to records of `kind` that
+    /// boundaries after `since` committed. The reader declares the kind's
+    /// state-key read, as `domain_records_of_kind_after` requires. A boundary
+    /// system must also declare a change read of the kind itself
+    /// ([`super::BoundarySystemContract::record_change_reads`]); another
+    /// reader (a plugin command, an event system) may read any kind some
+    /// registered boundary system declares one of. The run indexes no other
+    /// kind.
+    ///
+    /// Each entry names the boundary, the change's position in that
+    /// boundary's `record_changes`, the record, the version the change made,
+    /// and whether it created, updated, or retired the record (a deletion
+    /// reads as a retirement, so a record retired and then deleted appears
+    /// twice as retired; in a watermarked kind
+    /// ([`super::DomainRecordIdentityReuse::Watermarked`]), a record whose
+    /// entries end in `Retired` and that the store no longer holds was
+    /// deleted and its marker dropped). Every change is listed, so a record
+    /// changed by two boundaries appears twice; entries are in boundary and
+    /// position order, the order of a scan of the boundary records. `after`,
+    /// the page's `next` cursor, continues it. The page reports `through`,
+    /// the latest settled boundary it covers: once `next` is `None`, the
+    /// reader has every change through it, and `through` is its next
+    /// `since`.
+    ///
+    /// The answer comes from the run's change index, not from retained
+    /// evidence, so it is the same in a live, sealed, released, restored, or
+    /// forked run and in a replay. A boundary system sees the boundaries
+    /// settled before its own (`through` is its own boundary minus one); the
+    /// changes of the boundary being settled are listed from the next
+    /// boundary on. A kind with no change after `since` answers without
+    /// visiting an index entry or a record.
+    ///
+    /// # Errors
+    ///
+    /// `UndeclaredStateRead` when the reader did not declare the kind's read,
+    /// when the reader is a boundary system that did not declare a change
+    /// read of it, or when no registered boundary system declares one;
+    /// `ValueOutOfRange` when `limit` is zero or above 10,000 or `since` is
+    /// after the latest settled boundary; and `RecordChangeWindowExceeded`
+    /// when `since` is more than the run's
+    /// [`super::RunConfiguration::record_change_window`] boundaries before
+    /// the latest settled boundary (always, below the latest boundary, in a
+    /// run whose window is zero), in which case nothing is listed. A plugin
+    /// command that propagates either of the last two is recorded as a
+    /// rejection, but a boundary system that propagates one fails its
+    /// boundary: on `RecordChangeWindowExceeded`, re-read the records it
+    /// waits on instead.
+    pub fn domain_record_changes_of_kind(
+        &self,
+        kind: &DomainRecordKind,
+        since: BoundaryId,
+        after: Option<&DomainRecordChangeCursor>,
+        limit: usize,
+    ) -> Result<DomainRecordChangePage, CanwuError> {
+        self.require_read(&records::record_state_key(kind))?;
+        if !self.may_read_changes_of(kind) {
+            return Err(CanwuError::new(
+                ErrorCode::UndeclaredStateRead,
+                format!(
+                    "{} may not read the changes of {kind}: a boundary system declares a change read of the kind itself, and another reader needs one declared by some boundary system",
+                    self.reader.unwrap_or("internal system")
+                ),
+            ));
+        }
+        validate_domain_record_page_request(kind, None, limit)?;
+        let through = self.check_record_change_since(since)?;
+        let mut lower = (since, u64::MAX);
+        if let Some(cursor) = after {
+            lower = lower.max((cursor.boundary, cursor.change_index));
+        }
+        let (changes, more, _) = self
+            .state
+            .runtime()
+            .scheduler
+            .record_changes
+            .changes_of_kind_after(kind, lower, limit);
+        let next = more
+            .then(|| changes.last().map(DomainRecordChangeEntry::cursor))
+            .flatten();
+        Ok(DomainRecordChangePage {
+            kind: kind.clone(),
+            since,
+            through,
+            changes,
+            next,
+        })
+    }
+
+    /// Returns, in kind order, the record kinds that boundaries after
+    /// `since` changed, among those whose changes this reader may page (see
+    /// [`Self::domain_record_changes_of_kind`]: the kind's state-key read,
+    /// and for a boundary system its own change read), from the run's change
+    /// index. Other kinds are left out, never refused, so a boundary system
+    /// that drives re-reads from this list declares a change read of every
+    /// kind it waits on. `through` is the latest settled
+    /// boundary the answer covers.
+    ///
+    /// # Errors
+    ///
+    /// `ValueOutOfRange` when `since` is after the latest settled boundary,
+    /// and `RecordChangeWindowExceeded` when it is older than the run's
+    /// record change window.
+    pub fn domain_record_kinds_changed(
+        &self,
+        since: BoundaryId,
+    ) -> Result<DomainRecordKindsChanged, CanwuError> {
+        let through = self.check_record_change_since(since)?;
+        let kinds = self
+            .state
+            .runtime()
+            .scheduler
+            .record_changes
+            .kinds_changed_after(since)
+            .filter(|kind| {
+                self.may_read_changes_of(kind)
+                    && self
+                        .allowed_reads
+                        .is_none_or(|reads| reads.contains(&records::record_state_key(kind)))
+            })
+            .cloned()
+            .collect();
+        Ok(DomainRecordKindsChanged {
+            since,
+            through,
+            kinds,
+        })
+    }
+
+    /// Whether this reader may read the changes of `kind`: a boundary system
+    /// only of the kinds it declares a change read of, another reader of any
+    /// indexed kind.
+    fn may_read_changes_of(&self, kind: &DomainRecordKind) -> bool {
+        self.record_change_kinds.contains(kind)
+            && self
+                .allowed_change_reads
+                .is_none_or(|kinds| kinds.binary_search(kind).is_ok())
+    }
+
+    /// The latest settled boundary, when the change index answers a read
+    /// since `since` whole. A boundary system's latest settled boundary is
+    /// the one before its own.
+    fn check_record_change_since(&self, since: BoundaryId) -> Result<BoundaryId, CanwuError> {
+        let runtime = self.state.runtime();
+        let latest = self.boundary_id.map_or_else(
+            || runtime.counters.next_boundary_id.saturating_sub(1),
+            |current| current.get().saturating_sub(1),
+        );
+        super::record_changes::check_since(
+            since,
+            latest,
+            runtime.metadata.run_configuration.record_change_window(),
+        )?;
+        Ok(BoundaryId::new(latest))
+    }
+
+    /// The watermark of `kind`: the greatest identity of the kind this view
+    /// sees, live, retired, or deleted, including the records proposed
+    /// earlier in this boundary; `None` while the kind holds no record.
+    ///
+    /// For a kind that declares
+    /// [`DomainRecordIdentityReuse::Watermarked`](super::DomainRecordIdentityReuse::Watermarked),
+    /// a create is refused unless its ID is greater than the watermark, in
+    /// canonical string order. A system that creates records from a host's
+    /// input reads it first and records its own rejection of an ID at or
+    /// below it, as it checks [`Self::domain_record`] for an existing one;
+    /// the kernel's own refusal fails the boundary, as a duplicate create
+    /// does. The kind's creates all sit in one write stage (registration
+    /// refuses more), and no update, retirement or delete lowers the
+    /// watermark, so a creator that mints from one increasing counter and
+    /// checks this first never meets the kernel's refusal. It costs one
+    /// ordered lookup per overlay, after a read of the kind.
+    pub fn domain_record_watermark(
+        &self,
+        kind: &DomainRecordKind,
+    ) -> Result<Option<DomainRecordRef>, CanwuError> {
+        self.require_read(&records::record_state_key(kind))?;
+        let committed =
+            records::DomainRecordRead::last_of_kind(&self.state.current().domain_records, kind)
+                .map(|(reference, _)| reference);
+        Ok([self.record_overlay, self.proposed_records]
+            .into_iter()
+            .flatten()
+            .filter_map(|overlay| records::DomainRecordRead::last_of_kind(overlay, kind))
+            .map(|(reference, _)| reference)
+            .chain(committed)
+            .max()
+            .cloned())
     }
 
     /// Finds committed knowledge changes produced with an exact correlation.

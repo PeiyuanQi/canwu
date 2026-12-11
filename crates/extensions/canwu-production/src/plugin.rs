@@ -59,10 +59,13 @@ const INCIDENT_COMMIT_AUDIT_SYSTEM: &str = "production_incident_commit_audit_v1"
 const OUTPUT_DISPATCH_SYSTEM: &str = "production_output_dispatch_v1";
 const REPORT_SYSTEM: &str = "production_holder_report_publish_v1";
 const PRODUCTION_REPORT_KNOWLEDGE: &str = "holder_report";
-/// BLAKE3, lowercase hex, of `canwu-production 0.28.0 semantics: an ended
-/// resource participant is acknowledged from its terminal record, a rejected
-/// resource participant is acknowledged like a released one` (one line, one
-/// space after each comma and colon).
+/// BLAKE3, lowercase hex, of `canwu-production 0.31.0 semantics: an archive
+/// horizon commit moves the archive base, archive walks stop at the base,
+/// applied archive commits are stamped while the horizon limit is set` (one
+/// line, one space after each comma and colon; G-138).
+/// 0.28.0 hashed `canwu-production 0.28.0 semantics: an ended resource
+/// participant is acknowledged from its terminal record, a rejected resource
+/// participant is acknowledged like a released one`.
 /// 0.26.0 hashed `canwu-production 0.26.0 semantics: a resource participant
 /// grant may be of an earlier run budget revision than production's own
 /// grant`; that bump also covered production's own run budget, which
@@ -74,7 +77,7 @@ const PRODUCTION_REPORT_KNOWLEDGE: &str = "holder_report";
 /// and damaged facilities, expansion projects raise an operational facility's
 /// capacity`.
 pub const PRODUCTION_SEMANTIC_HASH: &str =
-    "540260536f51ee0cfed6de0a63e6bdf59a51355eda743c9a936f3c6357d2567f";
+    "ca46aef37a7f82776123f0f1721b15362799abeb1bd9fa81a035c0b4d512753c";
 const REPORT_SCHEMA_HASH: &str = "2e84d66c85841a251a94aa15fa4fd477d29136ed31c8434c5dd61dc92156fdf8";
 static PRODUCTION_ARCHIVE_COMMIT_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
 static PRODUCTION_ARCHIVE_ACK_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
@@ -2321,24 +2324,37 @@ fn production_archive_reachability(
         .get(crate::PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE)
         .cloned()
         .unwrap_or_default();
-    let mut roots = queued.clone();
+    // Each root says whether it is under an applied horizon: from the
+    // production root that names it, or for a queued commit no root names,
+    // from its directory (`None`). A directory two production roots name is
+    // under a horizon only if both say so (G-138, review C7).
+    let mut roots: BTreeMap<String, Option<bool>> =
+        queued.iter().map(|root| (root.clone(), None)).collect();
+    let mut add_root = |root: &String, under: bool| {
+        let entry = roots.entry(root.clone()).or_insert(None);
+        if entry.is_none_or(|known| known && !under) {
+            *entry = Some(under);
+        }
+    };
     let mut complete = queued;
-    let mut bound = roots.len();
+    let mut stops = BTreeSet::new();
+    let mut bound = complete.len();
     for record in production_roots_in_view(view)? {
         let state = record.decode_payload::<ProductionRuntimeRecord>()?;
         state.validate()?;
         crate::validate_production_archive(&provider, &state)?;
+        // Walks end at the archive horizon's base (G-138).
+        if let Some(horizon) = &state.archive.horizon {
+            stops.insert(horizon.base_root.clone());
+        }
+        let under = state.archive.horizon.is_some();
         if let Some(root) = &state.archive.directory_root {
-            roots.insert(root.clone());
+            add_root(root, under);
             complete.insert(root.clone());
         }
-        roots.extend(
-            state
-                .archive
-                .pending_handles
-                .values()
-                .map(|handle| handle.target_directory_root.clone()),
-        );
+        for handle in state.archive.pending_handles.values() {
+            add_root(&handle.target_directory_root, under);
+        }
         bound = usize::try_from(state.archive.committed_batch_count)
             .unwrap_or(usize::MAX)
             .saturating_add(state.archive.pending_handles.len())
@@ -2347,8 +2363,9 @@ fn production_archive_reachability(
     if roots.is_empty() {
         return Ok(());
     }
-    let objects =
-        crate::archive::reachable_production_archive_objects(&provider, roots, &complete, bound)?;
+    let objects = crate::archive::reachable_production_archive_objects(
+        &provider, &roots, &complete, &stops, bound,
+    )?;
     for (namespace, ids) in objects {
         for id in ids {
             manifest.insert_plugin_object(namespace, id);
@@ -2385,6 +2402,125 @@ pub fn production_root_state<H: canwu_api::CanwuRun + ?Sized>(
     host_root(canwu, scope).map(Some)
 }
 
+/// Every production root of a run, decoded, in record order.
+fn production_root_states<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
+) -> Result<Vec<ProductionState>, CanwuError> {
+    canwu
+        .domain_records_of_kind(&production_root_kind())
+        .map(canwu_api::DomainRecord::decode_payload::<ProductionRuntimeRecord>)
+        .collect()
+}
+
+/// The key of a production root's archive in an
+/// [`canwu_api::ArchiveSweepFloorV1`]: `canwu.production` for the primary
+/// root, `canwu.production/<scope>` for a scoped one (G-138).
+#[must_use]
+pub fn production_archive_floor_key(scope: Option<&ProductionScopeId>) -> String {
+    match scope {
+        Some(scope) => format!("canwu.production/{}", scope.as_str()),
+        None => "canwu.production".to_owned(),
+    }
+}
+
+/// The sweep floor of this run's production archives (G-138): each root
+/// whose archive has a horizon, at its base revision. A sweep driven by the
+/// run's reachability manifest may delete every commit behind these bases.
+///
+/// Call it on the durable save's run when the save is written, and keep the
+/// result beside that save's reachability manifest; call it on the live run
+/// at sweep time. The sweep's floor is
+/// [`canwu_api::ArchiveSweepFloorV1::lowest`] of the two, never the live
+/// run's alone; see [`canwu_api::ArchiveSweepFloorV1`] and
+/// [`canwu_api::archive_sweep_keep_set`]. Takes either runtime handle,
+/// [`canwu_api::Canwu`] or [`canwu_api::CompactedCanwu`].
+pub fn production_archive_sweep_floor<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
+) -> Result<canwu_api::ArchiveSweepFloorV1, CanwuError> {
+    let mut floor = canwu_api::ArchiveSweepFloorV1::default();
+    for state in production_root_states(canwu)? {
+        if let Some(horizon) = &state.archive.horizon {
+            floor.raise(
+                production_archive_floor_key(state.scope.as_ref()),
+                horizon.base_revision,
+            );
+        }
+    }
+    Ok(floor)
+}
+
+/// The restore check of a run's production archives against the store's
+/// sweep floor (G-138), cheap enough for every load: at most three objects
+/// per root (the head directory, its lookup index's root page and, under a
+/// horizon, the base directory) plus one directory per pending retention
+/// handle, whatever the archive's length.
+///
+/// For each root with an archive head, the save needs the commits from its
+/// own base (its horizon's base revision, or the first commit) to its head.
+/// When `floor` lies above that base, a sweep may have deleted a commit the
+/// save needs, and the check fails with `ArchiveBehindHorizon`, naming both
+/// revisions. Otherwise it loads the objects above; a forged one fails as
+/// any unreadable production archive object does (`InvalidDomainRecord`).
+///
+/// A sweep keeps only what the latest save lineage reads, so a save outside
+/// it can lose objects its base does not show: an earlier autosave with the
+/// same base loses its head's lookup index; a save from a branch the host
+/// no longer lists loses its head or base directory; a save holding a
+/// stale handle that the durable save acknowledged loses that handle's
+/// directory. When any of these is absent and the store was swept (`floor`
+/// above 1 for this root), the check fails with `ArchiveBehindHorizon`,
+/// naming what is gone and the save's head revision; with no sweep, an
+/// absent object is unreadable. A present but forged object is always an
+/// unreadable one.
+///
+/// The full audit stays [`crate::validate_production_archive`]. Takes
+/// either runtime handle, [`canwu_api::Canwu`] or
+/// [`canwu_api::CompactedCanwu`].
+pub fn check_production_archive_restore<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
+    store: &dyn crate::ProductionArchiveStore,
+    floor: &canwu_api::ArchiveSweepFloorV1,
+) -> Result<(), CanwuError> {
+    for state in production_root_states(canwu)? {
+        let Some(head) = &state.archive.directory_root else {
+            continue;
+        };
+        let key = production_archive_floor_key(state.scope.as_ref());
+        let needed = state
+            .archive
+            .horizon
+            .as_ref()
+            .map_or(1, |horizon| horizon.base_revision);
+        let swept = floor.base(&key);
+        if swept > needed {
+            return Err(CanwuError::new(
+                ErrorCode::ArchiveBehindHorizon,
+                format!(
+                    "{key}: the save needs archive revisions {needed} to {}, and the store was swept below revision {swept}",
+                    state.archive.committed_batch_count
+                ),
+            ));
+        }
+        if let Some(missing) = crate::archive::missing_production_archive_end(&state, store, head)?
+        {
+            let revision = state.archive.committed_batch_count;
+            return Err(if swept > 1 {
+                CanwuError::new(
+                    ErrorCode::ArchiveBehindHorizon,
+                    format!(
+                        "{key}: a sweep removed the save's {missing} (archive revision {revision}); only a save of the latest lineage restores"
+                    ),
+                )
+            } else {
+                crate::model::invalid(format!(
+                    "{key}: the save's {missing} (archive revision {revision}) is unavailable"
+                ))
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Stores, reads back, verifies, and queues a production cold-archive commit
 /// through a plugin-owned ingress capability.
 ///
@@ -2401,7 +2537,17 @@ pub fn enqueue_production_archive<H: canwu_api::CanwuRun + ?Sized>(
     store: &dyn crate::ProductionArchiveStore,
 ) -> Result<ProductionArchiveIngressReceiptV1, CanwuError> {
     let state = host_root(&*canwu, prepared.scope.as_ref())?;
-    let canonical = state.prepare_production_archive(prepared.selected_count(), store)?;
+    // A horizon commit (G-138) is compared with the horizon commit of the
+    // same horizon time.
+    let canonical = match &prepared.directory.horizon {
+        Some(horizon) if prepared.directory.horizon != state.archive.horizon => state
+            .prepare_production_archive_commit(
+                prepared.selected_count(),
+                store,
+                Some(horizon.before),
+            )?,
+        _ => state.prepare_production_archive(prepared.selected_count(), store)?,
+    };
     if &canonical != prepared {
         return Err(CanwuError::new(
             ErrorCode::InvalidArchive,

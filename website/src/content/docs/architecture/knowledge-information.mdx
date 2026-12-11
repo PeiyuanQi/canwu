@@ -219,8 +219,13 @@ draft.supersedes = heads.records;
 | 公开主体 | 无 | `query_knowledge` 以 `InvalidKnowledgeAuthority` 失败 |
 | 受信任的上层应用代码 | `Canwu::admin_query_knowledge`、`Canwu::knowledge`，以及只读当前记录时的 `knowledge_heads` 和 `knowledge_current_records` | 任意持有人的账本，或完整的 `KnowledgeSnapshot` |
 | 边界系统或命令处理器 | `SimulationView::knowledge_records` | 视图读取切面上任意持有人的账本；系统契约必须声明 `StateKey::core_knowledge()` 读取 |
+| 边界系统 | `SimulationView::knowledge_arrivals`（自 0.31.0 起） | 所有持有人在某个切点之后获知了指定 schema 的哪些条目：只返回 ID，从不返回载荷；系统契约同样必须声明 `StateKey::core_knowledge()` 读取 |
 
 用 `Canwu::viewer()` 打开查看器，它遵循本次运行的观察策略；角色席位也可以用 `viewer_for_actor`。[安全读取与呈现状态](/developer/reading-state/)演示了两种用法，并说明如何构建客户端载荷。
+
+自 0.31.0 起，边界系统不必逐个读取持有人的账本，就能查询所有持有人新获知了哪些条目。`SimulationView::knowledge_arrivals(schemas, learned_after, after, limit)` 返回一页 `KnowledgeArrival { holder, record, local, schema, learned_at }`，涵盖指定 schema 中获知时间严格晚于切点、并且仍被持有的每个条目，先按持有人排序，再按该持有人的分页顺序排列。`schemas` 为空表示所有 schema，`limit` 为 1 到 1,000。这个读取只返回 ID；它的各页合起来，等于在同一切点对每个持有人各做一次 `FullHistory` 的 `knowledge_records` 查询的并集。它是供边界系统使用的全知读取，不能用于角色的视图；游标只在一次处理器调用内有效。它背后的索引是派生的，不随存档保存：加载后的运行在第一次这样读取时重建索引。
+
+要让每个新条目恰好报告一次，请遵守下面的规则。如果读取方上一次读取是在时间为 `T` 的边界，下一次读取时 `learned_after` 要取 `T` 的前一分钟（`SimTime::from_minutes(T.as_minutes() - 1)`），这样读到的是获知时间在 `T` 或之后的全部条目。读取方必须记住它见过的、获知时间为 `T` 的每一个（持有人，记录）对，包括在时间为 `T` 的任何边界上任何一次读取中见到的，而不只是最后一次读取见到的，并把这些对从读取结果中去掉。获知时间早于 `T` 的对可以忘掉。第一次读取使用 `SimTime::from_minutes(i64::MIN)`，不需要记住任何东西。这样读取，不论边界落在哪些时刻，读取时仍被持有的每个条目都只报告一次，就在第一次见到它的那次读取中。在任何一次读取见到它之前就已离开持有人的条目（被清退或被移除），永远不会被报告。
 
 查询结果按 `learned_at` 排序。默认的 `KnowledgeHistoryView::CurrentHeads` 会隐藏已被后续记录取代的记录，`FullHistory` 则返回 schema 的[留存策略](#留存)保留下来的全部记录，结果中的 `retention` 说明各 schema 适用哪种策略。持有人本地记录号来自持有人自己的计数器并随条目保存，所以不会改变、不会重新开始，读取方也无法据此推断其他持有人有多少条事实。游标绑定持有人、查询和读取切面。持有人得知新内容后，读取切面随之变化，旧游标会以 `KnowledgeReadCutUnavailable` 失败；其他持有人收到新消息，这个游标仍然有效。
 

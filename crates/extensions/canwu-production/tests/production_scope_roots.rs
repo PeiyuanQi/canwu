@@ -337,12 +337,14 @@ fn scope_roots_settle_batches_alone_and_archive_their_residues() {
         assert!(!archived.operation_outcomes.contains_key(&gone.operation_id));
     }
     assert!(archived.residue_archive_candidates().is_empty());
-    let Some(ProductionArchivedRecordV1::Residue(record)) = archived_production_terminal_record(
-        &archived,
-        &archive,
-        &ProductionTerminalArchiveKeyV1::WorkOrder(order_id("w2")),
-    )
-    .expect("residue lookup") else {
+    let canwu_api::ArchivedRecordV1::Found(ProductionArchivedRecordV1::Residue(record)) =
+        archived_production_terminal_record(
+            &archived,
+            &archive,
+            &ProductionTerminalArchiveKeyV1::WorkOrder(order_id("w2")),
+        )
+        .expect("residue lookup")
+    else {
         panic!("the cancelled order resolves as a residue");
     };
     assert_eq!(
@@ -617,6 +619,7 @@ fn forged_payloads() -> [serde_json::Value; 4] {
         selected_residues: Vec::new(),
         directory_root: digest.clone(),
         lookup_root: digest.clone(),
+        horizon: None,
         retention: ProductionArchiveRetentionHandleV1 {
             handle_id: digest.clone(),
             source_root: digest.clone(),

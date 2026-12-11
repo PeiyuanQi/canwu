@@ -33,16 +33,28 @@
 //! without a start. [`point_on_leg`] floors a traveller's progress from the start point,
 //! and [`RoutePlace`] names a place that is either a node or a point on a
 //! connection.
+//!
+//! Two searches answer the same questions faster (downstream gap G-123).
+//! [`RoutingIndex::plan_route_with_bound`] searches towards the destination
+//! with a caller-supplied lower bound on the minutes still needed from each
+//! node, and returns the plan [`RoutingIndex::plan_route_with_conditions`]
+//! returns, digest included, whenever that bound is consistent; it checks
+//! the bound on every connection it relaxes and falls back to the unbounded
+//! search on the first violation. [`RoutingIndex::reach`] answers every node
+//! a traveller reaches within a horizon, each with the arrival
+//! [`RoutingIndex::plan_route_with_conditions`] plans to it, in one search
+//! from the origin.
 
 #![allow(clippy::missing_errors_doc)]
 
 use canwu_time::{SimDuration, SimTime};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
+use std::cell::{Cell, OnceCell};
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The routing algorithm and digest scheme of the plans this crate produces.
 /// `v2` (0.18.0) composes the planning-snapshot digest from the network digest
@@ -1129,6 +1141,25 @@ struct Topology {
     connection_ranks: Vec<usize>,
     /// Connection positions in id order (the inverse of `connection_ranks`).
     connections_by_id: Vec<usize>,
+    /// What a relaxation reads of each connection, in the order of `edges`,
+    /// so a search walks a node's connections through one contiguous slice.
+    /// Built only for a [`RoutingIndex`] ([`Self::with_adjacency`]); empty
+    /// otherwise.
+    adjacent: Vec<AdjacentEdge>,
+}
+
+/// The fields of one connection a goal-directed relaxation reads.
+#[derive(Clone, Copy, Debug)]
+struct AdjacentEdge {
+    connection: usize,
+    target: usize,
+    /// The duration of a [`TraversalModel::Fixed`] connection without an
+    /// availability window, which departs at once whenever it is entered;
+    /// `None` for every other connection.
+    always_fixed: Option<SimDuration>,
+    mode: TransferMode,
+    risk_per_mille: u32,
+    resource_cost: u64,
 }
 
 impl Topology {
@@ -1193,7 +1224,38 @@ impl Topology {
             targets,
             connection_ranks,
             connections_by_id: by_id,
+            adjacent: Vec::new(),
         })
+    }
+
+    /// The same topology with [`Self::adjacent`] built, for a
+    /// [`RoutingIndex`]: the goal-directed search reads it, and nothing a
+    /// network check or a one-off [`plan_route`] runs does.
+    fn with_adjacency(mut self, network: &RoutingNetwork) -> Self {
+        self.adjacent = self
+            .edges
+            .iter()
+            .map(|&position| {
+                let connection = &network.connections[position];
+                AdjacentEdge {
+                    connection: position,
+                    target: self.targets[position],
+                    always_fixed: match connection.traversal {
+                        TraversalModel::Fixed { duration }
+                            if connection.available_from.is_none()
+                                && connection.available_until.is_none() =>
+                        {
+                            Some(duration)
+                        }
+                        _ => None,
+                    },
+                    mode: connection.mode,
+                    risk_per_mille: connection.risk_per_mille,
+                    resource_cost: connection.resource_cost,
+                }
+            })
+            .collect();
+        self
     }
 
     fn rank(&self, network: &RoutingNetwork, node: &RoutingNodeRef) -> Option<usize> {
@@ -1221,6 +1283,12 @@ impl Topology {
     fn outgoing(&self, rank: usize) -> &[usize] {
         &self.edges[self.first_edge[rank]..self.first_edge[rank + 1]]
     }
+
+    /// [`Self::outgoing`] as [`AdjacentEdge`]s (built by
+    /// [`Self::with_adjacency`]).
+    fn adjacent(&self, rank: usize) -> &[AdjacentEdge] {
+        &self.adjacent[self.first_edge[rank]..self.first_edge[rank + 1]]
+    }
 }
 
 #[derive(Debug)]
@@ -1228,6 +1296,40 @@ struct CompiledNetwork {
     network: RoutingNetwork,
     digest: String,
     topology: Topology,
+    reuse: SearchReuse,
+}
+
+/// What the searches of one compiled network keep for the next search.
+/// Neither part changes an answer.
+struct SearchReuse {
+    /// The last condition set positioned for this network by a bounded plan
+    /// or a `reach` ([`PositionedConditions`]), used only for a set with the
+    /// same digest.
+    positioned: Mutex<Option<Arc<PositionedConditions>>>,
+    /// Clean buffers for goal-directed searches ([`GoalWorkspace`]).
+    workspaces: Mutex<Vec<GoalWorkspace>>,
+    /// How many workspaces `workspaces` keeps: the machine's available
+    /// parallelism, or [`POOLED_GOAL_WORKSPACES_FALLBACK`] when unknown.
+    pool_limit: usize,
+}
+
+impl SearchReuse {
+    fn new() -> Self {
+        Self {
+            positioned: Mutex::new(None),
+            workspaces: Mutex::new(Vec::new()),
+            pool_limit: std::thread::available_parallelism()
+                .map_or(POOLED_GOAL_WORKSPACES_FALLBACK, std::num::NonZero::get),
+        }
+    }
+}
+
+impl fmt::Debug for SearchReuse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SearchReuse")
+            .finish_non_exhaustive()
+    }
 }
 
 /// A planning snapshot compiled for repeated queries.
@@ -1242,6 +1344,22 @@ struct CompiledNetwork {
 ///
 /// Plans from an index are identical to [`plan_route`] on the same snapshot,
 /// digests included.
+///
+/// The compiled network also keeps two things between queries, shared by
+/// its clones and cuts and freed when the last of them is dropped. Neither
+/// changes an answer.
+/// - **A condition table**, kept by [`Self::plan_route_with_bound`] and
+///   [`Self::reach`]: the last edge-condition set's overlaid connections by
+///   position, used only for a set with the same digest. It holds a copy of
+///   that set's conditions on this network and one bit per connection.
+/// - **Search buffers**, kept by [`Self::plan_route_with_bound`] only: one
+///   per bounded search running at once, at most the machine's available
+///   parallelism (4 when unknown). Between queries each holds at most
+///   544 bytes per node plus 32 KiB (16 bytes per node, and four buffers of
+///   at most 2 × nodes entries; larger ones are shrunk when the search ends),
+///   about 2.2 MB at 4,000 nodes. While a search runs, its buffers can grow
+///   to about 530 bytes per connection (about 11 MB at 20,000 connections)
+///   in the worst case, an exhaustive search; typical plans use far less.
 #[derive(Clone, Debug)]
 pub struct RoutingIndex {
     observer: String,
@@ -1253,15 +1371,23 @@ pub struct RoutingIndex {
     digest: String,
 }
 
+// The index is documented as cheap to clone and shareable between threads;
+// its kept state (`SearchReuse`) must not take that away.
+const _: () = {
+    const fn shareable<T: Clone + Send + Sync>() {}
+    shareable::<RoutingIndex>();
+};
+
 impl RoutingIndex {
     pub fn new(snapshot: PlanningSnapshot) -> Result<Self, RoutingError> {
         snapshot.validate()?;
-        let topology = Topology::compile(&snapshot.network)?;
+        let topology = Topology::compile(&snapshot.network)?.with_adjacency(&snapshot.network);
         let network_digest = snapshot.network.digest();
         let compiled = Arc::new(CompiledNetwork {
             network: snapshot.network,
             digest: network_digest,
             topology,
+            reuse: SearchReuse::new(),
         });
         Self::at_cut(
             &compiled,
@@ -1430,24 +1556,129 @@ impl RoutingIndex {
             .collect()
     }
 
+    /// Plans exactly as [`Self::plan_route_with_conditions`] does, searching
+    /// towards the destination (A*) with `lower_bound`: the caller's lower
+    /// bound on the minutes still needed from a node to the request's
+    /// destination (for a courier, the geodesic distance over the class's
+    /// fastest pace, rounded down).
+    ///
+    /// **Same plan.** When the bound is *consistent* — for every connection
+    /// `u → v` the search may take, `lower_bound(u)` is at most the minutes
+    /// from the arrival at `u` to the arrival at `v` (waiting included) plus
+    /// `lower_bound(v)` — the plan is the unbounded plan, digest included,
+    /// and every refusal is the same refusal (for the expansion budget, see
+    /// **Budget**). A consistent bound is
+    /// admissible; geodesic distance over the fastest pace is consistent when
+    /// no connection, after any edge condition, beats that pace. The bound
+    /// is read once per node per call; the destination's bound is taken as
+    /// zero without asking, and a negative bound counts as zero.
+    ///
+    /// **A wrong bound.** The search checks consistency on every connection
+    /// it relaxes and, on the first violation, discards its work and returns
+    /// the unbounded search's answer, so a violation it sees costs time and
+    /// never changes the plan. A violation on a connection the search never
+    /// relaxes (a bound that overestimates at a node it then never expands)
+    /// goes unseen, and the answer may then be another valid route under the
+    /// request's policy, or a refusal where the unbounded search finds one.
+    /// No plan or refusal is kept either way; the index keeps only what
+    /// makes the next search faster (see [`RoutingIndex`]).
+    ///
+    /// **Budget.** `max_expanded_nodes` counts the nodes the goal-directed
+    /// search settles (a stale queue entry is not counted). With a consistent
+    /// bound it settles no node the unbounded search would not, so it never
+    /// refuses a request that search answers; it may answer one that search
+    /// refuses only for its budget, with the plan an unlimited budget gives.
+    ///
+    /// A request with a [`RoutingRequest::start`] is planned from its first
+    /// leg as in the unbounded search. A [`RoutingAlgorithm::BoundedLabelCorrectingV1`]
+    /// policy is planned by the unbounded label-correcting search and the
+    /// bound is not read: goal direction applies to `FifoDijkstraV1` only.
+    pub fn plan_route_with_bound(
+        &self,
+        request: &RoutingRequest,
+        conditions: &EdgeConditionSet,
+        mut lower_bound: impl FnMut(&RoutingNodeRef) -> SimDuration,
+    ) -> Result<RoutePlan, RoutingError> {
+        let search = self
+            .search(Some(conditions))
+            .with_adaptive_lookup(&self.compiled.reuse.positioned);
+        let label = search.solve_bounded(request, self.valid_until, &mut lower_bound)?;
+        Ok(self.finish(request, &search, &label))
+    }
+
+    /// Every node a traveller leaving `origin` at `departure_at` reaches by
+    /// `departure_at + horizon`, in one search, sorted by node id, each with
+    /// the arrival its plan gives it. The origin is listed at `departure_at`.
+    ///
+    /// Each arrival is the `estimated_arrival_at` of
+    /// [`Self::plan_route_with_conditions`] to that node with the same
+    /// origin, departure, `policy`, and `conditions` (the `FifoDijkstraV1`
+    /// search, whatever `policy.algorithm` says): the arrival of the label
+    /// that search keeps. At each node it keeps the least (by arrival, risk,
+    /// cost, transfers, then legs) of the extensions of its predecessors'
+    /// kept labels that the policy's limits allow; it does not search every
+    /// route within the limits. So under a cap or a timetable that is not
+    /// first-in, first-out the arrival need not be the earliest possible, and
+    /// a node can go unlisted although a route to it within the limits
+    /// exists (the plan then refuses it as [`RoutingError::NoKnownRoute`]
+    /// too). A node is listed exactly
+    /// when that plan arrives within the horizon, provided the plan stays
+    /// within its own `max_expanded_nodes`: the plan counts every queue pop,
+    /// stale ones included, so under a smaller budget it can refuse a node
+    /// this lists. A negative horizon reaches nothing; a horizon past the
+    /// representable range has no limit; `policy.max_arrival_at` still
+    /// applies.
+    ///
+    /// `policy.max_expanded_nodes` counts the nodes the search settles; a
+    /// search that would settle more is refused as
+    /// [`RoutingError::ExpansionBudgetExceeded`]. An unknown origin is
+    /// [`RoutingError::UnknownOrigin`], and a departure after the index's
+    /// `valid_until` is [`RoutingError::SearchHorizonExceeded`], as for a
+    /// plan. A start part-way along a connection is not taken here: plan the
+    /// first leg, then reach from the connection's `to` node at its arrival
+    /// (that leg's risk, cost, and transfer then do not count toward the
+    /// policy's limits).
+    pub fn reach(
+        &self,
+        origin: &RoutingNodeRef,
+        departure_at: SimTime,
+        horizon: SimDuration,
+        policy: &RoutingPolicy,
+        conditions: &EdgeConditionSet,
+    ) -> Result<Vec<(RoutingNodeRef, SimTime)>, RoutingError> {
+        self.search(Some(conditions))
+            .with_adaptive_lookup(&self.compiled.reuse.positioned)
+            .reach(origin, departure_at, horizon, policy, self.valid_until)
+    }
+
+    fn search<'a>(&'a self, conditions: Option<&'a EdgeConditionSet>) -> Search<'a> {
+        Search {
+            network: &self.compiled.network,
+            topology: &self.compiled.topology,
+            conditions: conditions.filter(|conditions| !conditions.is_empty()),
+            lookup: ConditionLookup::ById,
+            workspaces: Some(&self.compiled.reuse),
+        }
+    }
+
+    fn finish(&self, request: &RoutingRequest, search: &Search<'_>, label: &Label) -> RoutePlan {
+        finish_plan(
+            request,
+            self.digest.clone(),
+            search.conditions.and_then(EdgeConditionSet::applied_digest),
+            label,
+            search,
+        )
+    }
+
     fn plan(
         &self,
         request: &RoutingRequest,
         conditions: Option<&EdgeConditionSet>,
     ) -> Result<RoutePlan, RoutingError> {
-        let search = Search {
-            network: &self.compiled.network,
-            topology: &self.compiled.topology,
-            conditions: conditions.filter(|conditions| !conditions.is_empty()),
-        };
+        let search = self.search(conditions);
         let label = search.solve(request, self.valid_until)?;
-        Ok(finish_plan(
-            request,
-            self.digest.clone(),
-            search.conditions.and_then(EdgeConditionSet::applied_digest),
-            &label,
-            &search,
-        ))
+        Ok(self.finish(request, &search, &label))
     }
 }
 
@@ -1464,6 +1695,8 @@ pub fn plan_route(
         network: &snapshot.network,
         topology: &topology,
         conditions: None,
+        lookup: ConditionLookup::ById,
+        workspaces: None,
     };
     let label = search.solve(request, snapshot.valid_until)?;
     Ok(finish_plan(
@@ -1626,14 +1859,577 @@ struct Search<'a> {
     network: &'a RoutingNetwork,
     topology: &'a Topology,
     conditions: Option<&'a EdgeConditionSet>,
+    lookup: ConditionLookup<'a>,
+    /// The compiled network's pool of goal-directed workspaces, if any.
+    workspaces: Option<&'a SearchReuse>,
 }
 
-impl Search<'_> {
+/// After how many relaxations per overlaid connection a search with an
+/// adaptive lookup ([`Search::with_adaptive_lookup`]) stops looking
+/// conditions up by connection id and builds its position table.
+///
+/// Positioning one overlaid connection is one binary search over every
+/// connection id (log2 connections string comparisons, about 14 on 20,000
+/// connections); looking one relaxation up by id is one ordered search over
+/// the overlaid ids (at least log2 overlaid, about 8 on 200; more in
+/// practice, since a B-tree scans each node). In this model the two cost the
+/// same after overlaid × log2 connections / log2 overlaid relaxations: on
+/// 20,000 connections about 2.2 times the overlaid count at 100, 1.9 at 200
+/// and 1.1 at 10,000, and less once the B-tree's scans are counted, so about
+/// 1 to 2 times. A search that stops before twice the overlaid count never
+/// pays for the table (its lookups cost what the unbounded search's cost).
+/// One that goes on spends, in the model, at most 1 + 2 × log2 overlaid /
+/// log2 connections times what the better of the two fixed choices would
+/// (about 2.1 at 200, 2.9 at 10,000): within about 3×. The table is then
+/// kept on the compiled network, and the next search under a set with the
+/// same digest starts with it, so it is built once per set and network.
+const POSITION_AFTER_RELAXATIONS_PER_OVERLAID: usize = 2;
+
+/// How a search finds the conditions of a connection it relaxes. Both ways
+/// find the same conditions, so the choice never changes an answer.
+enum ConditionLookup<'a> {
+    /// By connection id on every relaxation (the unbounded searches).
+    ById,
+    /// By id for the first `switch_after` relaxations, then from a table of
+    /// the overlaid connections by position, built once
+    /// ([`POSITION_AFTER_RELAXATIONS_PER_OVERLAID`]).
+    /// A table the compiled network already holds for the same set (by
+    /// digest) is used from the first relaxation.
+    Adaptive {
+        relaxations: Cell<usize>,
+        switch_after: usize,
+        positioned: OnceCell<Arc<PositionedConditions>>,
+        cache: &'a Mutex<Option<Arc<PositionedConditions>>>,
+    },
+}
+
+/// The overlaid connections of one condition set by stored position in one
+/// network: a bit per connection position marking the overlaid ones, so a
+/// connection without conditions costs one bit test, and the overlaid ones'
+/// conditions sorted by position. Kept on the compiled network under the
+/// set's digest, which names its overlays, so a later search under an equal
+/// set reuses it.
+struct PositionedConditions {
+    digest: String,
+    overlaid: Vec<u64>,
+    table: Vec<(usize, ConnectionConditions)>,
+}
+
+impl PositionedConditions {
+    fn get(&self, connection: usize) -> Option<&ConnectionConditions> {
+        if self.overlaid[connection / 64] & (1 << (connection % 64)) == 0 {
+            return None;
+        }
+        self.table
+            .binary_search_by_key(&connection, |(position, _)| *position)
+            .ok()
+            .map(|index| &self.table[index].1)
+    }
+}
+
+fn lock_positioned(
+    cache: &Mutex<Option<Arc<PositionedConditions>>>,
+) -> MutexGuard<'_, Option<Arc<PositionedConditions>>> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where a request's search begins, once the request is checked.
+enum Prepared {
+    /// The request starts at its destination: the plan is this label.
+    Arrived(Label),
+    Search {
+        origin: usize,
+        start: Label,
+        destination: usize,
+    },
+}
+
+/// One extension of a label over a connection, before a step is allocated
+/// for it.
+struct Advance {
+    departure_at: SimTime,
+    arrival_at: SimTime,
+    risk_per_mille: u64,
+    resource_cost: u64,
+    transfers: usize,
+}
+
+impl Advance {
+    fn scalar_key(&self) -> (SimTime, u64, u64, usize) {
+        (
+            self.arrival_at,
+            self.risk_per_mille,
+            self.resource_cost,
+            self.transfers,
+        )
+    }
+}
+
+/// The caller's lower bounds, read once per node per search: whole minutes,
+/// never negative, and zero at the destination.
+struct LowerBounds<'s, 'w, 'f> {
+    network: &'s RoutingNetwork,
+    topology: &'s Topology,
+    destination: usize,
+    /// Per node rank: the bound in minutes, or `UNREAD_BOUND`.
+    minutes: &'w mut [i64],
+    lower_bound: &'f mut dyn FnMut(&RoutingNodeRef) -> SimDuration,
+}
+
+const UNREAD_BOUND: i64 = -1;
+
+impl LowerBounds<'_, '_, '_> {
+    fn at(&mut self, node: usize) -> i64 {
+        if node == self.destination {
+            return 0;
+        }
+        let known = self.minutes[node];
+        if known != UNREAD_BOUND {
+            return known;
+        }
+        let id = &self.network.endpoints[self.topology.node_order[node]].id;
+        let minutes = (self.lower_bound)(id).as_minutes().max(0);
+        self.minutes[node] = minutes;
+        minutes
+    }
+}
+
+/// The goal-directed queue key of an arrival at a node whose bound is
+/// `bound_minutes`: the arrival plus the bound, in `i128` so no sum
+/// overflows.
+fn goal_key(arrival_at: SimTime, bound_minutes: i64) -> i128 {
+    i128::from(arrival_at.as_minutes()) + i128::from(bound_minutes)
+}
+
+/// One label of the goal-directed search, kept in a per-search arena
+/// instead of a reference-counted step: the label's scalars, its last leg,
+/// and the arena index of the label it extends. Entry 0 is the start label,
+/// whose route is the request's start path. An arena entry stands for
+/// exactly one step the unbounded search would allocate, so comparing two
+/// arena routes walks the same steps [`compare_paths`] walks.
+#[derive(Clone, Copy)]
+struct ArenaLabel {
+    arrival_at: SimTime,
+    /// The last leg's departure (unused for the start label).
+    departure_at: SimTime,
+    risk_per_mille: u64,
+    resource_cost: u64,
+    transfers: usize,
+    /// The last leg's connection position (unused for the start label).
+    connection: usize,
+    /// The arena index of the extended label; `NO_LABEL` for the start.
+    parent: usize,
+}
+
+const NO_LABEL: usize = usize::MAX;
+
+impl ArenaLabel {
+    fn scalar_key(&self) -> (SimTime, u64, u64, usize) {
+        (
+            self.arrival_at,
+            self.risk_per_mille,
+            self.resource_cost,
+            self.transfers,
+        )
+    }
+
+    /// The scalars as a [`Label`] without a route, for [`Search::advance`].
+    fn scalars(&self) -> Label {
+        Label {
+            arrival_at: self.arrival_at,
+            risk_per_mille: self.risk_per_mille,
+            resource_cost: self.resource_cost,
+            transfers: self.transfers,
+            path: None,
+        }
+    }
+}
+
+/// A queue entry of the goal-directed search: the arrival plus the node's
+/// lower bound (`key`), then risk, resource cost, transfers, and node, as
+/// [`QueueEntry`] orders with the arrival replaced by `key`. The route
+/// tie-break [`QueueEntry`] ends with only ever orders two entries of one
+/// node with equal scalars, of which at most one is the node's present
+/// label and the other is skipped as stale, so the arena index stands in for
+/// it without changing which label any node is settled with, or when.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct GoalEntry {
+    key: i128,
+    risk_per_mille: u64,
+    resource_cost: u64,
+    transfers: usize,
+    node: usize,
+    label: usize,
+}
+
+/// The goal-directed search's queue, a bucket queue on whole-minute keys:
+/// one bucket per key in a circular window of `GOAL_WINDOW` keys from
+/// `floor`, the least queued key, and a binary heap for keys past the window.
+/// The entries of key `floor` wait in `least`, a binary heap, so entries
+/// leave in [`GoalEntry`] order. It needs every pushed key to be at least
+/// `floor`, which the search guarantees (a key below the expanded entry's
+/// ends the search).
+///
+/// While the window holds entries, `pop` steps the floor one minute at a
+/// time, so a search pays one cheap step per minute of key range it
+/// crosses: nothing on a road network, where the open keys span the bound's
+/// slack, but tens of µs for a thin frontier spread over weeks (a loose
+/// bound on a route of about 40,000 minutes). An occupancy bitmap over the
+/// window would skip empty minutes if that ever shows in a profile. An empty
+/// window jumps straight to the least key beyond it.
+struct GoalQueue<'w> {
+    floor: i128,
+    /// The bucket of `floor`.
+    cursor: usize,
+    least: &'w mut BinaryHeap<Reverse<GoalEntry>>,
+    /// Per window slot: the last entry pushed to it in `linked`, or
+    /// `NO_LABEL`.
+    heads: &'w mut [usize],
+    /// The window's entries, each with the index of the next one in its
+    /// bucket.
+    linked: &'w mut Vec<(GoalEntry, usize)>,
+    in_window: usize,
+    beyond: &'w mut BinaryHeap<Reverse<GoalEntry>>,
+}
+
+/// The keys the goal-directed queue's window holds, a power of two: more
+/// than one connection's minutes plus its wait in most networks, so the
+/// heap beyond the window is rarely used.
+const GOAL_WINDOW: usize = 4_096;
+const GOAL_WINDOW_KEYS: i128 = 4_096;
+
+impl<'w> GoalQueue<'w> {
+    /// A queue holding `first`, in a clean workspace's buffers.
+    fn new(workspace: &'w mut GoalBuffers, first: GoalEntry) -> Self {
+        workspace.least.push(Reverse(first));
+        Self {
+            floor: first.key,
+            cursor: 0,
+            least: &mut workspace.least,
+            heads: &mut workspace.heads,
+            linked: &mut workspace.linked,
+            in_window: 0,
+            beyond: &mut workspace.beyond,
+        }
+    }
+
+    fn push(&mut self, entry: GoalEntry) {
+        let ahead = entry.key - self.floor;
+        // One comparison: a key below the floor would circle between the
+        // window and the heap beyond it forever, so it fails loudly instead.
+        assert!(
+            ahead >= 0,
+            "a goal-directed key fell below the queue's floor"
+        );
+        match usize::try_from(ahead) {
+            Ok(0) => self.least.push(Reverse(entry)),
+            Ok(ahead) if ahead < GOAL_WINDOW => {
+                let slot = (self.cursor + ahead) % GOAL_WINDOW;
+                self.linked.push((entry, self.heads[slot]));
+                self.heads[slot] = self.linked.len() - 1;
+                self.in_window += 1;
+            }
+            _ => self.beyond.push(Reverse(entry)),
+        }
+    }
+
+    /// Moves the entries beyond the window that the window now reaches.
+    fn admit(&mut self) {
+        while let Some(&Reverse(entry)) = self.beyond.peek() {
+            if entry.key - self.floor >= GOAL_WINDOW_KEYS {
+                break;
+            }
+            self.beyond.pop();
+            self.push(entry);
+        }
+    }
+
+    fn pop(&mut self) -> Option<GoalEntry> {
+        loop {
+            if let Some(Reverse(entry)) = self.least.pop() {
+                return Some(entry);
+            }
+            if self.in_window == 0 {
+                // Jump to the least key beyond the window.
+                self.floor = self.beyond.peek()?.0.key;
+                self.admit();
+                continue;
+            }
+            loop {
+                self.cursor = (self.cursor + 1) % GOAL_WINDOW;
+                self.floor += 1;
+                self.admit();
+                if self.heads[self.cursor] != NO_LABEL {
+                    break;
+                }
+            }
+            let mut at = std::mem::replace(&mut self.heads[self.cursor], NO_LABEL);
+            while at != NO_LABEL {
+                let (entry, next) = self.linked[at];
+                self.least.push(Reverse(entry));
+                self.in_window -= 1;
+                at = next;
+            }
+        }
+    }
+}
+
+/// The queue's buffers in a [`GoalWorkspace`].
+#[derive(Default)]
+struct GoalBuffers {
+    least: BinaryHeap<Reverse<GoalEntry>>,
+    heads: Vec<usize>,
+    linked: Vec<(GoalEntry, usize)>,
+    beyond: BinaryHeap<Reverse<GoalEntry>>,
+}
+
+/// The buffers of one goal-directed search, kept between searches in a
+/// pool on the compiled network, so a search neither allocates them nor
+/// starts from cold memory. A pooled workspace is clean: no bound read, no
+/// present label, and the arena and queue empty. Reuse changes no answer.
+#[derive(Default)]
+struct GoalWorkspace {
+    /// Per node rank: the bound in minutes, or `UNREAD_BOUND`.
+    minutes: Vec<i64>,
+    /// Per node rank: the arena index of the node's present label, or
+    /// `NO_LABEL`.
+    present: Vec<usize>,
+    arena: Vec<ArenaLabel>,
+    queue: GoalBuffers,
+}
+
+/// How many clean workspaces a compiled network keeps when the machine's
+/// parallelism is unknown; a search beyond the pool's limit at once
+/// allocates its own.
+const POOLED_GOAL_WORKSPACES_FALLBACK: usize = 4;
+
+/// The entries, per node, that each of a pooled workspace's growing buffers
+/// (arena, linked window entries, and the two heaps) keeps between searches;
+/// a buffer grown past it is shrunk back. Twice the nodes covers an
+/// exhaustive search on a road network (about 1.5 labels per node), so the
+/// shrink is rare.
+const POOLED_ENTRIES_PER_NODE: usize = 2;
+
+impl GoalWorkspace {
+    /// Cleans the workspace for the pool, shrinking every growing buffer to
+    /// at most `cap` entries.
+    fn clean(&mut self, cap: usize) {
+        self.minutes.fill(UNREAD_BOUND);
+        self.present.fill(NO_LABEL);
+        self.queue.heads.fill(NO_LABEL);
+        self.arena.clear();
+        self.queue.linked.clear();
+        self.queue.least.clear();
+        self.queue.beyond.clear();
+        if self.arena.capacity() > cap {
+            self.arena.shrink_to(cap);
+        }
+        if self.queue.linked.capacity() > cap {
+            self.queue.linked.shrink_to(cap);
+        }
+        if self.queue.least.capacity() > cap {
+            self.queue.least.shrink_to(cap);
+        }
+        if self.queue.beyond.capacity() > cap {
+            self.queue.beyond.shrink_to(cap);
+        }
+    }
+}
+
+/// A clean workspace for one search, taken from the pool (or new) and
+/// cleaned back into it when dropped, on every return and on a panic.
+struct WorkspaceLease<'p> {
+    pool: Option<&'p SearchReuse>,
+    workspace: GoalWorkspace,
+}
+
+impl<'p> WorkspaceLease<'p> {
+    fn take(pool: Option<&'p SearchReuse>, node_count: usize) -> Self {
+        let mut workspace = pool
+            .and_then(|pool| {
+                pool.workspaces
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop()
+            })
+            .unwrap_or_default();
+        workspace.minutes.resize(node_count, UNREAD_BOUND);
+        workspace.present.resize(node_count, NO_LABEL);
+        workspace.queue.heads.resize(GOAL_WINDOW, NO_LABEL);
+        Self { pool, workspace }
+    }
+}
+
+impl Drop for WorkspaceLease<'_> {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool else {
+            return;
+        };
+        let mut workspace = std::mem::take(&mut self.workspace);
+        let cap = workspace
+            .present
+            .len()
+            .saturating_mul(POOLED_ENTRIES_PER_NODE);
+        workspace.clean(cap);
+        let mut pooled = pool
+            .workspaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pooled.len() < pool.pool_limit {
+            pooled.push(workspace);
+        }
+    }
+}
+
+impl<'a> Search<'a> {
+    /// The same search with an adaptive condition lookup: by connection id
+    /// at first, then, once the search has relaxed
+    /// [`POSITION_AFTER_RELAXATIONS_PER_OVERLAID`] connections per overlaid
+    /// connection, by position from a table built once (O(overlaid × log
+    /// connections)), so a relaxed connection costs a bit test (and, if
+    /// overlaid, an integer binary search) instead of an ordered lookup by
+    /// id. A short search never builds the
+    /// table. The table is left in `cache` (the compiled network's), and a
+    /// search under a set with the same digest starts from it, so after the
+    /// first long search under a set every relaxation is looked up by
+    /// position. The conditions found are the same, so every answer is the
+    /// same.
+    fn with_adaptive_lookup(mut self, cache: &'a Mutex<Option<Arc<PositionedConditions>>>) -> Self {
+        if let Some(conditions) = self.conditions {
+            let positioned = OnceCell::new();
+            if let Some(cached) = lock_positioned(cache)
+                .as_ref()
+                .filter(|cached| cached.digest == conditions.digest)
+            {
+                positioned.get_or_init(|| Arc::clone(cached));
+            }
+            self.lookup = ConditionLookup::Adaptive {
+                relaxations: Cell::new(0),
+                switch_after: conditions
+                    .by_connection
+                    .len()
+                    .saturating_mul(POSITION_AFTER_RELAXATIONS_PER_OVERLAID),
+                positioned,
+                cache,
+            };
+        }
+        self
+    }
+
+    /// The overlaid connections of `conditions` by stored position, sorted;
+    /// an overlay naming no connection of the network is left out.
+    fn position_conditions(&self, conditions: &EdgeConditionSet) -> PositionedConditions {
+        let mut table = conditions
+            .by_connection
+            .iter()
+            .filter_map(|(connection, entry)| {
+                self.topology
+                    .connection_position(self.network, connection)
+                    .map(|position| (position, entry.clone()))
+            })
+            .collect::<Vec<_>>();
+        table.sort_unstable_by_key(|(position, _)| *position);
+        let mut overlaid = vec![0_u64; self.network.connections.len().div_ceil(64)];
+        for (position, _) in &table {
+            overlaid[position / 64] |= 1 << (position % 64);
+        }
+        PositionedConditions {
+            digest: conditions.digest.clone(),
+            overlaid,
+            table,
+        }
+    }
+
+    /// The conditions of the connection at `connection`, through the
+    /// search's lookup.
+    fn conditions_for(&self, connection: usize) -> Option<&ConnectionConditions> {
+        let conditions = self.conditions?;
+        if let ConditionLookup::Adaptive {
+            relaxations,
+            switch_after,
+            positioned,
+            cache,
+        } = &self.lookup
+        {
+            let table = positioned.get().or_else(|| {
+                let seen = relaxations.get() + 1;
+                relaxations.set(seen);
+                (seen > *switch_after).then(|| {
+                    positioned.get_or_init(|| {
+                        let built = Arc::new(self.position_conditions(conditions));
+                        *lock_positioned(cache) = Some(Arc::clone(&built));
+                        built
+                    })
+                })
+            });
+            if let Some(table) = table {
+                return table.get(connection);
+            }
+        }
+        conditions.for_connection(&self.network.connections[connection].id)
+    }
+
     fn solve(
         &self,
         request: &RoutingRequest,
         valid_until: Option<SimTime>,
     ) -> Result<Label, RoutingError> {
+        let (origin, start, destination) = match self.prepare(request, valid_until)? {
+            Prepared::Arrived(label) => return Ok(label),
+            Prepared::Search {
+                origin,
+                start,
+                destination,
+            } => (origin, start, destination),
+        };
+        match request.policy.algorithm {
+            RoutingAlgorithm::FifoDijkstraV1 => {
+                self.solve_dijkstra(request, origin, start, destination)
+            }
+            RoutingAlgorithm::BoundedLabelCorrectingV1 => {
+                self.solve_label_correcting(request, origin, start, destination)
+            }
+        }
+    }
+
+    /// [`Self::solve`] towards the destination under a lower bound: the
+    /// goal-directed search for `FifoDijkstraV1`, falling back to the
+    /// unbounded search when the bound proves inconsistent.
+    fn solve_bounded(
+        &self,
+        request: &RoutingRequest,
+        valid_until: Option<SimTime>,
+        lower_bound: &mut dyn FnMut(&RoutingNodeRef) -> SimDuration,
+    ) -> Result<Label, RoutingError> {
+        let (origin, start, destination) = match self.prepare(request, valid_until)? {
+            Prepared::Arrived(label) => return Ok(label),
+            Prepared::Search {
+                origin,
+                start,
+                destination,
+            } => (origin, start, destination),
+        };
+        match request.policy.algorithm {
+            RoutingAlgorithm::FifoDijkstraV1 => {
+                match self.solve_goal_directed(request, origin, &start, destination, lower_bound)? {
+                    Some(label) => Ok(label),
+                    None => self.solve_dijkstra(request, origin, start, destination),
+                }
+            }
+            RoutingAlgorithm::BoundedLabelCorrectingV1 => {
+                self.solve_label_correcting(request, origin, start, destination)
+            }
+        }
+    }
+
+    /// Checks a request and finds where its search begins, in the order every
+    /// search refuses: unknown origin, unknown destination, a departure past
+    /// the snapshot, then the start on a connection.
+    fn prepare(
+        &self,
+        request: &RoutingRequest,
+        valid_until: Option<SimTime>,
+    ) -> Result<Prepared, RoutingError> {
         let origin = self
             .topology
             .rank(self.network, &request.origin)
@@ -1650,16 +2446,13 @@ impl Search<'_> {
             Some(start) => self.start_on_connection(request, start)?,
         };
         if origin == destination {
-            return Ok(start);
+            return Ok(Prepared::Arrived(start));
         }
-        match request.policy.algorithm {
-            RoutingAlgorithm::FifoDijkstraV1 => {
-                self.solve_dijkstra(request, origin, start, destination)
-            }
-            RoutingAlgorithm::BoundedLabelCorrectingV1 => {
-                self.solve_label_correcting(request, origin, start, destination)
-            }
-        }
+        Ok(Prepared::Search {
+            origin,
+            start,
+            destination,
+        })
     }
 
     /// The route's first leg when the request starts mid-connection: the
@@ -1708,14 +2501,65 @@ impl Search<'_> {
         policy: &RoutingPolicy,
         start_bp: u32,
     ) -> Option<Label> {
+        let advance = self.advance(label, connection, policy, start_bp)?;
+        Some(self.label_after(label, connection, start_bp, &advance))
+    }
+
+    /// `label` extended over `connection` under `policy`, without allocating
+    /// the step: `None` when the policy, the connection's availability, a
+    /// closure, or arithmetic refuses it.
+    fn advance(
+        &self,
+        label: &Label,
+        connection: usize,
+        policy: &RoutingPolicy,
+        start_bp: u32,
+    ) -> Option<Advance> {
         let edge = &self.network.connections[connection];
         if !policy.allows(edge.mode) || label.transfers >= policy.max_transfers {
             return None;
         }
-        let conditions = self
-            .conditions
-            .and_then(|conditions| conditions.for_connection(&edge.id));
+        let conditions = self.conditions_for(connection);
         let traversal = edge.traverse_after(label.arrival_at, conditions, start_bp)?;
+        Self::advance_over(label, policy, &traversal)
+    }
+
+    /// [`Self::advance`] over an [`AdjacentEdge`] from its node (no start
+    /// point): the same answer, computed from the compact record when the
+    /// connection is always open, fixed, and without conditions.
+    fn advance_adjacent(
+        &self,
+        label: &Label,
+        edge: &AdjacentEdge,
+        policy: &RoutingPolicy,
+    ) -> Option<Advance> {
+        if !policy.allows(edge.mode) || label.transfers >= policy.max_transfers {
+            return None;
+        }
+        let conditions = self.conditions_for(edge.connection);
+        let traversal = match (edge.always_fixed, conditions) {
+            (Some(duration), None) => EdgeTraversal {
+                departure_at: label.arrival_at,
+                arrival_at: label.arrival_at.checked_add(duration)?,
+                risk_per_mille: edge.risk_per_mille,
+                resource_cost: edge.resource_cost,
+            },
+            _ => self.network.connections[edge.connection].traverse_after(
+                label.arrival_at,
+                conditions,
+                0,
+            )?,
+        };
+        Self::advance_over(label, policy, &traversal)
+    }
+
+    /// The tail of [`Self::advance`]: `label`'s scalars after `traversal`,
+    /// or `None` past the policy's limits or on overflow.
+    fn advance_over(
+        label: &Label,
+        policy: &RoutingPolicy,
+        traversal: &EdgeTraversal,
+    ) -> Option<Advance> {
         let risk_per_mille = label
             .risk_per_mille
             .checked_add(u64::from(traversal.risk_per_mille))?;
@@ -1728,21 +2572,63 @@ impl Search<'_> {
         {
             return None;
         }
-        Some(Label {
+        Some(Advance {
+            departure_at: traversal.departure_at,
             arrival_at: traversal.arrival_at,
             risk_per_mille,
             resource_cost,
             transfers,
+        })
+    }
+
+    fn label_after(
+        &self,
+        label: &Label,
+        connection: usize,
+        start_bp: u32,
+        advance: &Advance,
+    ) -> Label {
+        Label {
+            arrival_at: advance.arrival_at,
+            risk_per_mille: advance.risk_per_mille,
+            resource_cost: advance.resource_cost,
+            transfers: advance.transfers,
             path: Some(Rc::new(Step {
                 connection,
                 connection_rank: self.topology.connection_ranks[connection],
-                departure_at: traversal.departure_at,
-                arrival_at: traversal.arrival_at,
+                departure_at: advance.departure_at,
+                arrival_at: advance.arrival_at,
                 start_bp,
-                depth: transfers,
+                depth: advance.transfers,
                 parent: label.path.clone(),
             })),
-        })
+        }
+    }
+
+    /// The label `advance` gives `target` when it is better than the
+    /// target's present label by [`Label::cmp_key`], the comparison the
+    /// unbounded search makes; the step is allocated only for a better label
+    /// or to break a tie on every scalar.
+    fn improved_label(
+        &self,
+        labels: &[Option<Label>],
+        target: usize,
+        label: &Label,
+        connection: usize,
+        advance: &Advance,
+    ) -> Option<Label> {
+        let Some(existing) = labels[target].as_ref() else {
+            return Some(self.label_after(label, connection, 0, advance));
+        };
+        match advance.scalar_key().cmp(&existing.scalar_key()) {
+            Ordering::Less => Some(self.label_after(label, connection, 0, advance)),
+            Ordering::Greater => None,
+            Ordering::Equal => {
+                let candidate = self.label_after(label, connection, 0, advance);
+                (compare_paths(&candidate.path, &existing.path) == Ordering::Less)
+                    .then_some(candidate)
+            }
+        }
     }
 
     fn solve_dijkstra(
@@ -1792,6 +2678,327 @@ impl Search<'_> {
             }
         }
         Err(RoutingError::NoKnownRoute)
+    }
+
+    /// [`Self::solve_dijkstra`] ordered by arrival plus the node's lower
+    /// bound (A*). Labels are compared per node exactly as the unbounded
+    /// search compares them, and a node's bound is the same for all its
+    /// labels, so the order only changes which node is settled next.
+    ///
+    /// With a consistent bound the key never falls along a connection, so a
+    /// node is settled once with its final label, which is the unbounded
+    /// search's label for that node (both are the one fixed point of "each
+    /// node's label is the best extension of a better label"), and the
+    /// destination's label is the unbounded plan's. Every relaxed connection
+    /// is checked: a key below the expanded entry's is a violation, and
+    /// `Ok(None)` hands the request back to the unbounded search.
+    ///
+    /// The budget counts settled nodes, which with a consistent bound are a
+    /// subset of the nodes the unbounded search settles before its
+    /// destination: a node settled here has arrival plus bound at most the
+    /// destination's arrival, so arrival at most that, with equal keys only
+    /// where the bound is zero.
+    ///
+    /// Labels live in an arena ([`ArenaLabel`]) and the queue holds plain
+    /// scalars ([`GoalEntry`]), so a relaxation allocates nothing; the
+    /// winning route is turned into [`Step`]s once, at the destination.
+    fn solve_goal_directed(
+        &self,
+        request: &RoutingRequest,
+        origin: usize,
+        start: &Label,
+        destination: usize,
+        lower_bound: &mut dyn FnMut(&RoutingNodeRef) -> SimDuration,
+    ) -> Result<Option<Label>, RoutingError> {
+        let mut lease = WorkspaceLease::take(self.workspaces, self.topology.node_order.len());
+        self.goal_directed_in(
+            &mut lease.workspace,
+            request,
+            origin,
+            start,
+            destination,
+            lower_bound,
+        )
+    }
+
+    /// [`Self::solve_goal_directed`] in a clean workspace.
+    fn goal_directed_in(
+        &self,
+        workspace: &mut GoalWorkspace,
+        request: &RoutingRequest,
+        origin: usize,
+        start: &Label,
+        destination: usize,
+        lower_bound: &mut dyn FnMut(&RoutingNodeRef) -> SimDuration,
+    ) -> Result<Option<Label>, RoutingError> {
+        let policy = &request.policy;
+        let GoalWorkspace {
+            minutes,
+            present,
+            arena,
+            queue,
+        } = workspace;
+        let mut bounds = LowerBounds {
+            network: self.network,
+            topology: self.topology,
+            destination,
+            minutes,
+            lower_bound,
+        };
+        arena.push(ArenaLabel {
+            arrival_at: start.arrival_at,
+            departure_at: start.arrival_at,
+            risk_per_mille: start.risk_per_mille,
+            resource_cost: start.resource_cost,
+            transfers: start.transfers,
+            connection: NO_LABEL,
+            parent: NO_LABEL,
+        });
+        present[origin] = 0;
+        let mut queue = GoalQueue::new(
+            queue,
+            GoalEntry {
+                key: goal_key(start.arrival_at, bounds.at(origin)),
+                risk_per_mille: start.risk_per_mille,
+                resource_cost: start.resource_cost,
+                transfers: start.transfers,
+                node: origin,
+                label: 0,
+            },
+        );
+        let mut settled = 0;
+        while let Some(entry) = queue.pop() {
+            if present[entry.node] != entry.label {
+                // The label has been improved since this queue entry was added.
+                continue;
+            }
+            settled += 1;
+            if settled > policy.max_expanded_nodes {
+                return Err(RoutingError::ExpansionBudgetExceeded);
+            }
+            if entry.node == destination {
+                return Ok(Some(self.arena_route(arena, &start.path, entry.label)));
+            }
+            let current = arena[entry.label].scalars();
+            for edge in self.topology.adjacent(entry.node) {
+                let Some(advance) = self.advance_adjacent(&current, edge, policy) else {
+                    continue;
+                };
+                let (connection, target) = (edge.connection, edge.target);
+                let key = goal_key(advance.arrival_at, bounds.at(target));
+                if key < entry.key {
+                    return Ok(None);
+                }
+                let existing = present[target];
+                let candidate = arena.len();
+                let better = existing == NO_LABEL
+                    || match advance.scalar_key().cmp(&arena[existing].scalar_key()) {
+                        Ordering::Less => true,
+                        Ordering::Greater => false,
+                        Ordering::Equal => {
+                            // A tie on every scalar: the legs decide, as in
+                            // `improved_label`.
+                            arena.push(Self::arena_label(entry.label, connection, &advance));
+                            let better =
+                                self.compare_arena_paths(arena, &start.path, candidate, existing)
+                                    == Ordering::Less;
+                            arena.truncate(candidate);
+                            better
+                        }
+                    };
+                if better {
+                    arena.push(Self::arena_label(entry.label, connection, &advance));
+                    present[target] = candidate;
+                    queue.push(GoalEntry {
+                        key,
+                        risk_per_mille: advance.risk_per_mille,
+                        resource_cost: advance.resource_cost,
+                        transfers: advance.transfers,
+                        node: target,
+                        label: candidate,
+                    });
+                }
+            }
+        }
+        Err(RoutingError::NoKnownRoute)
+    }
+
+    fn arena_label(parent: usize, connection: usize, advance: &Advance) -> ArenaLabel {
+        ArenaLabel {
+            arrival_at: advance.arrival_at,
+            departure_at: advance.departure_at,
+            risk_per_mille: advance.risk_per_mille,
+            resource_cost: advance.resource_cost,
+            transfers: advance.transfers,
+            connection,
+            parent,
+        }
+    }
+
+    /// The [`Step::key`] of an arena label's last leg (not the start label).
+    fn arena_key(&self, label: &ArenaLabel) -> (usize, SimTime, SimTime) {
+        (
+            self.topology.connection_ranks[label.connection],
+            label.departure_at,
+            label.arrival_at,
+        )
+    }
+
+    /// [`compare_paths`] over two arena routes that share the start label
+    /// (entry 0, whose route is `start_path`): an arena entry is one step,
+    /// and two routes meet exactly where they reach the same entry.
+    fn compare_arena_paths(
+        &self,
+        arena: &[ArenaLabel],
+        start_path: &Path,
+        left: usize,
+        right: usize,
+    ) -> Ordering {
+        if arena[left].transfers != arena[right].transfers {
+            return self
+                .arena_keys(arena, start_path, left)
+                .cmp(&self.arena_keys(arena, start_path, right));
+        }
+        // Equal depths reach the start label together, so the walk stops by
+        // the time both are there.
+        let (mut left, mut right) = (left, right);
+        let mut decided = Ordering::Equal;
+        while left != right {
+            let ordering = self
+                .arena_key(&arena[left])
+                .cmp(&self.arena_key(&arena[right]));
+            if ordering != Ordering::Equal {
+                decided = ordering;
+            }
+            left = arena[left].parent;
+            right = arena[right].parent;
+        }
+        decided
+    }
+
+    /// [`collect_keys`] of an arena route.
+    fn arena_keys(
+        &self,
+        arena: &[ArenaLabel],
+        start_path: &Path,
+        mut label: usize,
+    ) -> Vec<(usize, SimTime, SimTime)> {
+        let mut tail = Vec::new();
+        while label != 0 {
+            tail.push(self.arena_key(&arena[label]));
+            label = arena[label].parent;
+        }
+        let mut keys = collect_keys(start_path);
+        keys.extend(tail.into_iter().rev());
+        keys
+    }
+
+    /// The [`Label`] of an arena route, its steps allocated as the
+    /// unbounded search allocates them (`start_path` first).
+    fn arena_route(&self, arena: &[ArenaLabel], start_path: &Path, label: usize) -> Label {
+        let mut chain = Vec::with_capacity(arena[label].transfers);
+        let mut at = label;
+        while at != 0 {
+            chain.push(at);
+            at = arena[at].parent;
+        }
+        let mut path = start_path.clone();
+        for &index in chain.iter().rev() {
+            let entry = &arena[index];
+            path = Some(Rc::new(Step {
+                connection: entry.connection,
+                connection_rank: self.topology.connection_ranks[entry.connection],
+                departure_at: entry.departure_at,
+                arrival_at: entry.arrival_at,
+                start_bp: 0,
+                depth: entry.transfers,
+                parent: path,
+            }));
+        }
+        let entry = &arena[label];
+        Label {
+            arrival_at: entry.arrival_at,
+            risk_per_mille: entry.risk_per_mille,
+            resource_cost: entry.resource_cost,
+            transfers: entry.transfers,
+            path,
+        }
+    }
+
+    /// The `FifoDijkstraV1` search from `origin` run to exhaustion, with
+    /// every candidate arriving after `departure_at + horizon` dropped. A
+    /// dropped candidate never decides a node inside the horizon: arrivals
+    /// never fall along a route, so every route to such a node keeps every
+    /// prefix inside the horizon, and a dropped label only ever stood at a
+    /// node outside it. So each listed node holds the label the unbounded
+    /// search gives it, whichever destination that search was asked for.
+    fn reach(
+        &self,
+        origin: &RoutingNodeRef,
+        departure_at: SimTime,
+        horizon: SimDuration,
+        policy: &RoutingPolicy,
+        valid_until: Option<SimTime>,
+    ) -> Result<Vec<(RoutingNodeRef, SimTime)>, RoutingError> {
+        let origin = self
+            .topology
+            .rank(self.network, origin)
+            .ok_or(RoutingError::UnknownOrigin)?;
+        if valid_until.is_some_and(|until| departure_at > until) {
+            return Err(RoutingError::SearchHorizonExceeded);
+        }
+        if horizon.is_negative() {
+            return Ok(Vec::new());
+        }
+        let limit = departure_at.checked_add(horizon);
+        let start = Label::start(departure_at);
+        let mut labels = vec![None::<Label>; self.topology.node_order.len()];
+        labels[origin] = Some(start.clone());
+        let mut queue = BinaryHeap::from([QueueEntry {
+            node: origin,
+            label: start,
+        }]);
+        let mut settled = 0;
+        while let Some(entry) = queue.pop() {
+            let Some(current) = labels[entry.node].clone() else {
+                continue;
+            };
+            if !current.is(&entry.label) {
+                continue;
+            }
+            settled += 1;
+            if settled > policy.max_expanded_nodes {
+                return Err(RoutingError::ExpansionBudgetExceeded);
+            }
+            for &connection in self.topology.outgoing(entry.node) {
+                let Some(advance) = self.advance(&current, connection, policy, 0) else {
+                    continue;
+                };
+                if limit.is_some_and(|limit| advance.arrival_at > limit) {
+                    continue;
+                }
+                let target = self.topology.targets[connection];
+                if let Some(candidate) =
+                    self.improved_label(&labels, target, &current, connection, &advance)
+                {
+                    queue.push(QueueEntry {
+                        node: target,
+                        label: candidate.clone(),
+                    });
+                    labels[target] = Some(candidate);
+                }
+            }
+        }
+        Ok(labels
+            .into_iter()
+            .enumerate()
+            .filter_map(|(rank, label)| {
+                label.map(|label| {
+                    let endpoint = &self.network.endpoints[self.topology.node_order[rank]];
+                    (endpoint.id.clone(), label.arrival_at)
+                })
+            })
+            .collect())
     }
 
     /// Expands every label in first-in, first-out order within the budget and

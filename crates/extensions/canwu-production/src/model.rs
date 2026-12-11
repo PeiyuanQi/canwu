@@ -112,6 +112,14 @@ pub struct ProductionLimitsV1 {
     pub max_archive_due: usize,
     pub max_pending_retention_handles: usize,
     pub max_serialized_bytes: usize,
+    /// The archive horizon's minimum age (G-138): how long an archived
+    /// record stays in the window before a horizon commit
+    /// ([`crate::ProductionState::prepare_production_archive_horizon`]) may
+    /// let a sweep delete it. Set by the host when the root is activated and
+    /// fixed after; `None`, the default, keeps no horizon and adds no key to
+    /// the limits' encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_horizon_min_age: Option<canwu_api::SimDuration>,
 }
 
 impl Default for ProductionLimitsV1 {
@@ -146,6 +154,7 @@ impl ProductionLimitsV1 {
             max_archive_due: 16_384,
             max_pending_retention_handles: MAX_PENDING_RETENTION_HANDLES,
             max_serialized_bytes: 256 * 1024 * 1024,
+            archive_horizon_min_age: None,
         }
     }
 
@@ -174,6 +183,7 @@ impl ProductionLimitsV1 {
             max_archive_due: 65_536,
             max_pending_retention_handles: MAX_PENDING_RETENTION_HANDLES,
             max_serialized_bytes: 256 * 1024 * 1024,
+            archive_horizon_min_age: None,
         }
     }
 
@@ -231,6 +241,14 @@ impl ProductionLimitsV1 {
         if self.max_batch_items > self.max_operations_per_boundary {
             return Err(invalid(
                 "production limit max_batch_items must not exceed max_operations_per_boundary",
+            ));
+        }
+        if self
+            .archive_horizon_min_age
+            .is_some_and(|age| age.as_minutes() <= 0)
+        {
+            return Err(invalid(
+                "production limit archive_horizon_min_age must be positive",
             ));
         }
         Ok(())
@@ -1158,9 +1176,43 @@ pub struct ProductionArchiveIndexDirectoryV1 {
     /// Root lookup page of the index over every terminal record archived up
     /// to and including this commit, in the format of
     /// [`canwu_resource::ResourceArchiveLookupPageV1`] and stored under
-    /// [`crate::PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE`].
+    /// [`crate::PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE`]. Under an archive
+    /// horizon the index covers the commits from the horizon's base on.
     pub lookup_root: String,
+    /// The archive horizon in force as of this commit (G-138), carried
+    /// forward unchanged by every commit after the horizon commit that set
+    /// it; absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<ProductionArchiveHorizonV1>,
     pub semantic_digest: String,
+}
+
+/// The archive horizon of a production root (G-138): every commit before
+/// `base_root` was stamped before `before`, and a sweep may delete it, its
+/// blobs, and its pages. The base and every later commit stay; walks,
+/// audits, and the reachability participant stop at the base.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProductionArchiveHorizonV1 {
+    /// The horizon time: `now − archive_horizon_min_age` when it was set.
+    pub before: SimTime,
+    /// The newest commit stamped before `before`; the window holds it and
+    /// every later commit. Stamps are taken at most once per
+    /// `max(1 minute, archive_horizon_min_age / 64)`, so in a dense archive
+    /// the base settled at most about one stamp interval before `before`; in
+    /// a sparse one it may have settled much earlier. It is never the
+    /// horizon commit itself.
+    pub base_root: String,
+    /// The base's revision: its position in the chain, counted from 1.
+    pub base_revision: u64,
+}
+
+/// When one applied archive commit settled, and its directory (G-138). The
+/// root keeps one per commit from the horizon's base on, while the archive
+/// horizon limit is set.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProductionArchiveCommitStampV1 {
+    pub at: SimTime,
+    pub directory_root: String,
 }
 
 /// One blob of a prepared archive batch with its membership and temporal
@@ -1239,6 +1291,9 @@ pub struct VerifiedProductionArchiveCommitV1 {
     /// the directory from the root's records and this root, and requires it
     /// to be `directory_root`.
     pub lookup_root: String,
+    /// The archive horizon the directory carries (G-138).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<ProductionArchiveHorizonV1>,
     pub retention: ProductionArchiveRetentionHandleV1,
 }
 
@@ -1266,6 +1321,19 @@ pub struct ProductionArchiveHeadStateV1 {
     /// acknowledged.
     pub maintenance_receipts:
         BTreeMap<ProductionArchiveReceiptId, ProductionArchiveMaintenanceReceiptV1>,
+    /// The archive horizon in force (G-138): the head directory's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<ProductionArchiveHorizonV1>,
+    /// Settlement stamps of applied commits from the horizon's base on, by
+    /// revision (`committed_batch_count` after it applied), kept while
+    /// [`ProductionLimitsV1::archive_horizon_min_age`] is set: the first
+    /// commit, and then a commit settled at least 1/64 of the minimum age
+    /// after the newest stamp (`crate::ARCHIVE_HORIZON_STAMPS_PER_AGE`). A
+    /// horizon drops the stamps behind its base, so the root holds about 64
+    /// stamps per minimum age since the last horizon, whatever the commit
+    /// rate. A root is activated without stamps.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commit_stamps: BTreeMap<u64, ProductionArchiveCommitStampV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1766,6 +1834,7 @@ impl ProductionState {
 
     pub fn validate(&self) -> Result<(), CanwuError> {
         self.limits.validate()?;
+        self.validate_archive_horizon()?;
         let limits = self.limits;
         if (self.incident_history.folded_receipts == 0) != self.incident_history.digest.is_empty()
             || (!self.incident_history.digest.is_empty()
@@ -1996,6 +2065,64 @@ impl ProductionState {
         if encoded.len() > limits.max_serialized_bytes {
             return Err(invalid(
                 "production authoritative state exceeds its byte cap",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The archive horizon's dating is consistent (G-138): stamps and a
+    /// horizon only under the limit; stamps at or below the head, in time
+    /// order; a horizon whose base is the first stamp, with its directory,
+    /// stamped before the horizon time.
+    ///
+    /// Activation also runs at every restore, and a record does not say
+    /// whether it is a new campaign's or a restored one's, so a new root
+    /// that brings its own consistent stamps is not told apart here.
+    fn validate_archive_horizon(&self) -> Result<(), CanwuError> {
+        let archive = &self.archive;
+        if self.limits.archive_horizon_min_age.is_none() {
+            if archive.horizon.is_some() || !archive.commit_stamps.is_empty() {
+                return Err(invalid(
+                    "production archive horizon stamps need the archive horizon limit",
+                ));
+            }
+            return Ok(());
+        }
+        let ordered = archive
+            .commit_stamps
+            .values()
+            .zip(archive.commit_stamps.values().skip(1))
+            .all(|(older, newer)| older.at <= newer.at);
+        let bounded = archive
+            .commit_stamps
+            .first_key_value()
+            .is_none_or(|(revision, _)| *revision >= 1)
+            && archive
+                .commit_stamps
+                .last_key_value()
+                .is_none_or(|(revision, _)| *revision <= archive.committed_batch_count);
+        // Apply leaves the base as the first stamp, the newest one before
+        // `before`, and never the horizon commit itself, so every later
+        // stamp is at or after `before` and the base is below the head.
+        let based = archive.horizon.as_ref().is_none_or(|horizon| {
+            horizon.base_revision < archive.committed_batch_count
+                && archive
+                    .commit_stamps
+                    .first_key_value()
+                    .is_some_and(|(revision, stamp)| {
+                        *revision == horizon.base_revision
+                            && stamp.directory_root == horizon.base_root
+                            && stamp.at < horizon.before
+                    })
+                && archive
+                    .commit_stamps
+                    .values()
+                    .skip(1)
+                    .all(|stamp| stamp.at >= horizon.before)
+        });
+        if !ordered || !bounded || !based {
+            return Err(invalid(
+                "production archive horizon stamps are out of order, past the head, or disagree with the horizon",
             ));
         }
         Ok(())

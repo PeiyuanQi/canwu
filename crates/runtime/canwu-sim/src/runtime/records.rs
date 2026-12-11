@@ -578,6 +578,69 @@ impl PersistentDomainRecordStore {
             .insert(page_index.saturating_add(1), Arc::new(right));
     }
 
+    /// Removes one record from every index, as if it had never been
+    /// inserted: the Patricia roots are those of a store built without it.
+    fn remove_record(
+        &mut self,
+        reference: &DomainRecordRef,
+    ) -> Result<Option<Arc<DomainRecord>>, CanwuError> {
+        let Some(previous) = self.records.get(reference).cloned() else {
+            return Ok(None);
+        };
+        self.remove_indexes(&previous)?;
+        self.remove_lookup_indexes(&previous);
+        self.primary.remove(reference)?;
+        self.records.remove(reference);
+        self.remove_record_key(reference);
+        self.refresh_roots();
+        Ok(Some(previous))
+    }
+
+    fn remove_record_key(&mut self, reference: &DomainRecordRef) {
+        if self.record_key_pages.is_empty() {
+            return;
+        }
+        let page_index = self.record_key_page_for(reference);
+        let mut page = self.record_key_pages[page_index].as_ref().clone();
+        let Ok(position) = page.binary_search_by(|probe| probe.as_ref().cmp(reference)) else {
+            return;
+        };
+        page.remove(position);
+        if page.is_empty() {
+            // Pages are never empty. A page empties rarely (once per page
+            // of removed keys), so a forward rebuild of the page list is
+            // cheap enough and needs no new list operation.
+            let emptied = Arc::clone(&self.record_key_pages[page_index]);
+            self.record_key_pages
+                .retain(|candidate| !Arc::ptr_eq(candidate, &emptied));
+        } else {
+            self.record_key_pages.set(page_index, Arc::new(page));
+        }
+    }
+
+    /// The greatest record of `kind`, found through the ordered key pages
+    /// in logarithmic time.
+    fn last_record_of_kind(
+        &self,
+        kind: &DomainRecordKind,
+    ) -> Option<(&DomainRecordRef, &DomainRecord)> {
+        let (page_index, key_index) =
+            self.record_key_start(&first_reference_after_kind(kind), false);
+        let reference = if key_index > 0 {
+            self.record_key_pages.get(page_index)?.get(key_index - 1)?
+        } else {
+            self.record_key_pages
+                .get(page_index.checked_sub(1)?)?
+                .last()?
+        };
+        if &reference.kind != kind {
+            return None;
+        }
+        self.records
+            .get(reference.as_ref())
+            .map(|record| (reference.as_ref(), record.as_ref()))
+    }
+
     fn record_key_page_for(&self, reference: &DomainRecordRef) -> usize {
         let mut lower = 0usize;
         let mut upper = self.record_key_pages.len();
@@ -2125,6 +2188,60 @@ pub enum DomainRecordMutationPolicy {
     CreateOnly,
 }
 
+/// How a record kind keeps the identities of its deleted records from being
+/// used again.
+///
+/// Every kind refuses to create a record whose identity it has used. The
+/// policy decides what keeps that refusal: a marker per deleted record, or
+/// the order of the kind's identities.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainRecordIdentityReuse {
+    /// A deleted record leaves its tombstone, a marker that keeps its
+    /// identity, for the life of the run ([`DomainRecordLifecycle::Deleted`]).
+    #[default]
+    Refused,
+    /// The kind's identities are minted in increasing order, and the
+    /// greatest identity the kind holds, live, retired, or deleted, is its
+    /// watermark. A create is refused with
+    /// `DomainRecordIdentityBelowWatermark` unless its ID is greater than
+    /// the watermark, in canonical string order (byte order of the UTF-8
+    /// ID): a host mints the IDs of such a kind from one increasing counter
+    /// of fixed width, such as `format!("{n:020}")`.
+    ///
+    /// Since no identity at or below the watermark can come back, a deleted
+    /// record keeps no marker below it: the commit that deletes a record
+    /// that is not the kind's greatest identity, or that creates a record
+    /// above a deleted greatest one, drops the marker from the store, so a
+    /// kind holds at most one marker, its watermark's. From the commit that
+    /// drops it, a dropped record reads as missing (`domain_record` returns
+    /// `None`; a later reader in the deleting phase still sees the marker
+    /// through that phase's visible overlay), a reference to it
+    /// is refused as to a missing record, and a knowledge subject that named
+    /// it keeps naming a known identity. Its versions stay evidence as any
+    /// superseded version does. The drop happens in the boundary or
+    /// maintenance commit itself, so a sealed, released, restored, or
+    /// replayed run holds the same records. Only a [`DomainRecordClass::Record`]
+    /// kind may declare it.
+    ///
+    /// The kernel's refusal of a create below the watermark fails the
+    /// boundary, as a duplicate create does; a plugin records its own
+    /// rejection by reading `SimulationView::domain_record_watermark` first.
+    /// A boundary system that creates such a kind lists it in
+    /// `BoundarySystemContract::creates` (an undeclared create fails the
+    /// boundary), and registration refuses such a kind whose creating
+    /// systems sit in more than one write stage, so its creates commit in one
+    /// stage, in minting order. Updates, retirements and deletes may come
+    /// from systems in any stage.
+    Watermarked,
+}
+
+/// Serde's `skip_serializing_if` passes the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn identity_reuse_is_refused(policy: &DomainRecordIdentityReuse) -> bool {
+    matches!(policy, DomainRecordIdentityReuse::Refused)
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DomainRecordSchema {
     pub kind: DomainRecordKind,
@@ -2133,6 +2250,10 @@ pub struct DomainRecordSchema {
     pub holder_policy: KnowledgeHolderPolicy,
     #[serde(default)]
     pub mutation_policy: DomainRecordMutationPolicy,
+    /// Left out of the encoding when it is the default, so a schema that
+    /// does not opt in encodes, and hashes, as it did before the field.
+    #[serde(default, skip_serializing_if = "identity_reuse_is_refused")]
+    pub identity_reuse: DomainRecordIdentityReuse,
     pub payload_schema: PayloadSchema,
     pub references: Vec<DomainReferenceSchema>,
 }
@@ -2145,6 +2266,7 @@ impl DomainRecordSchema {
             class,
             holder_policy: KnowledgeHolderPolicy::Disallowed,
             mutation_policy: DomainRecordMutationPolicy::Versioned,
+            identity_reuse: DomainRecordIdentityReuse::Refused,
             payload_schema: PayloadSchema::Any,
             references: Vec::new(),
         }
@@ -2190,6 +2312,11 @@ impl DomainRecordSchema {
             && self.class != DomainRecordClass::Entity
         {
             return invalid_record("only domain entity schemas may allow knowledge holders");
+        }
+        if self.identity_reuse == DomainRecordIdentityReuse::Watermarked
+            && self.class != DomainRecordClass::Record
+        {
+            return invalid_record("only domain record schemas may watermark their identities");
         }
         if let PayloadSchema::Object { properties, .. } = &self.payload_schema
             && properties.keys().any(|name| !canonical_text(name))
@@ -2319,7 +2446,9 @@ pub enum DomainRecordLifecycle {
     /// version, that keeps its reference, owner, and class under this
     /// lifecycle, so its identity cannot be reused, but its payload is JSON
     /// `null` and it holds no references. The deleted payload stays in the
-    /// retired version, which resolves while evidence keeps it.
+    /// retired version, which resolves while evidence keeps it. A kind that
+    /// declares [`DomainRecordIdentityReuse::Watermarked`] keeps a tombstone
+    /// only for its greatest identity; its watermark refuses the others.
     Deleted {
         at: SimTime,
     },
@@ -2410,7 +2539,9 @@ pub enum DomainRecordMutation {
     /// Deletes a retired record that nothing references, at its current
     /// version. The tombstone it leaves keeps the record's identity but drops
     /// its payload for JSON `null` and its references; see
-    /// [`DomainRecordLifecycle::Deleted`].
+    /// [`DomainRecordLifecycle::Deleted`]. In a watermarked kind the
+    /// tombstone leaves the store at the same commit unless the record is
+    /// the kind's greatest identity ([`DomainRecordIdentityReuse::Watermarked`]).
     Delete {
         record: DomainRecordRef,
         expected_version: u64,
@@ -2484,6 +2615,9 @@ pub(crate) trait DomainRecordRead {
     fn contains_key(&self, reference: &DomainRecordRef) -> bool {
         self.get(reference).is_some()
     }
+
+    /// The record of `kind` with the greatest ID, live, retired, or deleted.
+    fn last_of_kind(&self, kind: &DomainRecordKind) -> Option<(&DomainRecordRef, &DomainRecord)>;
 }
 
 trait DomainRecordWrite: DomainRecordRead {
@@ -2494,6 +2628,9 @@ trait DomainRecordWrite: DomainRecordRead {
         reference: DomainRecordRef,
         record: Arc<DomainRecord>,
     ) -> Option<RecordChangeEncodings>;
+
+    /// Removes the record `reference` names, returning it.
+    fn remove(&mut self, reference: &DomainRecordRef) -> Option<Arc<DomainRecord>>;
 }
 
 impl DomainRecordRead for BTreeMap<DomainRecordRef, DomainRecord> {
@@ -2521,6 +2658,10 @@ impl DomainRecordRead for BTreeMap<DomainRecordRef, DomainRecord> {
             Included(lower)
         };
         Box::new(self.range((lower, Unbounded)))
+    }
+
+    fn last_of_kind(&self, kind: &DomainRecordKind) -> Option<(&DomainRecordRef, &DomainRecord)> {
+        last_in_ordered_map(self, kind)
     }
 }
 
@@ -2553,6 +2694,10 @@ impl DomainRecordRead for DomainRecordOverlay {
                 .map(|(reference, record)| (reference, record.as_ref())),
         )
     }
+
+    fn last_of_kind(&self, kind: &DomainRecordKind) -> Option<(&DomainRecordRef, &DomainRecord)> {
+        last_in_ordered_map(self, kind).map(|(reference, record)| (reference, record.as_ref()))
+    }
 }
 
 impl DomainRecordWrite for BTreeMap<DomainRecordRef, DomainRecord> {
@@ -2563,6 +2708,10 @@ impl DomainRecordWrite for BTreeMap<DomainRecordRef, DomainRecord> {
     ) -> Option<RecordChangeEncodings> {
         let _ = BTreeMap::insert(self, reference, Arc::unwrap_or_clone(record));
         None
+    }
+
+    fn remove(&mut self, reference: &DomainRecordRef) -> Option<Arc<DomainRecord>> {
+        BTreeMap::remove(self, reference).map(Arc::new)
     }
 }
 
@@ -2605,6 +2754,10 @@ impl DomainRecordRead for PersistentDomainRecordStore {
                 }),
         )
     }
+
+    fn last_of_kind(&self, kind: &DomainRecordKind) -> Option<(&DomainRecordRef, &DomainRecord)> {
+        self.last_record_of_kind(kind)
+    }
 }
 
 impl DomainRecordWrite for PersistentDomainRecordStore {
@@ -2617,6 +2770,11 @@ impl DomainRecordWrite for PersistentDomainRecordStore {
             self.insert_record(reference, record)
                 .expect("validated domain records must have canonical Patricia encodings"),
         )
+    }
+
+    fn remove(&mut self, reference: &DomainRecordRef) -> Option<Arc<DomainRecord>> {
+        self.remove_record(reference)
+            .expect("validated domain records must have canonical Patricia encodings")
     }
 }
 
@@ -2742,6 +2900,7 @@ pub(crate) fn apply_mutation_bundle(
     let (changes, _) =
         apply_mutation_bundle_in_place(records, &mut next, schemas, now, core_exists, requests)?;
     validate_record_store(&next, schemas, now, core_exists)?;
+    release_watermarked_markers(records, &mut next, schemas, &changes);
     Ok((next, changes))
 }
 
@@ -2752,6 +2911,12 @@ pub(crate) struct AppliedRecordBundle {
     pub(crate) records: PersistentDomainRecordStore,
     pub(crate) changes: Vec<DomainRecordChange>,
     pub(crate) encodings: Vec<RecordChangeEncodings>,
+    /// The markers of watermarked kinds the bundle dropped from the store,
+    /// in reference order, as the store held them
+    /// ([`DomainRecordIdentityReuse::Watermarked`]). A change names no
+    /// drop: the commit that applies the bundle removes each from the
+    /// current-version index.
+    pub(crate) released: Vec<Arc<DomainRecord>>,
 }
 
 /// Applies one canonical boundary mutation bundle to a structurally shared
@@ -2768,11 +2933,73 @@ pub(crate) fn apply_mutation_bundle_cow(
     let (changes, encodings) =
         apply_mutation_bundle_in_place(records, &mut next, schemas, now, core_exists, requests)?;
     validate_affected_record_store(&next, schemas, now, core_exists, &changes)?;
+    let released = release_watermarked_markers(records, &mut next, schemas, &changes);
     Ok(AppliedRecordBundle {
         records: next,
         changes,
         encodings,
+        released,
     })
+}
+
+/// Drops the markers a validated bundle leaves below the watermark of a
+/// watermarked kind: the marker of a record the bundle deleted that is not
+/// its kind's greatest identity, and the marker that was its kind's greatest
+/// identity before the bundle created a greater one. Each kind then holds at
+/// most one marker, its watermark's.
+///
+/// It runs after validation, which refuses a reference to a deleted record
+/// and a deleted successor, so nothing in the store names a dropped marker,
+/// and every refusal of the bundle is the one a kind without the policy
+/// gives. The result depends only on the records the bundle leaves, not on
+/// the order or grouping of its mutations, so a replay that groups the same
+/// changes differently drops the same markers.
+fn release_watermarked_markers<R, N>(
+    records: &R,
+    next: &mut N,
+    schemas: &DomainRecordSchemas,
+    changes: &[DomainRecordChange],
+) -> Vec<Arc<DomainRecord>>
+where
+    R: DomainRecordRead,
+    N: DomainRecordWrite,
+{
+    let mut candidates = BTreeSet::new();
+    let mut created_kinds = BTreeSet::new();
+    for change in changes {
+        let reference = &change.current.reference;
+        if !kind_is_watermarked(schemas, &reference.kind) {
+            continue;
+        }
+        match change.operation {
+            DomainRecordOperation::Deleted => {
+                candidates.insert(reference.clone());
+            }
+            DomainRecordOperation::Created => {
+                if created_kinds.insert(reference.kind.clone())
+                    && let Some((last, record)) = records.last_of_kind(&reference.kind)
+                    && record.is_deleted()
+                {
+                    candidates.insert(last.clone());
+                }
+            }
+            DomainRecordOperation::Updated | DomainRecordOperation::Retired => {}
+        }
+    }
+    let mut released = Vec::new();
+    for candidate in candidates {
+        let is_marker = next.get(&candidate).is_some_and(DomainRecord::is_deleted);
+        let is_watermark = next
+            .last_of_kind(&candidate.kind)
+            .is_some_and(|(last, _)| last == &candidate);
+        if is_marker
+            && !is_watermark
+            && let Some(record) = next.remove(&candidate)
+        {
+            released.push(record);
+        }
+    }
+    released
 }
 
 /// Applies a boundary mutation bundle over a small, already-validated record
@@ -2881,6 +3108,18 @@ where
                     return Err(CanwuError::new(
                         ErrorCode::DuplicateDomainRecord,
                         format!("domain record {} already exists", record.reference),
+                    ));
+                }
+                if schema.identity_reuse == DomainRecordIdentityReuse::Watermarked
+                    && let Some((watermark, _)) = next.last_of_kind(&record.reference.kind)
+                    && record.reference.id <= watermark.id
+                {
+                    return Err(CanwuError::new(
+                        ErrorCode::DomainRecordIdentityBelowWatermark,
+                        format!(
+                            "domain record {} is not above its kind's watermark {}",
+                            record.reference, watermark.id
+                        ),
                     ));
                 }
                 let current = Arc::new(DomainRecord {
@@ -3476,6 +3715,53 @@ fn validate_kind(kind: &DomainRecordKind) -> Result<(), CanwuError> {
         return invalid_record("domain record kinds require canonical namespace and name values");
     }
     Ok(())
+}
+
+/// The least reference above every reference of `kind`: references order by
+/// kind, then ID, and `name` followed by a NUL is the least name above
+/// `name`, so no other kind sorts between the two.
+fn first_reference_after_kind(kind: &DomainRecordKind) -> DomainRecordRef {
+    DomainRecordRef {
+        kind: DomainRecordKind {
+            namespace: kind.namespace.clone(),
+            name: format!("{}\0", kind.name),
+        },
+        id: String::new(),
+    }
+}
+
+fn last_in_ordered_map<'a, V>(
+    map: &'a BTreeMap<DomainRecordRef, V>,
+    kind: &DomainRecordKind,
+) -> Option<(&'a DomainRecordRef, &'a V)> {
+    map.range(..first_reference_after_kind(kind))
+        .next_back()
+        .filter(|(reference, _)| &reference.kind == kind)
+}
+
+/// Whether `kind` declares [`DomainRecordIdentityReuse::Watermarked`].
+pub(crate) fn kind_is_watermarked(schemas: &DomainRecordSchemas, kind: &DomainRecordKind) -> bool {
+    schemas
+        .get(kind)
+        .is_some_and(|(_, schema)| schema.identity_reuse == DomainRecordIdentityReuse::Watermarked)
+}
+
+/// Whether `reference` names an identity its watermarked kind used and
+/// whose record the store dropped: an ID below the kind's watermark that the
+/// store no longer holds. A reader that accepts a deleted record's marker as
+/// a known identity (a knowledge subject) accepts this too. An ID below the
+/// watermark that was never created also answers `true`: the kind's
+/// identities are minted in order, so it can never be created either.
+pub(crate) fn released_domain_record_identity(
+    records: &impl DomainRecordRead,
+    schemas: &DomainRecordSchemas,
+    reference: &DomainRecordRef,
+) -> bool {
+    kind_is_watermarked(schemas, &reference.kind)
+        && !records.contains_key(reference)
+        && records
+            .last_of_kind(&reference.kind)
+            .is_some_and(|(last, _)| reference.id < last.id)
 }
 
 fn canonical_text(value: &str) -> bool {

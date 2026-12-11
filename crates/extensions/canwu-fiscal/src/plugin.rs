@@ -111,10 +111,15 @@ pub const FISCAL_ACTION_SETTLED_EVENT: &str = "canwu.fiscal.action_settled.v1";
 /// Event recorded for every settled archive commit, applied or stale.
 pub const FISCAL_ARCHIVE_MAINTENANCE_EVENT: &str = "canwu.fiscal.archive_maintenance.v1";
 
-const PLUGIN_VERSION: &str = "0.7.0-experimental";
-/// BLAKE3 of `canwu-fiscal plugin semantic hash 0.7.0-experimental: settled
-/// executions leave the hot book`.
-const SEMANTIC_HASH: &str = "c0ec6a495b2679dd773d182eb3bf796bca2b9332b56f9052d4b188f540581475";
+const PLUGIN_VERSION: &str = "0.8.0-experimental";
+/// BLAKE3 of `canwu-fiscal plugin semantic hash 0.8.0-experimental: a fiscal
+/// scope installed in a running campaign, an archive horizon commit moves the
+/// archive base, archive walks stop at the base, applied archive commits are
+/// stamped while the horizon limit is set` (one line, one space after each
+/// comma and colon; G-124 and G-138). 0.30.0 shipped `0.7.0-experimental` with
+/// the BLAKE3 of `canwu-fiscal plugin semantic hash 0.7.0-experimental:
+/// settled executions leave the hot book`.
+const SEMANTIC_HASH: &str = "52a26ae351e7334034c49cc9a8ee389e73dcc175b2ecf07c17429adc5bc54bf4";
 
 static ARCHIVE_COMMIT_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
 static ARCHIVE_RETENTION_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
@@ -476,11 +481,14 @@ impl SimulationPlugin for FiscalPlugin {
         register_fiscal_ingress(registrar)?;
         registrar.register_archive_reachability_participant(fiscal_archive_reachability)?;
 
+        // Only settlement rewrites the scope index, when a scope is
+        // installed; the report system reads it.
         let writable: Vec<StateKey> = FiscalRecordKind::ALL
             .into_iter()
             .filter(|kind| *kind != FiscalRecordKind::Index)
             .map(|kind| kind_key(&kind.kind()))
             .collect();
+        let settle_writable = fiscal_record_keys();
         let mut settle = BoundarySystemContract::new(
             "settle-fiscal-ingress-v1",
             BoundaryPhase::DomainDeltaProposal,
@@ -490,7 +498,7 @@ impl SimulationPlugin for FiscalPlugin {
         settle_reads.extend(fiscal_reads.iter().cloned());
         settle_reads.extend(self.external_record_state_keys());
         settle.reads = sorted(settle_reads);
-        settle.writes = sorted(writable.clone());
+        settle.writes = sorted(settle_writable);
         settle.emits = vec![
             FISCAL_ACTION_SETTLED_EVENT.to_owned(),
             FISCAL_ARCHIVE_MAINTENANCE_EVENT.to_owned(),
@@ -605,9 +613,10 @@ fn register_fiscal_record_schemas(registrar: &mut PluginRegistrar<'_>) -> Result
     registrar.register_record_schema(DomainRecordSchema::for_record::<
         crate::records::FiscalDirectoryRecord,
     >())?;
-    let mut index = DomainRecordSchema::for_record::<crate::records::FiscalIndexRecord>();
-    index.mutation_policy = DomainRecordMutationPolicy::CreateOnly;
-    registrar.register_record_schema(index)?;
+    // An index page is rewritten when an installed scope joins it.
+    registrar.register_record_schema(DomainRecordSchema::for_record::<
+        crate::records::FiscalIndexRecord,
+    >())?;
     registrar.register_record_schema(DomainRecordSchema::for_record::<FiscalReportQueueRecord>())?;
     registrar.register_record_schema(DomainRecordSchema::for_record::<
         crate::records::FiscalReportScheduleRecord,
@@ -1063,7 +1072,8 @@ fn load_admission_records<S: crate::working::RecordSource + ?Sized>(
         | FiscalAction::GrantRemission { .. }
         | FiscalAction::AuthorizeExecution { .. }
         | FiscalAction::RecordAudit { .. }
-        | FiscalAction::CloseAccountingCycle { .. } => {}
+        | FiscalAction::CloseAccountingCycle { .. }
+        | FiscalAction::InstallScope { .. } => {}
     }
     if is_appointment_action(action) {
         let appointers: Vec<EntityRef> = working
@@ -1115,7 +1125,8 @@ fn admit_revision(
 /// The target of an action whose binding concerns `institution`: the scope
 /// ledger of a scope action, the jurisdiction of a transition's target
 /// scopes, the office of the institution a binding or proposal action
-/// changes, or the observer binding an observer action changes.
+/// changes or a scope is installed under, or the observer binding an
+/// observer action changes.
 fn action_target<S: crate::working::RecordSource + ?Sized>(
     working: &Working<'_, S>,
     action: &FiscalAction,
@@ -1187,6 +1198,9 @@ fn action_target<S: crate::working::RecordSource + ?Sized>(
         | FiscalAction::RemoveObserver {
             observer_binding_id,
         } => FiscalActionTarget::Observer(observer_binding_id.clone()),
+        FiscalAction::InstallScope { binding } => {
+            FiscalActionTarget::Office(binding.institution.clone())
+        }
     })
 }
 
@@ -1380,6 +1394,16 @@ fn admit_action(
             }
             Ok(())
         }
+        // Whether the ID is free and the binding valid is settlement's to
+        // decide, where a refusal is a recorded outcome.
+        FiscalAction::InstallScope { binding } => {
+            if binding.institution != *institution {
+                return Err(invalid_authority(
+                    "a fiscal scope is installed only under an authority binding of its own institution",
+                ));
+            }
+            Ok(())
+        }
         action => {
             validate_action_scope_authority(working, action, institution)?;
             if let FiscalAction::OpenAssessment {
@@ -1561,6 +1585,11 @@ fn validate_action_bounds(action: &FiscalAction) -> Result<(), CanwuError> {
         FiscalAction::NominateAuditor { .. }
         | FiscalAction::PetitionAuditorRemoval { .. }
         | FiscalAction::DecideAuditAppointment { .. } => validate_appointment_bounds(action),
+        FiscalAction::InstallScope { binding } => {
+            created(&binding.id, "scope binding")?;
+            created(&binding.jurisdiction_id, "fiscal jurisdiction")?;
+            text(&binding.subject_scope, "scope subject")
+        }
     }
 }
 
@@ -1681,7 +1710,8 @@ fn validate_action_scope_authority(
         | FiscalAction::PetitionAuditorRemoval { .. }
         | FiscalAction::DecideAuditAppointment { .. }
         | FiscalAction::RebindObserver { .. }
-        | FiscalAction::RemoveObserver { .. } => return Ok(()),
+        | FiscalAction::RemoveObserver { .. }
+        | FiscalAction::InstallScope { .. } => return Ok(()),
     };
     let head = working
         .ledger_head(scope_id)?
@@ -2387,7 +2417,147 @@ pub fn prepare_fiscal_archive<H: CanwuRun + ?Sized>(
         book_limit,
         store,
         runtime.sealed_evidence_cursor().as_ref(),
+        None,
     )
+}
+
+/// Prepares a horizon commit of the fiscal archive (G-138): the commit
+/// [`prepare_fiscal_archive`] prepares, whose directory also moves the
+/// archive horizon to `before = now − archive_horizon_min_age`, the minimum
+/// age the root's `archive_horizon_min_age` sets.
+///
+/// The horizon's base is the newest commit stamped before `before`; the
+/// window holds it and every later commit. Stamps are taken at most once per
+/// `max(1 minute, archive_horizon_min_age / 64)`
+/// ([`crate::ARCHIVE_HORIZON_STAMPS_PER_AGE`] per minimum age), so in a
+/// dense archive the base settled at most about one stamp interval before
+/// `before`; in a sparse one it may have settled much earlier. It is never
+/// the horizon commit itself. Every commit behind the base settled no later
+/// than it, and a book closed no later than its commit settled, so nothing
+/// newer than `before` falls behind it. The
+/// commit's lookup index is rebuilt over the commits from the base on; its
+/// `superseded_lookup_pages` lists every page of the previous index the new
+/// one does not reach. Once the commit applied and a save after it is
+/// durable, a sweep driven by the reachability manifest deletes the commits
+/// behind the base with their blobs and pages, because the audit and the
+/// reachability participant stop at the base. Duplicate cycles behind the
+/// horizon stay refused by the ledger and office watermarks.
+///
+/// It refuses with [`FiscalArchiveError::Mismatch`] whose message starts
+/// with:
+/// - `archive_horizon_unset` when the root keeps no horizon;
+/// - `archive_horizon_blocked` while the head holds a retention handle or a
+///   stale receipt that the host has not acknowledged;
+/// - `archive_horizon_empty` while the archive has no commit;
+/// - `archive_horizon_unmoved` when the base would not move past the current
+///   one.
+///
+/// A `book_limit` of 0 prepares a receipt-only horizon commit: it archives
+/// only the receipt of the commit before, so no closed book, and none whose
+/// citations the last seal has not covered, can hold the horizon back.
+///
+/// The boundary that settles the commit checks the age again against its own
+/// time and records the commit as stale if the horizon is not due.
+pub fn prepare_fiscal_archive_horizon<H: CanwuRun + ?Sized>(
+    runtime: &H,
+    book_limit: usize,
+    store: &dyn FiscalArchiveStore,
+    now: canwu_api::SimTime,
+) -> Result<PreparedFiscalArchiveBatchV1, FiscalArchiveError> {
+    if book_limit > crate::MAX_FISCAL_ARCHIVE_COMMIT_RECORDS {
+        return Err(FiscalArchiveError::Mismatch(
+            "fiscal archive book limit is invalid".to_owned(),
+        ));
+    }
+    let state = archive_candidates(runtime, book_limit)?;
+    let age = state.root.archive_horizon_min_age.ok_or_else(|| {
+        FiscalArchiveError::Mismatch(
+            "archive_horizon_unset: the fiscal root keeps no archive horizon".to_owned(),
+        )
+    })?;
+    let before = now
+        .as_minutes()
+        .checked_sub(age.as_minutes())
+        .map(canwu_api::SimTime::from_minutes)
+        .ok_or_else(|| {
+            FiscalArchiveError::Mismatch("the fiscal archive horizon time underflowed".to_owned())
+        })?;
+    state.prepare_archive_batch(
+        book_limit,
+        store,
+        runtime.sealed_evidence_cursor().as_ref(),
+        Some(before),
+    )
+}
+
+/// The key of the fiscal archive in an [`canwu_api::ArchiveSweepFloorV1`]
+/// (G-138): `canwu-fiscal/archive`. A fiscal state keeps one archive head.
+#[must_use]
+pub fn fiscal_archive_floor_key() -> String {
+    format!("{PLUGIN_NAME}/archive")
+}
+
+/// The sweep floor the fiscal archive of `runtime` sets (G-138): its key
+/// raised to the horizon's base revision when a horizon has applied, and
+/// nothing otherwise. A sweep driven by the run's reachability manifest may
+/// delete every commit behind that base. It reads one record.
+///
+/// Call it on the durable save's run when the save is written, and keep the
+/// result beside that save's reachability manifest; call it on the live run
+/// at sweep time. The sweep's floor is
+/// [`canwu_api::ArchiveSweepFloorV1::lowest`] of the two, never the live
+/// run's alone; see [`canwu_api::ArchiveSweepFloorV1`] and
+/// [`canwu_api::archive_sweep_keep_set`]. Takes either runtime handle,
+/// [`canwu_api::Canwu`] or [`canwu_api::CompactedCanwu`].
+pub fn fiscal_archive_sweep_floor<H: CanwuRun + ?Sized>(
+    runtime: &H,
+) -> Result<canwu_api::ArchiveSweepFloorV1, CanwuError> {
+    let mut floor = canwu_api::ArchiveSweepFloorV1::default();
+    let host = HostRecords(runtime);
+    if let Some(record) = active_record(&host, &fiscal_archive_reference())?
+        && let Some(horizon) = record.decode_payload::<FiscalArchiveRecord>()?.horizon
+    {
+        floor.raise(fiscal_archive_floor_key(), horizon.base_revision);
+    }
+    Ok(floor)
+}
+
+/// Checks, at load, that `store` still holds what the fiscal archive of the
+/// restored `runtime` reads (G-138): the exact check against the host's
+/// sweep `floor`, in `O(1)` store reads.
+///
+/// The save's base is its horizon's base revision, or revision 1 without a
+/// horizon. A floor above it means a sweep may have deleted commits the save
+/// reads: it fails with `ErrorCode::ArchiveBehindHorizon` (as
+/// [`FiscalArchiveError::Runtime`]), naming the save's base and the floor.
+/// Otherwise it loads at most three objects plus one per pending handle:
+/// the head directory, its lookup index's root page, under a horizon the
+/// base directory, and each pending retention handle's target directory.
+/// A sweep keeps only what the latest save lineage reads, so after one
+/// (`floor` above 1) an absent one of these fails with
+/// `ArchiveBehindHorizon`: the save is outside the lineage the sweep kept
+/// (an earlier autosave with the same base, a branch save, or a save holding
+/// a stale handle the durable save acknowledged). A present but forged
+/// directory, a head directory naming another horizon, or an absent object
+/// in a store never swept fails with [`FiscalArchiveError::Corrupt`]
+/// (`InvalidArchive`). A run with no archive commit passes.
+///
+/// The walkers ([`crate::audit_fiscal_archive`], the reachability
+/// participant) keep an inexact fallback: while the limit is set, a
+/// directory missing on their walk fails with `ArchiveBehindHorizon`,
+/// though it cannot tell a swept directory from a lost one.
+pub fn check_fiscal_archive_restore<H: CanwuRun + ?Sized>(
+    runtime: &H,
+    store: &dyn FiscalArchiveStore,
+    floor: &canwu_api::ArchiveSweepFloorV1,
+) -> Result<(), FiscalArchiveError> {
+    let host = HostRecords(runtime);
+    let Some(record) = active_record(&host, &fiscal_archive_reference())? else {
+        return Ok(());
+    };
+    record
+        .decode_payload::<FiscalArchiveRecord>()?
+        .check_restore(store, &fiscal_archive_floor_key(), floor)
 }
 
 /// Stores, reads back, verifies, and queues one fiscal archive commit, due
@@ -2407,7 +2577,28 @@ pub fn enqueue_fiscal_archive<H: CanwuRun + ?Sized>(
     prepared: &PreparedFiscalArchiveBatchV1,
     store: &dyn FiscalArchiveStore,
 ) -> Result<FiscalArchiveIngressReceiptV1, FiscalArchiveError> {
-    let canonical = prepare_fiscal_archive(&*runtime, prepared.selected_books.len().max(1), store)?;
+    let book_limit = prepared.selected_books.len().max(1);
+    // A horizon commit (G-138) is compared with the horizon commit of the
+    // same horizon time and book count, which may be 0.
+    let canonical = match &prepared.directory.horizon {
+        Some(horizon) => {
+            let book_limit = prepared.selected_books.len();
+            let state = archive_candidates(&*runtime, book_limit)?;
+            if state.archive.horizon.as_ref() == Some(horizon) {
+                // An ordinary commit under the applied horizon: compared as
+                // in 0.30.0, over at least one candidate book.
+                prepare_fiscal_archive(&*runtime, book_limit.max(1), store)?
+            } else {
+                state.prepare_archive_batch(
+                    book_limit,
+                    store,
+                    runtime.sealed_evidence_cursor().as_ref(),
+                    Some(horizon.before),
+                )?
+            }
+        }
+        None => prepare_fiscal_archive(&*runtime, book_limit, store)?,
+    };
     if canonical != *prepared {
         return Err(FiscalArchiveError::Mismatch(
             "fiscal archive batch differs from the exact current archive candidates".to_owned(),
@@ -2567,21 +2758,28 @@ fn fiscal_archive_reachability(
         .get(FISCAL_ARCHIVE_INDEX_DIRECTORY_NAMESPACE)
         .cloned()
         .unwrap_or_default();
-    let mut roots = queued.clone();
+    // Each root says whether it is under an applied horizon: from the
+    // archive head that names it, or for a queued commit the head does not
+    // name, from its directory (`None`) (G-138, review C7).
+    let mut roots: BTreeMap<String, Option<bool>> =
+        queued.iter().map(|root| (root.clone(), None)).collect();
     let mut complete = queued;
+    let mut stops = BTreeSet::new();
     let mut bound = roots.len();
     if let Some(record) = active_record(view, &fiscal_archive_reference())? {
         let archive = record.decode_payload::<FiscalArchiveRecord>()?;
+        // Walks end at the archive horizon's base (G-138).
+        if let Some(horizon) = &archive.horizon {
+            stops.insert(horizon.base_root.clone());
+        }
+        let under = Some(archive.horizon.is_some());
         if let Some(root) = &archive.directory_root {
-            roots.insert(root.clone());
+            roots.insert(root.clone(), under);
             complete.insert(root.clone());
         }
-        roots.extend(
-            archive
-                .pending_handles
-                .values()
-                .map(|handle| handle.target_directory_root.clone()),
-        );
+        for handle in archive.pending_handles.values() {
+            roots.insert(handle.target_directory_root.clone(), under);
+        }
         bound = usize::try_from(archive.committed_batch_count)
             .unwrap_or(usize::MAX)
             .saturating_add(archive.pending_handles.len())
@@ -2590,7 +2788,7 @@ fn fiscal_archive_reachability(
     if roots.is_empty() {
         return Ok(());
     }
-    let objects = reachable_fiscal_archive_objects(&provider, roots, &complete, bound)?;
+    let objects = reachable_fiscal_archive_objects(&provider, &roots, &complete, &stops, bound)?;
     for (namespace, ids) in objects {
         for id in ids {
             manifest.insert_plugin_object(namespace, id);

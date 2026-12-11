@@ -258,6 +258,7 @@ society 默认在带 `Daily` 节奏的边界结算；上层应用也可以用 `S
 
 - 名称、所属阶段和执行节奏；
 - 读取和写入的 `StateKey`；
+- 自 0.31.0 起，还有要读取其变更的记录种类（`record_change_reads`）和由它创建的记录种类（`creates`），两者默认为空，见下面两节；
 - 提供和申请的资源池，以及要读取的分配结果（`reservation_reads`）；
 - 自己拥有的随机流；
 - 会发出的事件类型（`emits`）、可以发布的知识 schema（`knowledge_writes`），以及可以发送输入的其他插件（`plugin_ingress_targets`）；
@@ -268,6 +269,44 @@ society 默认在带 `Daily` 节奏的边界结算；上层应用也可以用 `S
 读取[发布预算](/architecture/knowledge-information/#发布预算)同样不需要声明。一个边界只有一份知识记录正文、持有人条目和载荷字节的预算，由所有发布知识的系统按调度顺序消耗（第 4 阶段先于第 13 阶段，同一阶段内按注册表顺序）。发布知识的系统在提案之前先用 `SimulationView::knowledge_publication_budget()` 读剩余的预算，因为超出预算的提案会让边界失败。
 
 模拟内核拒绝未声明的读取、写入、分配读取和随机抽样。插件注册、快照恢复和精确重放都要求插件名称、版本和语义哈希一致。
+
+### 读取某个边界之后变更的记录
+
+自 0.31.0 起，等待其他插件[领域记录](/reference/terminology/)的边界系统，可以查询某个种类的记录在某个边界之后有哪些发生了变更，不必在每个边界把它们全部重读一遍。这需要两处设置：
+
+- 上层应用用 `with_record_change_window` 设置 `RunConfiguration::record_change_window`。这个值按边界计数，从 0（默认值，什么都不保留）到 `MAX_RECORD_CHANGE_WINDOW`（4,096），在整个运行期间固定不变。
+- 边界系统在 `BoundarySystemContract::record_change_reads` 中列出记录种类。列出的每个种类还要在 `reads` 中有对应的状态键，否则注册以 `InvalidPluginRegistration` 失败。
+
+此后，运行会为每个被列出的种类保留最近若干个已结算边界提交的变更，边界数就是上面设置的值。没有任何系统列出的种类不产生开销。`SimulationView` 上有两个读取使用这些保留下来的变更：
+
+- `domain_record_changes_of_kind(kind, since, after, limit)` 返回一页 `DomainRecordChangePage`：`since` 之后的边界提交的、属于 `kind` 的每一次变更，先按边界排序，再按变更在边界内的位置排序。每个条目给出边界、记录、这次变更产生的版本，以及变更是 `Created`、`Updated` 还是 `Retired`；删除也读作 `Retired`。被两个边界变更过的记录会出现两次。`limit` 为 1 到 10,000。要接着往下读，就把这一页的 `next` 作为 `after` 传入。最后一页的 `next` 为 `None`，这一页的 `through` 就是下一次读取要用的 `since`。
+- `domain_record_kinds_changed(since)` 返回 `DomainRecordKindsChanged`：`since` 之后有变更的种类，按种类排序。读取方无权用 `domain_record_changes_of_kind` 分页读取的种类不会列出。
+
+规则如下：
+
+- 边界系统只能读取自己列出的种类的变更，所以根据 `domain_record_kinds_changed` 决定重读哪些记录的系统，要把它等待的每个种类都列出来。插件命令或事件系统可以读取任何一个边界系统列出过的种类，前提是它声明了该种类的状态键读取。其他读取都以 `UndeclaredStateRead` 失败。
+- 边界系统只看得到已结算的边界。它自己所在边界的变更，从下一个边界起才列出。
+- `since` 早于运行所保留的边界时，读取以 `RecordChangeWindowExceeded` 失败，不会返回不完整的一页。遇到它，就把整个种类重读一遍：边界系统如果把这个错误原样返回，它所在的边界会失败。`since` 晚于最新的已结算边界时，读取以 `ValueOutOfRange` 失败。
+- 运行保留的这些变更是从已提交的边界派生出来的。封存和证据释放不影响它，派生分支与原运行共享它，快照恢复时会重建它，[接续检查点](/developer/persistence/#接续检查点)（格式 5）会带上它，并在恢复时检查。
+- `record_change_reads` 是插件描述符的一部分。插件的新版本如果在其中增删了种类，就不能再加载旧版本写出的存档（`PluginManifestMismatch`），与契约的其他改动一样。
+- 内存和接续检查点的大小，随设置的边界数与每个边界中这类变更数的乘积增长：每次变更约占 280 字节内存和 164 字节检查点 JSON；设置为 1,024、每个边界有 50 次这类变更时，约为 14 MB 和 8.4 MB。
+- `Canwu` 和 `CompactedCanwu` 上没有这样的读取。上层应用读边界记录，或者读插件提供的视图。
+
+完整契约见[领域记录变更索引提案](https://github.com/PeiyuanQi/canwu/blob/main/docs/proposals/domain-record-change-index.md)。
+
+### 让记录种类清除墓碑
+
+删除领域记录会留下[墓碑](/reference/terminology/)，防止这条记录的 ID 被再次使用。所以，在运行中不断创建又删除记录的种类，每条曾经存在的记录都会留下一个墓碑。自 0.31.0 起，记录 schema 可以声明 `identity_reuse: DomainRecordIdentityReuse::Watermarked`，让这些墓碑不再保留。默认值 `Refused` 的行为与以前相同；只有 `DomainRecordClass::Record` 的种类可以这样声明。
+
+这样声明的种类遵循以下规则：
+
+- **ID 只增不减。** 内核把新 ID 与运行持有的该种类记录的最大 ID 比较，那条记录仍然有效还是已经删除都算在内，比较按 ID 字符串的字节顺序进行。ID 小于或等于这个最大 ID 的创建，以 `DomainRecordIdentityBelowWatermark` 失败。所以 ID 要出自一个只增不减的计数器，写法要让字节顺序与数值顺序一致，例如固定宽度、前面补零（`format!("{n:020}")`）。计数器跳过的 ID，一旦出现了更大的 ID 就会被拒绝。
+- **墓碑在提交时移除。** 边界或经所有者授权的维护操作（见[一条所有权规则](/architecture/model-ownership/#一条所有权规则)）提交记录变更时，内核会移除这次提交删除的该种类的所有记录，只留下该种类最大 ID 的那一条。一旦创建了更大的 ID，原先最大 ID 留下的墓碑也会移除。所以这个种类最多保留一个墓碑。被移除的记录读起来就是不存在，边界记录里仍然有它的 `Deleted` 变更。不需要额外保存任何东西；封存、证据释放、派生分支、恢复和精确重放之后的运行，看到的记录都相同。
+- **创建之前先检查。** `SimulationView::domain_record_watermark(kind)` 返回这个最大 ID，调用它需要声明对该种类的读取。上层应用指定的 ID 要先与它比较，不合格时由插件记录自己的拒绝，因为 ID 小于或等于它的创建会让整个边界失败，与重复创建一样。
+- **声明创建它的系统。** 创建这个种类的边界系统，要把该种类的状态键列入 `BoundarySystemContract::creates`，其中只能列出同时在 `writes` 中的键。没有列出它的系统创建这个种类时，边界以 `UndeclaredStateWrite` 失败。创建它的系统只用一个：边界按写入步骤（maintenance、ordinary、transition、aggregation、perspective、deferred）依次提交记录写入，创建这个种类的系统如果分属其中两步，注册会以 `InvalidPluginRegistration` 失败。即使每个系统都用 `NextBoundary` 写入，分属两个结算阶段的创建也会被拒绝。更新、退役和删除可以来自任何一步中的系统。
+- **插件的标识会改变。** `identity_reuse` 和 `creates` 是插件描述符的一部分，取默认值时都不写出。让某个种类这样声明的插件，应当更换自己的语义哈希。参伍的插件都没有这样声明。
+
+`Canwu` 和 `CompactedCanwu` 上没有读取这个最大 ID 的方法；`domain_records_of_kind` 返回的最后一项带有它。完整契约见[已删除记录的墓碑清理提案](https://github.com/PeiyuanQi/canwu/blob/main/docs/proposals/deleted-record-watermarks.md)。
 
 ## 继续阅读
 

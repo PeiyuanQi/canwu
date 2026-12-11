@@ -116,13 +116,13 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 2. 开启票据。`Open` 携带一份 `DecisionTicketDraft`。准入时，票据 ID 必须非零且未被使用，至少有一个选项且选项 ID 互不相同，指派的控制者已经注册，截止时间不早于准入时间，决策者存在且可用，控制者的权限人物也可用，前序票据（如有）符合接续规则。票据以版本 1、`Open` 状态保存，选项按 ID 排序。
 3. 更新票据。局势变化时排入 `ReplaceOptions`，带上 `expected_version`，替换上下文和选项。版本号加一，为旧版本准备的答复随之作废。`ExtendDeadline` 带 `expected_version` 把开启票据的截止时间推后（只能推后，票据 ID 不变），`Reassign` 把开启的票据改派给另一个已注册的控制者；两者同样让版本号加一，被拒绝的请求记为决策尝试。`Cancel` 带一个原因关闭票据。
 4. 求值。上层应用调用 `prepare_decision`，把策略对象交给引擎。引擎确认票据开启、未过截止时间、决策者和权限人物可用、策略身份与绑定一致，然后调用 `DecisionController::evaluate`。结果为 `Pending` 时不入队任何内容；结果为权威答复时，返回一条 `Resolve` 请求。选中的选项带命令时，调用方必须给出 `CommandRequestId`，引擎用控制者绑定生成嵌套命令。`drive_decision` 把求值和入队合成一步。
-5. 准入。下一个边界的第 1 阶段 `EventIngress` 准入到期的决策输入。引擎依次检查预期修订版本、嵌套命令的请求 ID 是否唯一、引用的实体是否存在、人物是否可用，再交给 `DecisionState::apply` 检查票据版本、票据是否关闭、提交者是否为指派的控制者、策略身份和选项。预期内的失败都记为 `Rejected` 决策尝试，队列接着处理后面的输入。
+5. 准入。下一个边界的第 1 阶段 `EventIngress` 准入到期的决策输入。引擎依次检查预期修订版本、嵌套命令的请求 ID 是否唯一、引用的实体是否存在、人物是否可用，再交给 `DecisionState::apply` 检查票据版本、票据是否关闭、提交者是否为指派的控制者、策略身份和选项。预期内的失败都记为 `Rejected` 决策尝试；请求带嵌套命令时，该命令记为被拒绝的命令尝试，队列接着处理后面的输入。
 6. 写入。`Resolve` 通过后，引擎分配 `DecisionTraceId` 并写入决策轨迹。`Selected` 把票据改为 `Resolved`；`Deferred` 只提升版本。决策尝试记为 `Accepted`。
 7. 执行命令。嵌套命令紧接着走常规命令准入，`CommandContext::decision_controller_id` 带上控制者 ID。命令处理器可以要求这个字段，以确认命令来自一张票据。预期内的命令拒绝记为命令尝试，票据仍是 `Resolved`。
 8. 到期。准入完成后、各阶段运行之前，截止时间早于本边界时间的开启票据变为 `Expired`。
 </Steps>
 
-决策输入带着预期修订版本。入队时它必须等于当前修订版本；如果准入之前修订版本已经变化，例如又有别的边界提交，请求会以 `SimulationRevisionConflict` 记为被拒绝的尝试。同一请求 ID 再次入队时，内容、到期时间和优先级都相同就返回原来的回执，否则返回 `IdempotencyConflict`。声明为只读交互的运行拒绝新的决策输入（`InteractionReadOnly`）。
+决策输入带着预期修订版本。入队时它必须等于当前修订版本；只有到期时间为当前时刻的决策可以填写更后的修订版本，其他情况以 `SimulationRevisionConflict` 拒绝，不入队。准入时修订版本必须完全一致：如果此时不一致，例如又有别的边界提交，请求会以 `SimulationRevisionConflict` 记为被拒绝的尝试；如果不一致发生在本次准入的边界之内，消息会注明本边界内错位（misaligned in this boundary）并指出原因。边界每记录一次命令尝试、每完成一个边界，修订版本都加一。带嵌套命令的决策即使被拒绝也恰好占用一个修订版本，因为它的命令会记为被拒绝的命令尝试。所以，同一时刻到期的第 k 个决策要填写的修订版本，是当前修订版本再为下面每一项各加一：该时刻到期的每个带请求标识的命令（无论何时入队，都先于所有决策准入），以及按优先级和入队顺序排在它前面、带嵌套命令的每个决策，不论是上层应用入队的还是边界生成的（随机决策）。重发被拒绝的决策时，要使用新的决策请求 ID 和新的嵌套命令请求 ID，并在结算请求的 `command_request_id` 中填写这个新的命令请求 ID。同一请求 ID 再次入队时，内容、到期时间和优先级都相同就返回原来的回执，否则返回 `IdempotencyConflict`。声明为只读交互的运行拒绝新的决策输入（`InteractionReadOnly`）。
 
 决策系统本身不注册边界系统，也不发出事件。插件的边界系统在读取中声明 `StateKey::core_decisions()` 后，可以用 `SimulationView::decision_ticket`、`decision_controller` 和 `decision_attempt` 读取决策状态，并用 `decision_tickets_opened`（本边界准入的 `Open` 所创建的票据，即[准入批次](/reference/terminology/)，按准入顺序）、`open_decision_tickets_of`（某个决策者的开启票据）和 `open_decision_tickets_of_controller`（某个控制者的开启票据）列出票据，不必扫描决策历史。只有第 7、10、12、13 阶段接受普通指令（第 4 阶段只接受知识发布），所以提出 `ResolveDecisionRandomly` 的系统必须位于其中之一，仓库示例放在第 12 阶段 `StrategicAggregation`。名字里带“决策”的第 5 阶段 `DecisionAndAcceptedEffectIntake` 不处理决策输入。
 
@@ -190,6 +190,23 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 ### 决策历史归档
 
 已终止的票据、决策尝试，以及所属票据已终止的决策轨迹，可以移入按内容寻址的决策归档；开启的票据始终留在热状态中。归档提交作为维护输入在普通边界准入，因此重放会得到同样的归档转换。`Canwu::decision_history_location` 对一个 `DecisionHistoryKey` 返回 `Hot`、`Archived`、`Unresolved` 或 `Absent`；`Unresolved` 表示需要归档提供方（`DecisionArchiveProvider`）才能确认，不能当作不存在。
+
+自 0.31.0 起，使用 `canwu-api` 的上层应用可以自己完成归档。`Canwu` 和 `CompactedCanwu` 上有同样的三个方法：
+
+- `prepare_decision_archive(keys)` 为已终止的历史构建 blob 和回执，不改变运行。遇到开启的票据、开启票据的决策轨迹、不在热状态或已经归档的键、重复的键、空批次，或者键数超过 `MAX_DECISION_ARCHIVE_BATCH_ENTRIES`，它以 `InvalidDecision` 失败。
+- `commit_decision_archive(prepared, provider)` 把准备好的归档与当前状态核对，也与归档提供方读回的 blob 核对，然后把它作为立即到期的维护输入排入队列。调用之前要先用 `DecisionArchiveStore` 存好每个 blob：归档提供方读不回某个 blob 或读回的内容被改动过，或者决策历史在准备之后发生了变化，调用都以 `InvalidDecision` 失败，什么都不入队。
+- `load_decision_history(key, provider)` 在记录还处于热状态时直接返回它，归档之后返回归档中的记录，并与已提交的回执核对，所以归档前后都用这一个调用。运行从未持有过的键返回 `None`，`decision_history_location` 对这样的键返回 `Absent`。
+
+排入队列的归档提交由下一个边界处理，结果记在 `BoundaryRecord::maintenance_changes` 中。`Applied` 表示这些记录已离开热状态。`RejectedStale` 表示决策历史在准备之后发生了变化，记录仍留在热状态中；它是一条记录在案的拒绝，不会让边界失败。在同一个边界里，有三种情况会让归档提交得到 `RejectedStale`：在它之前准入了决策，[席位改绑](/reference/terminology/)取消了开启的票据，或者在它之前已经应用了另一个归档提交。因此：
+
+- 一个边界只应用一个归档提交。积压超过 4,096 个键时，每个批次要用一个边界。
+- 在当前时刻没有到期的决策输入和席位改绑时提交。得到 `RejectedStale` 后，重新准备，再提交一次。
+- 运行不保存已终止的票据、决策尝试和决策轨迹的清单。可以归档哪些 ID，由上层应用自己记录。
+- 如果之后的票据可能把某张票据写作 `parent_ticket`，就不要归档这张票据：以已归档票据为 `parent_ticket` 的 `Open` 会记为被拒绝的尝试（`TicketNotFound`）。
+- 还在队列中的归档提交，经过封存、证据释放、接续检查点、检查点日志、精确重放或 `fork()` 之后仍在队列中，并且在每一种情况下都同样应用。
+- 从分页检查点恢复的运行，以及由它派生分支、或经接续检查点和快照延续下来的运行，有些键要靠能提供决策桶页（`load_decision_archive_bucket_page`）的归档提供方才能回答，直到运行再次向同一个决策桶页归档为止。blob 缺失或被改动过，或者归档提供方给不出需要的决策桶页，都是错误，不会返回 `None`。
+
+这三个方法不改变任何格式编号，也不改变语义哈希。完整契约见[决策归档 API 提案](https://github.com/PeiyuanQi/canwu/blob/main/docs/proposals/decision-archive-api.md)。
 
 ## 上层应用需要提供什么
 

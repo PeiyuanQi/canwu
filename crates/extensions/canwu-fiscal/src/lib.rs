@@ -38,10 +38,12 @@ pub use plugin::{
     FISCAL_ACTION_SETTLED_EVENT, FISCAL_ARCHIVE_COMMIT_INGRESS, FISCAL_ARCHIVE_MAINTENANCE_EVENT,
     FISCAL_ARCHIVE_RETENTION_INGRESS, FISCAL_EXECUTION_RECEIPTS_INGRESS,
     FISCAL_HISTORICAL_CONTEXT_INGRESS, FISCAL_INGRESS_REJECTED_EVENT, FISCAL_REPORT_DRAIN_INGRESS,
-    FiscalArchiveIngressReceiptV1, FiscalPlugin, PLUGIN_NAME, enqueue_execution_receipts,
-    enqueue_fiscal_archive, finalize_fiscal_archive_retention, fiscal_action_command,
-    fiscal_action_set_command, fiscal_action_target, fiscal_historical_context_ingress,
+    FiscalArchiveIngressReceiptV1, FiscalPlugin, PLUGIN_NAME, check_fiscal_archive_restore,
+    enqueue_execution_receipts, enqueue_fiscal_archive, finalize_fiscal_archive_retention,
+    fiscal_action_command, fiscal_action_set_command, fiscal_action_target,
+    fiscal_archive_floor_key, fiscal_archive_sweep_floor, fiscal_historical_context_ingress,
     fiscal_recent_outcome, fiscal_target_revision, prepare_fiscal_archive,
+    prepare_fiscal_archive_horizon,
 };
 pub use projection::{load_fiscal_catalog, load_fiscal_state};
 pub use records::{

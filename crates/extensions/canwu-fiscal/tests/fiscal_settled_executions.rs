@@ -13,11 +13,11 @@
 
 mod support;
 
+use canwu_api::{ArchivedRecordV1, DomainRecordVersionRef, ResourceId, SimDuration, SimTime};
 use canwu_api::{
     BoundaryRequest, Canwu, CompactedCanwu, DomainRecord, EntityRef, EvidenceRef,
     PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD, PayloadRequiredEvidenceContinuationV1, PersonId,
 };
-use canwu_api::{DomainRecordVersionRef, ResourceId, SimDuration, SimTime};
 use canwu_fiscal::{
     FISCAL_RECEIPT_CYCLE_CLOSED, FISCAL_RECEIPT_EVIDENCE_REUSED, FISCAL_RECEIPT_ID_CONFLICT,
     FISCAL_RECEIPT_OPERATION_REUSED, FISCAL_RECEIPT_QUANTITY_EXCEEDED, FISCAL_SETTLED_BUCKETS,
@@ -468,7 +468,7 @@ fn a_moved_out_citation_survives_seal_restore_and_archive() {
     let ledger = state.ledger(&scope).expect("the ledger");
     assert_eq!(ledger.books.keys().collect::<Vec<_>>(), ["2027"]);
     assert_eq!(ledger.watermark.as_deref(), Some(CYCLE));
-    let Some(FiscalArchivedRecordV1::Book(archived)) = archived_fiscal_record(
+    let ArchivedRecordV1::Found(FiscalArchivedRecordV1::Book(archived)) = archived_fiscal_record(
         &state,
         &unsealed_store,
         &FiscalArchiveKeyV1::Book {
@@ -728,7 +728,7 @@ fn settled_requests_read_the_same_totals_reports_and_close() {
     let store = MemoryArchiveStore::default();
     archive(&mut settled, &store, 64);
     let state = fiscal_state(&settled);
-    let Some(FiscalArchivedRecordV1::Book(archived)) = archived_fiscal_record(
+    let ArchivedRecordV1::Found(FiscalArchivedRecordV1::Book(archived)) = archived_fiscal_record(
         &state,
         &store,
         &FiscalArchiveKeyV1::Book {

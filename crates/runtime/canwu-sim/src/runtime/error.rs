@@ -13,6 +13,10 @@ use std::fmt::{Display, Formatter};
 pub enum ErrorCode {
     ActorNotFound,
     ArchiveNotReady,
+    /// A restore or audit of a plugin archive met an object that an archive
+    /// horizon (G-138) let a sweep delete: the save predates the store's
+    /// horizon, and only the latest save lineage restores after a sweep.
+    ArchiveBehindHorizon,
     ArmyNotFound,
     DestinationNotFound,
     DuplicateBoundaryWriter,
@@ -28,6 +32,13 @@ pub enum ErrorCode {
     DomainRecordNotFound,
     DomainRecordReferenced,
     DomainRecordVersionConflict,
+    /// A create named an ID at or below the watermark of a kind that mints
+    /// its identities in order (`DomainRecordIdentityReuse::Watermarked`):
+    /// the identity is used, or was skipped, and can never be created. The
+    /// plugin that mints from a host's input checks
+    /// `SimulationView::domain_record_watermark` first and records its own
+    /// rejection, as it checks for an existing record.
+    DomainRecordIdentityBelowWatermark,
     InvalidAuthority,
     InvalidArchive,
     InvalidBoundary,
@@ -57,6 +68,12 @@ pub enum ErrorCode {
     /// run. A host that needs the outcome reads it from the receipt it was
     /// given; a new request needs a new ID.
     RequestOutcomeRetired,
+    /// A read of domain-record changes since a boundary that the run's
+    /// record change window (`RunConfiguration::record_change_window`) no
+    /// longer covers: changes after it may have left the index, so the read
+    /// answers nothing rather than a partial page. A reader that falls this
+    /// far behind re-reads the records it waits on.
+    RecordChangeWindowExceeded,
     InteractionReadOnly,
     InvalidPayload,
     InvalidPluginRegistration,
@@ -168,6 +185,7 @@ const fn error_code_name(code: &ErrorCode) -> &'static str {
     match code {
         ErrorCode::ActorNotFound => "actor_not_found",
         ErrorCode::ArchiveNotReady => "archive_not_ready",
+        ErrorCode::ArchiveBehindHorizon => "archive_behind_horizon",
         ErrorCode::ArmyNotFound => "army_not_found",
         ErrorCode::DestinationNotFound => "destination_not_found",
         ErrorCode::DuplicateBoundaryWriter => "duplicate_boundary_writer",
@@ -182,6 +200,7 @@ const fn error_code_name(code: &ErrorCode) -> &'static str {
         ErrorCode::EntityNotFound => "entity_not_found",
         ErrorCode::DomainRecordNotFound => "domain_record_not_found",
         ErrorCode::DomainRecordReferenced => "domain_record_referenced",
+        ErrorCode::DomainRecordIdentityBelowWatermark => "domain_record_identity_below_watermark",
         ErrorCode::DomainRecordVersionConflict => "domain_record_version_conflict",
         ErrorCode::InvalidAuthority => "invalid_authority",
         ErrorCode::InvalidArchive => "invalid_archive",
@@ -204,6 +223,7 @@ const fn error_code_name(code: &ErrorCode) -> &'static str {
         ErrorCode::RandomOperationConflict => "random_operation_conflict",
         ErrorCode::IdempotencyConflict => "idempotency_conflict",
         ErrorCode::RequestOutcomeRetired => "request_outcome_retired",
+        ErrorCode::RecordChangeWindowExceeded => "record_change_window_exceeded",
         ErrorCode::InteractionReadOnly => "interaction_read_only",
         ErrorCode::InvalidPayload => "invalid_payload",
         ErrorCode::InvalidPluginRegistration => "invalid_plugin_registration",

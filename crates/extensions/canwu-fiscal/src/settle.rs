@@ -19,22 +19,24 @@ use crate::model::{
     FISCAL_RECEIPT_EVIDENCE_KIND_UNAPPROVED, FISCAL_RECEIPT_EVIDENCE_NOT_CURRENT,
     FISCAL_RECEIPT_EVIDENCE_REUSED, FISCAL_RECEIPT_ID_CONFLICT, FISCAL_RECEIPT_OPERATION_REUSED,
     FISCAL_RECEIPT_QUANTITY_EXCEEDED, FISCAL_RECEIPT_REQUEST_UNKNOWN, FISCAL_RECORD_ACTION_LIMIT,
-    FISCAL_RECORD_BUDGET_EXHAUSTED, FISCAL_RECORD_RING_RESERVE_BYTES, FiscalAction,
-    FiscalActionDisposition, FiscalActionIssuer, FiscalActionRequest, FiscalActionTarget,
-    FiscalAdoptionStage, FiscalAdoptionState, FiscalAppointmentDecision, FiscalAssessment,
-    FiscalAuditFinding, FiscalBookStatus, FiscalCycleBook, FiscalCycleTotal,
-    FiscalExecutionEvidence, FiscalExecutionReceipt, FiscalExecutionReceiptPacket,
-    FiscalExecutionRequest, FiscalExternalOperationRef, FiscalHistoricalContext,
-    FiscalHistoricalContextPacket, FiscalIssuerRole, FiscalObserverBinding, FiscalOffice,
-    FiscalOfficeCycle, FiscalPartitionKey, FiscalRebinding, FiscalReceiptDisposition,
-    FiscalRemission, FiscalReportQueueEntry, FiscalScopeLedger, FiscalSettledExecution,
-    FiscalState, MAX_FISCAL_ACTIONS_PER_BOUNDARY, MAX_FISCAL_ACTIONS_PER_RECORD_PER_BOUNDARY,
-    MAX_FISCAL_EVIDENCE_PARTS, MAX_FISCAL_EVIDENCE_PER_RECORD,
-    MAX_FISCAL_EXECUTION_RECEIPTS_PER_BOOK, MAX_FISCAL_HOT_BOOKS_PER_LEDGER,
-    MAX_FISCAL_HOT_CYCLES_PER_OFFICE, MAX_FISCAL_LEDGER_RECORD_BYTES,
-    MAX_FISCAL_LEDGER_WRITES_PER_BOUNDARY, MAX_FISCAL_PARTITION_KEYS, MAX_FISCAL_RECORD_BYTES,
-    add_adoption_counts, invalid, validate_identifier, validate_jurisdiction, validate_ledger,
-    validate_observer, validate_office, validate_settled_bucket,
+    FISCAL_RECORD_BUDGET_EXHAUSTED, FISCAL_RECORD_RING_RESERVE_BYTES, FISCAL_SCOPE_ALREADY_BOUND,
+    FISCAL_SCOPE_BINDINGS_EXHAUSTED, FiscalAction, FiscalActionDisposition, FiscalActionIssuer,
+    FiscalActionRequest, FiscalActionTarget, FiscalAdoptionStage, FiscalAdoptionState,
+    FiscalAppointmentDecision, FiscalAssessment, FiscalAuditFinding, FiscalBookStatus,
+    FiscalCycleBook, FiscalCycleTotal, FiscalExecutionEvidence, FiscalExecutionReceipt,
+    FiscalExecutionReceiptPacket, FiscalExecutionRequest, FiscalExternalOperationRef,
+    FiscalHistoricalContext, FiscalHistoricalContextPacket, FiscalIssuerRole, FiscalJurisdiction,
+    FiscalObserverBinding, FiscalOffice, FiscalOfficeCycle, FiscalPartitionKey, FiscalRebinding,
+    FiscalReceiptDisposition, FiscalRemission, FiscalReportQueueEntry, FiscalScopeBinding,
+    FiscalScopeLedger, FiscalSettledExecution, FiscalState, MAX_FISCAL_ACTIONS_PER_BOUNDARY,
+    MAX_FISCAL_ACTIONS_PER_RECORD_PER_BOUNDARY, MAX_FISCAL_EVIDENCE_PARTS,
+    MAX_FISCAL_EVIDENCE_PER_RECORD, MAX_FISCAL_EXECUTION_RECEIPTS_PER_BOOK,
+    MAX_FISCAL_HOT_BOOKS_PER_LEDGER, MAX_FISCAL_HOT_CYCLES_PER_OFFICE,
+    MAX_FISCAL_LEDGER_RECORD_BYTES, MAX_FISCAL_LEDGER_WRITES_PER_BOUNDARY,
+    MAX_FISCAL_PARTITION_KEYS, MAX_FISCAL_RECORD_BYTES, MAX_FISCAL_SCOPE_BINDINGS,
+    add_adoption_counts, fiscal_office_key, invalid, relayout_observer_rows, validate_identifier,
+    validate_jurisdiction, validate_ledger, validate_observer, validate_office,
+    validate_settled_bucket,
 };
 use crate::plugin::{
     FISCAL_ACTION_SETTLED_EVENT, FISCAL_ARCHIVE_COMMIT_INGRESS, FISCAL_ARCHIVE_MAINTENANCE_EVENT,
@@ -43,7 +45,8 @@ use crate::plugin::{
     require_current_basis, stale,
 };
 use crate::records::{
-    FiscalIndexOwner, fiscal_root_reference, settled_bucket_ids, settled_bucket_of,
+    FiscalIndexOwner, fiscal_root_reference, report_queue_page, settled_bucket_ids,
+    settled_bucket_of,
 };
 use crate::working::{Touch, Working};
 use canwu_api::{
@@ -447,12 +450,14 @@ impl Settlement<'_, '_> {
         }
         let request = entry.request(&batch.authority_binding_id);
         let entry_revision = self.working.entry_revisions.get(target).copied();
-        let verdict = if Some(entry.expected_revision) == entry_revision {
+        let verdict = if Some(entry.expected_revision) != entry_revision {
+            Err(stale(STALE_ACTION))
+        } else if let Some(refusal) = self.install_past_ledger_limit(&request.action)? {
+            Err(refusal)
+        } else {
             self.load_for(&request, &entry.issuer, target)?;
             settlement_authority(self.view, &self.working.state, &request, &entry.issuer)
                 .and_then(|()| self.apply(&request, entry))
-        } else {
-            Err(stale(STALE_ACTION))
         };
         let disposition = if verdict.is_ok() {
             FiscalActionDisposition::Applied
@@ -491,6 +496,37 @@ impl Settlement<'_, '_> {
             affected,
         });
         Ok(())
+    }
+
+    /// The refusal of an install that would write more ledgers than the
+    /// boundary has left, found from its office's index before any ledger of
+    /// the office is loaded: the new ledger and each of the office's scopes
+    /// after its ID that the boundary has not written yet. It refuses only
+    /// what [`Self::apply`]'s own count would refuse. `None` for every other
+    /// action, and for an ID already bound, which is refused as such.
+    fn install_past_ledger_limit(
+        &mut self,
+        action: &FiscalAction,
+    ) -> Result<Option<CanwuError>, CanwuError> {
+        let FiscalAction::InstallScope { binding } = action else {
+            return Ok(None);
+        };
+        if self.working.ensure_ledger(&binding.id)? {
+            return Ok(None);
+        }
+        let office = FiscalIndexOwner::Office(fiscal_office_key(&binding.institution));
+        let writes = 1 + self
+            .working
+            .index_scopes(&office)?
+            .iter()
+            .filter(|scope| {
+                scope.as_str() > binding.id.as_str() && !self.written_ledgers.contains(*scope)
+            })
+            .count();
+        Ok(
+            (self.written_ledgers.len() + writes > MAX_FISCAL_LEDGER_WRITES_PER_BOUNDARY)
+                .then(|| CanwuError::new(ErrorCode::ValueOutOfRange, FISCAL_BOUNDARY_ACTION_LIMIT)),
+        )
     }
 
     /// Loads every record an action reads besides its target: the office of
@@ -607,6 +643,54 @@ impl Settlement<'_, '_> {
             } => {
                 working.ensure_observer(observer_binding_id)?;
             }
+            // An ID already bound loads its ledger, and the install is
+            // rejected; otherwise what the new scope moves: the office's
+            // scopes ranked after it, the observers of the office and the
+            // offices they see after it, the region's jurisdiction, and both
+            // indexes the scope joins.
+            FiscalAction::InstallScope { binding } => {
+                if !working.ensure_ledger(&binding.id)? {
+                    let office = fiscal_office_key(&binding.institution);
+                    if working.ensure_office_key(&office)? {
+                        for scope in
+                            working.index_scopes(&FiscalIndexOwner::Office(office.clone()))?
+                        {
+                            if scope.as_str() > binding.id.as_str() {
+                                working.ensure_ledger(&scope)?;
+                            }
+                        }
+                        let observers: Vec<String> = working.state.offices[&office]
+                            .observers
+                            .keys()
+                            .cloned()
+                            .collect();
+                        for observer in observers {
+                            if !working.ensure_observer(&observer)? {
+                                continue;
+                            }
+                            // The queue page the relayout's owed work joins,
+                            // read here so that taking the install back
+                            // (`absorb`) reads nothing that could fail. A page
+                            // read and left unchanged is not written.
+                            working.queue_page(&report_queue_page(&observer))?;
+                            let after: Vec<String> = working.state.observers[&observer]
+                                .rows
+                                .iter()
+                                .skip_while(|rows| rows.office != office)
+                                .skip(1)
+                                .map(|rows| rows.office.clone())
+                                .collect();
+                            for key in after {
+                                working.ensure_office_key(&key)?;
+                            }
+                        }
+                    }
+                    working.ensure_jurisdiction(&binding.jurisdiction_id)?;
+                    working.index_scopes(&FiscalIndexOwner::Jurisdiction(
+                        binding.jurisdiction_id.clone(),
+                    ))?;
+                }
+            }
         }
         // An execution request's ID must be free in the settled bucket it
         // names, and an audit whose target left its book finds it in the
@@ -719,6 +803,7 @@ impl Settlement<'_, '_> {
                 // Every office the action loaded may be one it changes.
                 touch.offices.extend(state.offices.keys().cloned());
             }
+            FiscalAction::InstallScope { binding } => touch_install(state, binding, &mut touch),
         }
         // The settled buckets an action reads: copied so that its copy
         // holds them, and never changed by it.
@@ -790,7 +875,10 @@ impl Settlement<'_, '_> {
         // what an issuer of an action on the scope decided against changed.
         let mut adoption_changes = Vec::new();
         for (scope, ledger) in &copy.ledgers {
-            let previous = &before.ledgers[scope];
+            // A ledger an install made has no adoptions yet.
+            let Some(previous) = before.ledgers.get(scope) else {
+                continue;
+            };
             if previous.adoptions != ledger.adoptions {
                 adoption_changes.push(scope.clone());
             }
@@ -857,6 +945,23 @@ impl Settlement<'_, '_> {
                 FISCAL_BOUNDARY_ACTION_LIMIT,
             ));
         }
+        // An installed scope joins its office's index at its rank and its
+        // region's index in ID order, as the pages of an authored state. The
+        // pages are planned here, where a failure still leaves everything as
+        // it was, and stored once the copy is taken back.
+        let index_plans = match &request.action {
+            FiscalAction::InstallScope { binding } => vec![
+                self.working.plan_index_scope(
+                    &FiscalIndexOwner::Office(fiscal_office_key(&binding.institution)),
+                    &binding.id,
+                )?,
+                self.working.plan_index_scope(
+                    &FiscalIndexOwner::Jurisdiction(binding.jurisdiction_id.clone()),
+                    &binding.id,
+                )?,
+            ],
+            _ => Vec::new(),
+        };
         self.overwrites.adoptions.extend(overwrites.adoptions);
         self.overwrites
             .authority_bindings
@@ -869,6 +974,9 @@ impl Settlement<'_, '_> {
             .extend(overwrites.observer_bindings);
         self.written_ledgers.extend(written);
         self.working.absorb(&touch, copy)?;
+        for plan in index_plans {
+            self.working.store_index_plan(plan);
+        }
         for key in &touch.offices {
             self.office_base_bytes.get_mut().remove(key);
         }
@@ -1329,7 +1437,9 @@ fn changed_overwrites(
 ) -> BoundaryOverwrites {
     let mut changes = BoundaryOverwrites::default();
     for (scope, ledger) in &copy.ledgers {
-        let previous = &state.ledgers[scope];
+        let Some(previous) = state.ledgers.get(scope) else {
+            continue;
+        };
         changes.adoptions.extend(
             changed_keys(&previous.adoptions, &ledger.adoptions)
                 .into_iter()
@@ -2413,6 +2523,185 @@ pub(crate) fn apply_action(
                 },
             );
         }
+        FiscalAction::InstallScope { binding } => install_scope(state, binding, issuer, at)?,
+    }
+    Ok(())
+}
+
+/// What an install changes: the ledger of its ID (an ID already bound, for
+/// the refusal), the office's ledgers ranked after it, its region's
+/// jurisdiction, the office, its observers, and the offices each of them
+/// sees after it.
+fn touch_install(state: &FiscalState, binding: &FiscalScopeBinding, touch: &mut Touch) {
+    let office = fiscal_office_key(&binding.institution);
+    touch.ledgers.insert(binding.id.clone());
+    touch.ledgers.extend(
+        state
+            .ledgers
+            .values()
+            .filter(|ledger| ledger.office == office && ledger.scope.id > binding.id)
+            .map(|ledger| ledger.scope.id.clone()),
+    );
+    touch.jurisdictions.insert(binding.jurisdiction_id.clone());
+    if let Some(held) = state.offices.get(&office) {
+        for observer in held.observers.keys() {
+            touch.observers.insert(observer.clone());
+            if let Some(observer) = state.observers.get(observer) {
+                touch.offices.extend(
+                    observer
+                        .rows
+                        .iter()
+                        .skip_while(|rows| rows.office != office)
+                        .skip(1)
+                        .map(|rows| rows.office.clone()),
+                );
+            }
+        }
+    }
+    touch.offices.insert(office);
+}
+
+/// Installs a scope binding with an empty ledger, as an authored state
+/// derives it: the office's scopes after it in ID order, which `state` holds,
+/// move down one rank, and the office, the region's jurisdiction (made when
+/// the region has none), the root, and the rows of every observer of the
+/// office count it. An observer whose rows moved is owed every part of the
+/// cycles its report shows, which the report system publishes where a
+/// part's rows changed. The index pages are the caller's.
+fn install_scope(
+    state: &mut FiscalState,
+    binding: &FiscalScopeBinding,
+    issuer: &FiscalActionIssuer,
+    at: SimTime,
+) -> Result<(), CanwuError> {
+    if state.ledgers.contains_key(&binding.id) {
+        return Err(CanwuError::new(
+            ErrorCode::IdempotencyConflict,
+            FISCAL_SCOPE_ALREADY_BOUND,
+        ));
+    }
+    if state
+        .authority_binding(&issuer.binding_id)
+        .is_none_or(|held| held.institution != binding.institution)
+    {
+        return Err(invalid_authority(
+            "a fiscal scope is installed only under an authority binding of its own institution",
+        ));
+    }
+    if usize::try_from(state.root.scope_count)
+        .map_or(true, |count| count >= MAX_FISCAL_SCOPE_BINDINGS)
+    {
+        return Err(CanwuError::new(
+            ErrorCode::ValueOutOfRange,
+            FISCAL_SCOPE_BINDINGS_EXHAUSTED,
+        ));
+    }
+    let overflow = || invalid("fiscal scope count overflowed");
+    let key = fiscal_office_key(&binding.institution);
+    let mut after = 0_u32;
+    for ledger in state
+        .ledgers
+        .values_mut()
+        .filter(|ledger| ledger.office == key && ledger.scope.id > binding.id)
+    {
+        ledger.rank = ledger.rank.checked_add(1).ok_or_else(overflow)?;
+        after = after.checked_add(1).ok_or_else(overflow)?;
+    }
+    let office = state
+        .offices
+        .get_mut(&key)
+        .ok_or_else(|| invalid("the office of an installed fiscal scope is unavailable"))?;
+    let rank = office
+        .scope_count
+        .checked_sub(after)
+        .ok_or_else(|| invalid("a fiscal office counts fewer scopes than its index lists"))?;
+    office.scope_count = office.scope_count.checked_add(1).ok_or_else(overflow)?;
+    office.mechanisms.insert(binding.mechanism);
+    let (scopes, mechanisms) = (office.scope_count, office.mechanisms.clone());
+    let observers: Vec<String> = office.observers.keys().cloned().collect();
+    let mut ledger = FiscalScopeLedger::new(binding.clone());
+    ledger.rank = rank;
+    state.ledgers.insert(binding.id.clone(), ledger);
+    let jurisdiction = state
+        .jurisdictions
+        .entry(binding.jurisdiction_id.clone())
+        .or_insert_with(|| FiscalJurisdiction::new(binding.jurisdiction_id.clone()));
+    jurisdiction.scope_count = jurisdiction
+        .scope_count
+        .checked_add(1)
+        .ok_or_else(overflow)?;
+    let count = jurisdiction
+        .mechanisms
+        .entry(binding.mechanism)
+        .or_default();
+    *count = count.checked_add(1).ok_or_else(overflow)?;
+    for observer_id in observers {
+        relayout_observer(state, observer_id, &key, scopes, &mechanisms, at)?;
+    }
+    state.root.scope_count = state.root.scope_count.checked_add(1).ok_or_else(overflow)?;
+    Ok(())
+}
+
+/// Lays the rows of one observer of an office out again after an install
+/// gave the office `scopes` scopes of `mechanisms`: the first row each
+/// office keeps for the observer follows, and an active observer whose rows
+/// moved is owed every part of the cycles its report shows.
+fn relayout_observer(
+    state: &mut FiscalState,
+    observer_id: String,
+    office_key: &str,
+    scopes: u32,
+    mechanisms: &BTreeSet<crate::model::FiscalMechanism>,
+    at: SimTime,
+) -> Result<(), CanwuError> {
+    let observer = state
+        .observers
+        .get_mut(&observer_id)
+        .ok_or_else(|| invalid("an observer of the installed scope's office is unavailable"))?;
+    let before = observer.rows.clone();
+    let granularity = observer.binding.granularity;
+    if !relayout_observer_rows(
+        &mut observer.rows,
+        granularity,
+        office_key,
+        scopes,
+        mechanisms,
+    ) {
+        return Ok(());
+    }
+    let moved: Vec<(String, u32)> = before
+        .iter()
+        .zip(&observer.rows)
+        .filter(|(old, new)| old.first_row != new.first_row)
+        .map(|(_, new)| (new.office.clone(), new.first_row))
+        .collect();
+    let owed: BTreeMap<String, BTreeSet<u32>> = if observer.binding.is_active() {
+        observer
+            .report
+            .cycles
+            .keys()
+            .map(|cycle| (cycle.clone(), BTreeSet::new()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    for (office, first_row) in moved {
+        state
+            .offices
+            .get_mut(&office)
+            .and_then(|office| office.observers.get_mut(&observer_id))
+            .ok_or_else(|| invalid("an office an observer sees is unavailable"))?
+            .first_row = first_row;
+    }
+    if !owed.is_empty() {
+        state.report_queue.insert(
+            observer_id,
+            FiscalReportQueueEntry {
+                due_at: at,
+                cycles: owed,
+                ..FiscalReportQueueEntry::default()
+            },
+        );
     }
     Ok(())
 }

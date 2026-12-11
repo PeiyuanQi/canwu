@@ -31,6 +31,18 @@ pub const RESOURCE_ARCHIVE_COMMIT_INGRESS: &str = "resource_archive_commit_v1";
 pub const RESOURCE_ARCHIVE_RETENTION_ACK_INGRESS: &str = "resource_archive_retention_ack_v1";
 pub const RESOURCE_COMPLETION_EXPIRY_TICK_INGRESS: &str = "resource_completion_expiry_tick_v1";
 pub const RESOURCE_REPORT_WAKE_INGRESS: &str = "resource_report_wake_v1";
+/// Wakes the resource lifecycle at a demand's expiry instant, so that a
+/// boundary at that instant settles the expiry even when nothing else is
+/// admitted. The lifecycle sweeps the demands whose `expires_at` has passed
+/// in every boundary it runs, before and after the operations of the
+/// boundary, and keeps one of these packets pending at the earliest expiry
+/// instant after the boundary, withdrawing the ones a settlement superseded,
+/// and one more at the same instant when a sweep's budget ran out. A demand
+/// left due for want of room gets no wake: the boundary of the resource
+/// write that frees room sweeps it. The packet settles nothing itself. For
+/// the demands of the opening scenario a host application queues the first
+/// one with [`enqueue_resource_demand_expiry_wake`].
+pub const RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS: &str = "resource_demand_expiry_wake_v1";
 /// Internal packet the resource plugin queues to itself for work another
 /// plugin scheduled (a production output batch, or a completion step not
 /// bound to its boundary time, such as an external participant's completion)
@@ -58,18 +70,38 @@ pub const RESOURCE_ACCOUNT_CAPACITY_INGRESS: &str = "resource_account_capacity_v
 /// another plugin's boundary system schedules on it settles nothing.
 pub const RESOURCE_RUN_BUDGET_REVISION_INGRESS: &str = "resource_run_budget_revision_v1";
 pub const RESOURCE_REPORT_KNOWLEDGE: &str = "resource_report";
-/// BLAKE3, lowercase hex, of `canwu-resource plugin semantic hash 0.28.0:
-/// ended external completion participants retire to the archive, steps of
-/// participants the live root holds never wait and their records wait in an
-/// archive queue while the candidate room is full, participants reserve no room, new
-/// participants wait at the participant and outcome bounds, a local expiry
-/// skipped for room leaves external expiries running, an expiring lease's
-/// other external grants expire with it` (one line, one space after each
-/// comma and colon). 0.26.0 hashed
+/// BLAKE3, lowercase hex, of `canwu-resource plugin semantic hash 0.31.0: a
+/// demand expires at its instant without an allocation pass, the lifecycle
+/// sweeps expired demands before and after the operations of each boundary it
+/// runs in, chooses and sizes the due demands from the live root first and
+/// expires those that fit the free room in expiry order, passing over the rest,
+/// walking past the budget only to find a demand it can expire now, copies the
+/// root once after every attach, schedules no timed retry for want of room,
+/// emits a demand expiry deferral event in each boundary that leaves demands
+/// due, and keeps one wake at the earliest expiry instant after the boundary,
+/// withdrawing superseded wakes, batch completion leases bind several
+/// operations of one holder in one single-step lease, each member settles under
+/// its own key and names exactly its own targets against the records as earlier
+/// members left them, a batch lease reserves at most the terminal records its
+/// members and its release write, by kind with the closure reservations and
+/// intermediate links they declare, up to 64, and once a member settles only
+/// what its unsettled members and its release may still write, the lease's
+/// locks follow those records while a member waits, a refused member is
+/// refused alone, a demand closure or transfer link past what its member
+/// reserved is refused alone, a release frees at once the targets only
+/// released members name` (one line, one space after each comma and colon).
+/// 0.28.0 hashed
+/// `canwu-resource plugin semantic hash 0.28.0: ended external completion
+/// participants retire to the archive, steps of participants the live root
+/// holds never wait and their records wait in an archive queue while the
+/// candidate room is full, participants reserve no room, new participants
+/// wait at the participant and outcome bounds, a local expiry skipped for
+/// room leaves external expiries running, an expiring lease's other external
+/// grants expire with it`. 0.26.0 hashed
 /// `canwu-resource plugin semantic hash 0.26.0: run budget partitions in live
 /// buckets, host run budget revision`.
 pub const RESOURCE_SEMANTIC_HASH: &str =
-    "b80ec39c40ed150550605ba7f48c66bcc33f60d0af9d4c7068b926dabd178dee";
+    "d4e29955e8b7dc765986c0fbf8f020d562f2d7a3f1c197f2827a6b1cb9d89b9b";
 
 const RESOURCE_REPORT_SCHEMA_HASH: &str =
     "2e271b9ea79404e662ba51360ce8061421ae896c1e70b09e99feb8d0de01a007";
@@ -985,6 +1017,12 @@ impl SimulationPlugin for ResourcePlugin {
             class: IngressClass::ScheduledSystem,
             payload_schema: PayloadSchema::Any,
         })?;
+        registrar.register_ingress(PluginIngressDescriptor {
+            name: RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS.to_owned(),
+            description: "Wake the demand expiry sweep at an otherwise quiet boundary".to_owned(),
+            class: IngressClass::ScheduledSystem,
+            payload_schema: PayloadSchema::Any,
+        })?;
 
         let mut lifecycle = BoundarySystemContract::new(
             "settle-resource-lifecycle-v1",
@@ -1023,10 +1061,15 @@ impl SimulationPlugin for ResourcePlugin {
                 target_plugin: PLUGIN_NAME.to_owned(),
                 packet_type: RESOURCE_DEFERRED_INGRESS.to_owned(),
             },
+            PluginIngressTarget {
+                target_plugin: PLUGIN_NAME.to_owned(),
+                packet_type: RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS.to_owned(),
+            },
         ];
         lifecycle.emits = vec![
             "canwu.resource.operation_settled.v1".to_owned(),
             crate::RESOURCE_INGRESS_SKIPPED_EVENT.to_owned(),
+            crate::RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT.to_owned(),
         ];
         lifecycle.visibility = StateVisibility::SameBoundary;
         registrar.register_boundary_system(lifecycle, settle_resource_lifecycle)?;
@@ -1688,21 +1731,33 @@ enum DeferredPacket<'a> {
 /// retention acknowledgement, an invalid root after settlement, and
 /// arithmetic overflow.
 ///
-/// A boundary that admits no resource packet reads nothing of the root. One
-/// that does reads the live root and the hot terminal records its packets
-/// name ([`crate::ResourceRootWork::attach_named`]), and writes the live root
-/// and the buckets whose records changed.
+/// Every boundary it runs in also expires the demands whose `expires_at` has
+/// passed by the boundary's time, before the boundary's operations and again
+/// after them ([`sweep_expired_demands`]), and keeps its wakes at the
+/// instants the root needs ([`wake_demand_expiry`],
+/// [`RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS`]). An operation at a demand's
+/// instant or later, on the demand or its legs, therefore finds it
+/// `Expired` once the sweep has room for its closure.
+///
+/// A boundary that admits no resource packet other than a wake, and in which
+/// no demand is due to expire, reads only the expiry index of the live
+/// root's encoded value ([`demand_expiry_due`]) and writes nothing. One that
+/// does reads the live root and the hot terminal records its packets name
+/// ([`crate::ResourceRootWork::attach_named`]), and writes the live root and
+/// the buckets whose records changed.
 fn settle_resource_lifecycle(
     view: &SimulationView<'_>,
     context: &BoundaryContext,
 ) -> Result<BoundaryProposal, CanwuError> {
     let admitted = resource_packets_maintenance_first(view, &context.admitted_ingress)?;
-    if admitted.is_empty() {
-        return Ok(BoundaryProposal::default());
-    }
     let Some(live) = view.typed_domain_record(&resource_runtime_reference())? else {
         return Ok(BoundaryProposal::default());
     };
+    if !lifecycle_work_admitted(view, &admitted)?
+        && !demand_expiry_due(&live.payload, context.at.as_minutes())
+    {
+        return Ok(BoundaryProposal::default());
+    }
     let mut work = crate::ResourceRootWork::new(view, live)?;
     let _reads = archive_reads::session();
     let proposal =
@@ -1722,6 +1777,335 @@ fn settle_resource_lifecycle(
         );
     }
     Ok(proposal)
+}
+
+/// Whether the live root `payload` holds a demand whose expiry instant is at
+/// or before minute `now`, read from the keys of its encoded expiry index
+/// without decoding the root. A key that is not a minute counts as due, so
+/// the root is decoded, and refused, as for any other boundary.
+///
+/// The encoded index is a JSON object whose keys are minutes as text, kept in
+/// text order, not time order, so its head is not its first key: the check
+/// stops at the first due key and otherwise parses every key, one per
+/// distinct expiry instant of the open demands (at most `max_demands`, 8,192
+/// canonical; tens of microseconds). A key listing no demand is no instant
+/// and is skipped. It runs in every event-bearing boundary of the run.
+fn demand_expiry_due(payload: &Value, now: i64) -> bool {
+    payload
+        .get("demand_expiry_index")
+        .and_then(Value::as_object)
+        .is_some_and(|index| {
+            index.iter().any(|(at, ids)| {
+                !holds_no_demand(ids) && at.parse::<i64>().map_or(true, |at| at <= now)
+            })
+        })
+}
+
+/// Whether an encoded expiry index entry lists no demand: an empty array.
+/// Such a key is no instant, though a root written before 0.31.0 may hold
+/// one.
+fn holds_no_demand(ids: &Value) -> bool {
+    ids.as_array().is_some_and(Vec::is_empty)
+}
+
+/// The earliest expiry instant of the live root `payload`, read from the
+/// keys of its encoded expiry index without decoding the root
+/// ([`demand_expiry_due`]).
+fn encoded_demand_expiry_head(payload: &Value) -> Result<Option<SimTime>, CanwuError> {
+    let Some(index) = payload.get("demand_expiry_index") else {
+        return Ok(None);
+    };
+    let index = index
+        .as_object()
+        .ok_or_else(|| invalid("resource demand expiry index is not an object"))?;
+    let mut head = None;
+    for (key, ids) in index {
+        if holds_no_demand(ids) {
+            continue;
+        }
+        let minutes = key
+            .parse::<i64>()
+            .map_err(|_| invalid("resource demand expiry index key is not a minute"))?;
+        head = Some(head.map_or(minutes, |head: i64| head.min(minutes)));
+    }
+    Ok(head.map(SimTime::from_minutes))
+}
+
+/// Whether a resource packet that settles anything was admitted: one other
+/// than a demand expiry wake or a report wake, neither of which the
+/// lifecycle settles.
+fn lifecycle_work_admitted(
+    view: &SimulationView<'_>,
+    admitted: &[IngressId],
+) -> Result<bool, CanwuError> {
+    for ingress_id in admitted {
+        let Some(IngressPayload::Plugin { packet_type, .. }) =
+            view.ingress(*ingress_id)?.map(|ingress| &ingress.payload)
+        else {
+            continue;
+        };
+        if !matches!(
+            packet_type.as_str(),
+            RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS | RESOURCE_REPORT_WAKE_INGRESS
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The first demand expiry wake `admitted`, the boundary's resource packets,
+/// holds.
+fn admitted_demand_expiry_wake(
+    view: &SimulationView<'_>,
+    admitted: &[IngressId],
+) -> Result<Option<IngressId>, CanwuError> {
+    for ingress_id in admitted {
+        if let Some(IngressPayload::Plugin { packet_type, .. }) =
+            view.ingress(*ingress_id)?.map(|ingress| &ingress.payload)
+            && packet_type == RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS
+        {
+            return Ok(Some(*ingress_id));
+        }
+    }
+    Ok(None)
+}
+
+/// What the demand expiry sweeps of one boundary did.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct SweepOutcome {
+    /// Some demand expired.
+    expired: bool,
+    /// The budget ran out while a due demand that could expire now was left:
+    /// the next boundary at this instant takes it.
+    more_due: bool,
+    /// Demands stay due for want of room
+    /// ([`crate::DemandExpirySweep::Expired`]).
+    shortage: Option<crate::RoomShortage>,
+}
+
+impl SweepOutcome {
+    /// The outcome of this sweep followed by `later` in the same boundary.
+    fn then(self, later: Self) -> Self {
+        Self {
+            expired: self.expired || later.expired,
+            more_due: later.more_due,
+            shortage: later.shortage,
+        }
+    }
+}
+
+/// Expires the demands whose `expires_at` is at or before the boundary's
+/// time, as an allocation pass at that time would: each reads `Expired` with
+/// its fulfilled quantity kept and its reservations released.
+///
+/// The sweep has two phases, so that its one copy of the root follows every
+/// attach. It first chooses the demands, sizing each due demand from the
+/// live root against the free room without attaching anything
+/// ([`crate::ResourceState::select_demands_to_expire`]): at most
+/// `max_allocation_candidates` demands, passing over at most as many that
+/// do not fit. It then attaches the closures of the chosen demands only (the
+/// demand, its reservations and legs, and the accounts and access grant
+/// those name; never every account, whatever its source policy), and
+/// expires them ([`crate::ResourceState::expire_selected_demands`]). Nothing
+/// due reads nothing more and changes nothing. The settlement event names
+/// the requesters of the expired demands.
+fn sweep_expired_demands<'s, S: crate::HotTerminalSource<'s>>(
+    context: &BoundaryContext,
+    work: &mut crate::ResourceRootWork<'s, S>,
+    settlement: &mut LifecycleSettlement,
+) -> Result<SweepOutcome, CanwuError> {
+    let selection = work
+        .state
+        .select_demands_to_expire(context.at, work.state.limits.max_allocation_candidates)
+        .map_err(resource_canwu_error)?;
+    work.attach(
+        selection
+            .demands
+            .iter()
+            .cloned()
+            .map(crate::ResourceTerminalRecordKeyV1::Demand),
+    )?;
+    match work
+        .state
+        .expire_selected_demands(selection)
+        .map_err(resource_canwu_error)?
+    {
+        crate::DemandExpirySweep::Quiet => Ok(SweepOutcome::default()),
+        crate::DemandExpirySweep::Expired {
+            demands,
+            more_due,
+            shortage,
+        } => {
+            settlement.changed = true;
+            let mut requesters = demands
+                .iter()
+                .filter_map(|id| work.state.demands.get(id))
+                .filter_map(|demand| registered_holder(&demand.requester))
+                .collect::<Vec<_>>();
+            requesters.sort();
+            requesters.dedup();
+            settlement.affected.extend(requesters);
+            Ok(SweepOutcome {
+                expired: true,
+                more_due,
+                shortage,
+            })
+        }
+        crate::DemandExpirySweep::NoRoom(shortage) => Ok(SweepOutcome {
+            expired: false,
+            more_due: false,
+            shortage: Some(shortage),
+        }),
+    }
+}
+
+/// Where the expiry index stands at `at`: whether a demand is due by then,
+/// and the earliest expiry instant after it. A key with no demand is not an
+/// instant.
+fn demand_expiry_marks(state: &crate::ResourceState, at: SimTime) -> (bool, Option<SimTime>) {
+    let due = state
+        .demand_expiry_index
+        .range(..=at)
+        .any(|(_, ids)| !ids.is_empty());
+    let next = state
+        .demand_expiry_index
+        .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+        .find(|(_, ids)| !ids.is_empty())
+        .map(|(instant, _)| *instant);
+    (due, next)
+}
+
+/// Keeps the plugin's demand expiry wakes at the instants the root needs
+/// after the boundary, withdraws the rest, and traces demands left due for
+/// want of room.
+///
+/// - One wake at the earliest expiry instant after the boundary.
+/// - When the budget ran out while a due demand that could expire now was
+///   left ([`SweepOutcome::more_due`]), one in the next boundary at this
+///   instant.
+/// - No timed retry for want of room. Archive room and lease reservations
+///   are freed only by a resource write (an archive commit, a lease
+///   completion or release, a settlement), and the boundary that admits that
+///   write sweeps after it. Bytes the reports system frees later in a
+///   boundary are used by the next boundary the lifecycle runs in. Until
+///   then the demands read open past their instant.
+/// - Every other pending wake of the plugin, due after the boundary, is
+///   withdrawn ([`BoundaryDirective::CancelPluginIngress`]), so a demand
+///   filled, cancelled, amended, or rejected before its instant leaves no
+///   wake behind. A wake a host queued ([`enqueue_resource_demand_expiry_wake`])
+///   is not the plugin's to withdraw and stays.
+///
+/// Each boundary whose sweep leaves demands due for want of room emits one
+/// [`crate::RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT`]: the boundary's time,
+/// how many demands are still due, the shortage, and the sweep budget. It
+/// names no packet, so a boundary whose lifecycle ran for events alone
+/// emits it too.
+///
+/// The pending wakes are listed only when the boundary admitted a wake,
+/// expired something, ran out of budget, or moved the next expiry instant
+/// (`marks_before`); otherwise the wakes it needs are pending already
+/// ([`SimulationView::cancellable_plugin_ingress`] reads the run's pending
+/// ingress once).
+fn wake_demand_expiry(
+    view: &SimulationView<'_>,
+    context: &BoundaryContext,
+    marks_before: (bool, Option<SimTime>),
+    wake: Option<IngressId>,
+    outcome: SweepOutcome,
+    state: &crate::ResourceState,
+    settlement: &mut LifecycleSettlement,
+) -> Result<(), CanwuError> {
+    let at = context.at;
+    let (due, next) = demand_expiry_marks(state, at);
+    if due && let Some(shortage) = outcome.shortage {
+        let (reason, detail) = shortage_reason(shortage);
+        let still_due = state
+            .demand_expiry_index
+            .range(..=at)
+            .map(|(_, ids)| ids.len())
+            .sum::<usize>();
+        let deferred = crate::ResourceDemandExpiryDeferredV1 {
+            at,
+            due: u64::try_from(still_due).unwrap_or(u64::MAX),
+            reason,
+            budget: u64::try_from(state.limits.max_allocation_candidates).unwrap_or(u64::MAX),
+        };
+        settlement.directives.push(BoundaryDirective::Emit {
+            event_type: crate::RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT.to_owned(),
+            summary: deferred.summary(&format!(
+                "demands past their instant stay open until a resource write frees room: {detail}"
+            )),
+            affected: Vec::new(),
+        });
+    }
+    let more_due = due && outcome.more_due;
+    if wake.is_none() && !outcome.expired && !more_due && next == marks_before.1 {
+        return Ok(());
+    }
+    let pending = view
+        .cancellable_plugin_ingress()?
+        .into_iter()
+        .filter_map(|ingress| match &ingress.payload {
+            IngressPayload::Plugin {
+                plugin,
+                packet_type,
+                ..
+            } if plugin == PLUGIN_NAME && packet_type == RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS => {
+                Some((ingress.id, ingress.due_at))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut kept = None;
+    if let Some(next) = next {
+        match pending.iter().find(|(_, due_at)| *due_at == next) {
+            Some((ingress, _)) => kept = Some(*ingress),
+            None => settlement
+                .directives
+                .push(demand_expiry_wake_directive(at, next)?),
+        }
+    }
+    if more_due {
+        settlement
+            .directives
+            .push(demand_expiry_wake_directive(at, at)?);
+    }
+    for (ingress, _) in pending {
+        if kept != Some(ingress) {
+            settlement
+                .directives
+                .push(BoundaryDirective::CancelPluginIngress {
+                    ingress_id: ingress,
+                    reason: "superseded demand expiry wake".to_owned(),
+                });
+        }
+    }
+    Ok(())
+}
+
+/// Schedules a demand expiry wake at `due_at` from the boundary at `at`.
+fn demand_expiry_wake_directive(
+    at: SimTime,
+    due_at: SimTime,
+) -> Result<BoundaryDirective, CanwuError> {
+    let after = due_at
+        .as_minutes()
+        .checked_sub(at.as_minutes())
+        .ok_or_else(|| invalid("resource demand expiry wake delay overflowed"))?;
+    Ok(BoundaryDirective::SchedulePluginIngress {
+        target_plugin: PLUGIN_NAME.to_owned(),
+        after: canwu_api::SimDuration::minutes(after),
+        packet_type: RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS.to_owned(),
+        priority: 0,
+        payload: demand_expiry_wake_payload(),
+        affected: Vec::new(),
+    })
+}
+
+/// The payload of a demand expiry wake.
+fn demand_expiry_wake_payload() -> Value {
+    serde_json::json!({ "format_version": 1 })
 }
 
 /// The live demands an allocation pass of `packet` may read: the requester's
@@ -1867,6 +2251,11 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
     work: &mut crate::ResourceRootWork<'s, S>,
 ) -> Result<BoundaryProposal, CanwuError> {
     let mut settlement = LifecycleSettlement::default();
+    // Where the expiry index stood before this boundary settled anything:
+    // the boundary moves its wakes only when that changes.
+    let expiry_marks_before = demand_expiry_marks(&work.state, context.at);
+    let wake = admitted_demand_expiry_wake(view, admitted)?;
+    let mut first_sweep = None;
     for ingress_id in admitted {
         let Some(ingress) = view.ingress(*ingress_id)? else {
             continue;
@@ -1882,6 +2271,17 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
         };
         if plugin != PLUGIN_NAME {
             continue;
+        }
+        // Demands expire at their instant, before any operation of the
+        // boundary reads them, and after archive maintenance, which may make
+        // room for their closures.
+        if first_sweep.is_none()
+            && !matches!(
+                packet_type.as_str(),
+                RESOURCE_ARCHIVE_COMMIT_INGRESS | RESOURCE_ARCHIVE_RETENTION_ACK_INGRESS
+            )
+        {
+            first_sweep = Some(sweep_expired_demands(context, work, &mut settlement)?);
         }
         // Every hot terminal record the packet names, and what those name,
         // is attached before anything reads the root for it: the outcomes
@@ -2064,6 +2464,21 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
             _ => {}
         }
     }
+    // The sweep at the end expires what the boundary's own operations left
+    // past its instant, the demands past the first sweep's budget, and those
+    // the boundary's operations made room for. It is the only one of a
+    // boundary that admitted archive maintenance or wakes alone.
+    let last_sweep = sweep_expired_demands(context, work, &mut settlement)?;
+    let swept = first_sweep.map_or(last_sweep, |first| first.then(last_sweep));
+    wake_demand_expiry(
+        view,
+        context,
+        expiry_marks_before,
+        wake,
+        swept,
+        &work.state,
+        &mut settlement,
+    )?;
     // A lookup of a partition no packet attached fails the boundary in
     // every build, whether or not the root changed.
     work.state.partition_probes.check_resolved()?;
@@ -6004,6 +6419,78 @@ pub fn enqueue_resource_completion_expiry_tick<H: canwu_api::CanwuRun + ?Sized>(
         due_at,
         serde_json::json!({ "format_version": 1 }),
     ))
+}
+
+/// Queues the demand expiry wake the demands of the opening scenario need,
+/// and nothing on a run that already settles them. Returns the receipt, or
+/// `None` when the run holds no resource root, no open demand, or needs no
+/// wake.
+///
+/// - The earliest expiry instant of the root is ahead of the run's time:
+///   one wake at that instant, unless one is pending there.
+/// - A demand is already past its instant: one wake at the run's time, but
+///   only on a run that has settled no boundary and has no demand expiry
+///   wake pending.
+///
+/// The lifecycle keeps the wake pending itself once a settlement has moved
+/// the earliest expiry instant, but the demands of the opening scenario
+/// were installed before any settlement, so nothing wakes their instant. A
+/// host application calls this once after the run is created or activated
+/// and after every load. On a run that has called it so, every demand past
+/// its instant was swept in a boundary at or after that instant (its wake's,
+/// or the one that admitted it), and is open only for want of room, which
+/// the boundary of the resource write that frees room sweeps again; the
+/// call then queues nothing, so a restored continuation checkpoint,
+/// snapshot, or fork settles as the run it came from. A host that rebuilt
+/// a run without its pending ingress gets the wake at an instant ahead, but
+/// not one for a demand already past its instant: that demand expires at the
+/// first boundary the lifecycle runs in, as does an opening demand of a run
+/// that never called this. From then on the wakes run by themselves.
+///
+/// It reads the expiry index of the live root's encoded value, the run's
+/// pending ingress, and its evidence counts, never the decoded root.
+pub fn enqueue_resource_demand_expiry_wake<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &mut H,
+) -> Result<Option<canwu_api::IngressReceipt>, CanwuError> {
+    let Some(live) = canwu_api::typed_domain_record(&*canwu, &resource_runtime_reference()) else {
+        return Ok(None);
+    };
+    let Some(head) = encoded_demand_expiry_head(&live.payload)? else {
+        return Ok(None);
+    };
+    let now = canwu.time();
+    let pending = canwu
+        .pending_ingress()
+        .filter_map(|ingress| match &ingress.payload {
+            IngressPayload::Plugin {
+                plugin,
+                packet_type,
+                ..
+            } if plugin == PLUGIN_NAME && packet_type == RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS => {
+                Some(ingress.due_at)
+            }
+            _ => None,
+        });
+    let pending = pending.collect::<Vec<_>>();
+    let due_at = if head > now {
+        if pending.contains(&head) {
+            return Ok(None);
+        }
+        head
+    } else {
+        if !pending.is_empty() || canwu.evidence_cursor()?.boundary_count > 0 {
+            return Ok(None);
+        }
+        now
+    };
+    canwu
+        .enqueue_plugin_ingress(PluginIngressRequest::new(
+            PLUGIN_NAME,
+            RESOURCE_DEMAND_EXPIRY_WAKE_INGRESS,
+            due_at,
+            demand_expiry_wake_payload(),
+        ))
+        .map(Some)
 }
 
 #[must_use]

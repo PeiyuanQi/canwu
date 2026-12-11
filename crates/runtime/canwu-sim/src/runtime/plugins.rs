@@ -472,6 +472,10 @@ pub struct PluginRegistry {
     pub(super) reservation_offerers: BTreeMap<StateKey, (String, String)>,
     pub(super) random_stream_owners: BTreeMap<RandomStreamKey, (String, String)>,
     pub(super) record_schemas: records::DomainRecordSchemas,
+    /// Every domain-record kind some registered boundary system declares a
+    /// change read of, derived from the descriptors: the kinds the run's
+    /// record change index holds (gap G-129).
+    pub(super) record_change_kinds: BTreeSet<canwu_core::DomainRecordKind>,
     pub(super) knowledge_schemas: knowledge::KnowledgeSchemas,
     pub(super) knowledge_kind_owners: knowledge::KnowledgeKindOwners,
     pub(super) maintenance_dependency_resolvers: BTreeMap<String, BTreeSet<String>>,
@@ -732,6 +736,7 @@ impl PluginRegistrar<'_> {
         candidate
             .record_schemas
             .insert(schema.kind.clone(), (self.plugin.clone(), schema.clone()));
+        refuse_split_watermarked_creates(&candidate.record_schemas, &candidate.descriptors)?;
         let descriptor = candidate
             .descriptors
             .entry(self.plugin.clone())
@@ -1079,6 +1084,10 @@ impl PluginRegistrar<'_> {
                 .boundary_systems
                 .sort_by(|left, right| (left.phase, &left.name).cmp(&(right.phase, &right.name)));
         }
+        candidate
+            .record_change_kinds
+            .extend(contract.record_change_reads.iter().cloned());
+        refuse_split_watermarked_creates(&candidate.record_schemas, &candidate.descriptors)?;
         candidate.boundary_systems.push(RegisteredBoundarySystem {
             plugin: self.plugin.clone(),
             contract,
@@ -1453,6 +1462,7 @@ impl PluginRegistry {
             reservation_offerers: BTreeMap::new(),
             random_stream_owners: BTreeMap::new(),
             record_schemas: BTreeMap::new(),
+            record_change_kinds: BTreeSet::new(),
             knowledge_schemas: BTreeMap::new(),
             knowledge_kind_owners: BTreeMap::new(),
             maintenance_dependency_resolvers: BTreeMap::new(),
@@ -1660,6 +1670,9 @@ impl PluginRegistry {
                         "boundary system declarations are not in canonical order",
                     );
                 }
+                registry
+                    .record_change_kinds
+                    .extend(contract.record_change_reads.iter().cloned());
                 let plugin_writes = super::persons::plugin_owned_boundary_writes(contract)
                     .map_err(|error| {
                         invalid_snapshot_error(format!(
@@ -1874,6 +1887,11 @@ impl PluginRegistry {
                 "plugin knowledge publication reservations are empty, have no knowledge-writing system, or together exceed the per-boundary budget",
             );
         }
+        refuse_split_watermarked_creates(&registry.record_schemas, &registry.descriptors).map_err(
+            |error| {
+                invalid_snapshot_error(format!("invalid watermarked create descriptor: {error}"))
+            },
+        )?;
         Ok(registry)
     }
 
@@ -1963,6 +1981,31 @@ fn validate_archive_retention_binding(
             "plugin archive-retention binding is malformed",
         ));
     }
+    Ok(())
+}
+
+/// Sorts and deduplicates a boundary system's change reads, each of which
+/// needs a canonical kind and the kind's state key among the system's reads.
+fn validate_record_change_reads(contract: &mut BoundarySystemContract) -> Result<(), CanwuError> {
+    let kinds = contract
+        .record_change_reads
+        .drain(..)
+        .collect::<BTreeSet<_>>();
+    for kind in &kinds {
+        if !super::canonical_text(&kind.namespace)
+            || !super::canonical_text(&kind.name)
+            || !contract.reads.contains(&records::record_state_key(kind))
+        {
+            return Err(CanwuError::new(
+                ErrorCode::InvalidPluginRegistration,
+                format!(
+                    "boundary system {} declares a change read of {kind} without a canonical kind and its state-key read",
+                    contract.name
+                ),
+            ));
+        }
+    }
+    contract.record_change_reads.extend(kinds);
     Ok(())
 }
 
@@ -2163,7 +2206,19 @@ fn validate_boundary_system_contract(
         ));
     }
     validate_state_keys(&mut contract.reads)?;
+    validate_record_change_reads(contract)?;
     validate_state_keys(&mut contract.writes)?;
+    validate_state_keys(&mut contract.creates)?;
+    if contract
+        .creates
+        .iter()
+        .any(|state| !contract.writes.contains(state))
+    {
+        return Err(CanwuError::new(
+            ErrorCode::InvalidPluginRegistration,
+            "a boundary system can only declare creates of states it writes",
+        ));
+    }
     validate_state_keys(&mut contract.reservation_offers)?;
     validate_state_keys(&mut contract.reservation_requests)?;
     validate_reservation_refs(&mut contract.reservation_reads)?;
@@ -2486,6 +2541,55 @@ fn register_boundary_writers(
             (stage, state.clone()),
             (plugin.to_owned(), system.to_owned()),
         );
+    }
+    Ok(())
+}
+
+/// Refuses a watermarked domain record kind
+/// ([`DomainRecordIdentityReuse::Watermarked`](super::DomainRecordIdentityReuse::Watermarked))
+/// whose creating systems (`BoundarySystemContract::creates`) sit in more
+/// than one write stage (G-137, review R1; narrowed by CM Design's ruling of
+/// 2026-12-10). A boundary commits record writes stage by stage, and the
+/// kernel refuses a create below the kind's watermark; with creates in two
+/// stages, ids minted in order from one counter could commit out of order
+/// and fail the boundary. Two systems cannot write one state in one stage,
+/// so one creating stage means one creating system, whose creates commit in
+/// minting order. Updates, retirements and deletes may sit in any stage:
+/// none of them mints an identity, none lowers the watermark (a dropped
+/// marker is never the greatest id), and each bundle drops markers from its
+/// own effects against the store it commits to.
+fn refuse_split_watermarked_creates(
+    record_schemas: &records::DomainRecordSchemas,
+    descriptors: &BTreeMap<String, PluginDescriptor>,
+) -> Result<(), CanwuError> {
+    let mut first_stage: BTreeMap<&StateKey, (BoundaryWriteStage, &str, &str)> = BTreeMap::new();
+    for descriptor in descriptors.values() {
+        for contract in &descriptor.boundary_systems {
+            let Some(stage) = boundary_write_stage(contract.phase) else {
+                continue;
+            };
+            for state in &contract.creates {
+                let kind = canwu_core::DomainRecordKind::new(&state.namespace, &state.name);
+                if !records::kind_is_watermarked(record_schemas, &kind) {
+                    continue;
+                }
+                match first_stage.get(state) {
+                    Some((existing_stage, plugin, system)) if *existing_stage != stage => {
+                        return Err(CanwuError::new(
+                            ErrorCode::InvalidPluginRegistration,
+                            format!(
+                                "watermarked domain record kind {kind} is created in two write stages: {existing_stage:?} ({plugin}.{system}) and {stage:?} ({}.{}); its creates must commit in one stage",
+                                descriptor.name, contract.name
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        first_stage.insert(state, (stage, &descriptor.name, &contract.name));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

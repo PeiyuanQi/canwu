@@ -2,7 +2,8 @@ use crate::residue::{ArchiveClaims, outcome_matches_lease, validate_residue_arch
 use crate::{
     MAX_ARCHIVE_BYTES_PER_BATCH, MAX_ARCHIVE_COMMIT_PAGES, MAX_ARCHIVE_OBJECTS_PER_BATCH,
     MAX_ARCHIVE_PAGE_ENTRIES, MAX_ARCHIVE_PREPARE_CANDIDATES, PreparedProductionArchiveBatchV1,
-    PreparedProductionArchivePageV1, ProductionArchiveBlobV1, ProductionArchiveIndexDirectoryV1,
+    PreparedProductionArchivePageV1, ProductionArchiveBlobV1, ProductionArchiveCommitStampV1,
+    ProductionArchiveHorizonV1, ProductionArchiveIndexDirectoryV1,
     ProductionArchiveMaintenanceReceiptV1, ProductionArchiveMembershipPageV1,
     ProductionArchiveMembershipV1, ProductionArchiveReceiptId, ProductionArchiveRetentionHandleV1,
     ProductionArchiveRetentionPhaseV1, ProductionArchiveTemporalEntryV1,
@@ -11,7 +12,9 @@ use crate::{
     ProductionTerminalArchiveKeyV1, ProductionTerminalArchiveRecordV1,
     VerifiedProductionArchiveCommitV1, WorkInProgressId, WorkOrderLifecycle, invalid,
 };
-use canwu_api::{CanwuError, ErrorCode, SimTime, canonical_hash};
+use canwu_api::{
+    ArchiveBehindHorizonV1, ArchivedRecordV1, CanwuError, ErrorCode, SimTime, canonical_hash,
+};
 use canwu_resource::{ResourceArchiveLookupEntryV1, ResourceError};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
@@ -185,6 +188,10 @@ impl canwu_resource::ResourceArchiveStore for ProductionLookupPages<'_> {
     }
 }
 
+fn refuse(message: &str) -> CanwuError {
+    CanwuError::new(ErrorCode::ValueOutOfRange, message)
+}
+
 fn lookup_error(error: &ResourceError) -> CanwuError {
     invalid(format!("production archive lookup index: {error}"))
 }
@@ -326,9 +333,14 @@ impl PreparedProductionArchiveBatchV1 {
     /// exactly the selected records, and each of them resolves through the
     /// stored lookup index to its own blob position.
     ///
-    /// The batch is refused before anything is written when it would write
-    /// more than [`MAX_ARCHIVE_OBJECTS_PER_BATCH`] objects or
-    /// [`MAX_ARCHIVE_BYTES_PER_BATCH`] bytes; prepare a smaller one.
+    /// The commit's own objects (blobs, their pages, and the directory) are
+    /// refused before anything is written when they would exceed
+    /// [`MAX_ARCHIVE_OBJECTS_PER_BATCH`] objects or
+    /// [`MAX_ARCHIVE_BYTES_PER_BATCH`] bytes; prepare a smaller one. The
+    /// lookup pages are written after them in chunks within the same two
+    /// budgets, each chunk read back before the next, so the index a horizon
+    /// commit rebuilds over its whole window (G-138) has no cap of its own.
+    /// The directory goes last: once it is stored, everything it names is.
     pub fn store_and_verify(
         &self,
         store: &dyn ProductionArchiveStore,
@@ -359,43 +371,37 @@ impl PreparedProductionArchiveBatchV1 {
                 encode(serde_json::to_vec(temporal_page))?,
             ));
         }
-        for (id, page) in &self.lookup_pages {
-            objects.push((
-                PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE,
-                id.as_str(),
-                encode(serde_json::to_vec(page))?,
-            ));
-        }
-        // The directory goes last: once it is stored, everything it names is.
-        objects.push((
-            PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
-            self.directory.id.as_str(),
-            encode(serde_json::to_vec(&self.directory))?,
-        ));
+        let directory_bytes = encode(serde_json::to_vec(&self.directory))?;
         let bytes = objects
             .iter()
-            .try_fold(0_usize, |total, (_, _, bytes)| {
+            .try_fold(directory_bytes.len(), |total, (_, _, bytes)| {
                 total.checked_add(bytes.len())
             })
             .ok_or_else(|| invalid("production archive byte count overflowed"))?;
-        if objects.len() > MAX_ARCHIVE_OBJECTS_PER_BATCH {
+        if objects.len() + 1 > MAX_ARCHIVE_OBJECTS_PER_BATCH {
             return Err(invalid("production archive object budget was exceeded"));
         }
         if bytes > MAX_ARCHIVE_BYTES_PER_BATCH {
             return Err(invalid("production archive byte budget was exceeded"));
         }
         store.persist_production_archive_retention(&self.retention)?;
-        for (namespace, object_id, bytes) in &objects {
-            store.store_production_archive_object(namespace, object_id, bytes)?;
-            let loaded = store
-                .load_production_archive_object(namespace, object_id)?
-                .ok_or_else(|| invalid("production archive readback object is unavailable"))?;
-            if &loaded != bytes {
-                return Err(invalid(
-                    "production archive readback bytes differ from the stored object",
-                ));
-            }
-        }
+        store_and_read_back(store, &objects)?;
+        write_lookup_pages_in_chunks(
+            self.lookup_pages
+                .iter()
+                .map(|(id, page)| Ok((id.as_str(), encode(serde_json::to_vec(page))?))),
+            MAX_ARCHIVE_OBJECTS_PER_BATCH,
+            MAX_ARCHIVE_BYTES_PER_BATCH,
+            |chunk| store_and_read_back(store, chunk),
+        )?;
+        store_and_read_back(
+            store,
+            &[(
+                PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
+                self.directory.id.as_str(),
+                directory_bytes,
+            )],
+        )?;
         let loaded: ProductionArchiveIndexDirectoryV1 = load_encoded(
             store,
             PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
@@ -440,6 +446,7 @@ impl PreparedProductionArchiveBatchV1 {
             selected_residues: self.selected_residues.clone(),
             directory_root: self.directory.id.clone(),
             lookup_root: self.directory.lookup_root.clone(),
+            horizon: self.directory.horizon.clone(),
             retention,
         })
     }
@@ -603,6 +610,151 @@ impl ProductionState {
         candidate_limit: usize,
         store: &dyn ProductionArchiveStore,
     ) -> Result<PreparedProductionArchiveBatchV1, CanwuError> {
+        self.prepare_production_archive_commit(candidate_limit, store, None)
+    }
+
+    /// Prepares a horizon commit (G-138): an ordinary archive commit of the
+    /// first `candidate_limit` terminal candidates, as
+    /// [`Self::prepare_production_archive`] prepares it, whose directory also
+    /// moves the archive horizon to `before = now − archive_horizon_min_age`.
+    ///
+    /// The horizon's base is the newest commit the root stamped before
+    /// `before` (the root stamps the first commit and then at most 64
+    /// commits per minimum age). Every commit behind the base settled no
+    /// later than the base, and each record closed no later than its commit
+    /// settled, so nothing newer than `before` falls behind it. The base is
+    /// at most the head before this commit, never the horizon commit itself:
+    /// a sparse archive keeps its newest old commit. The commit's lookup
+    /// index is rebuilt over the commits from the base on, read from their
+    /// membership pages (about 0.2 KB per window record), and the new
+    /// index (about 0.48 pages per window record) is written in chunks
+    /// within the batch budgets, so the window has no cap; prepare and the
+    /// canonical enqueue check each rebuild it once. Its
+    /// `superseded_lookup_pages` lists every page of the previous index the
+    /// new one does not reach. Once the commit applied and a save after it
+    /// is durable, a sweep driven by the reachability manifest deletes the
+    /// commits behind the base with their blobs and pages, because walks,
+    /// audits, and the reachability participant stop at the base.
+    ///
+    /// The host's procedure for one root: stop queuing its archive commits;
+    /// finalize every retention handle of the root and let one boundary
+    /// settle the acknowledgements; prepare and queue the horizon commit
+    /// alone; finalize its handle. Gameplay never adds a handle, so the
+    /// horizon waits at most for the host's own commits.
+    ///
+    /// It refuses with `ValueOutOfRange`:
+    /// - `archive_horizon_unset` when the root's
+    ///   [`crate::ProductionLimitsV1::archive_horizon_min_age`] is unset;
+    /// - `archive_horizon_blocked` while the root holds a retention handle
+    ///   or a stale receipt that the host has not acknowledged;
+    /// - `archive_horizon_empty` while the archive has no commit;
+    /// - `archive_horizon_unmoved` when the base would not move past the
+    ///   current one.
+    ///
+    /// The boundary that settles the commit checks the age again against its
+    /// own time and records the commit as stale if the horizon is not due.
+    pub fn prepare_production_archive_horizon(
+        &self,
+        candidate_limit: usize,
+        store: &dyn ProductionArchiveStore,
+        now: SimTime,
+    ) -> Result<PreparedProductionArchiveBatchV1, CanwuError> {
+        let age = self.limits.archive_horizon_min_age.ok_or_else(|| {
+            refuse("archive_horizon_unset: the production root keeps no archive horizon")
+        })?;
+        let before = now
+            .as_minutes()
+            .checked_sub(age.as_minutes())
+            .map(SimTime::from_minutes)
+            .ok_or_else(|| invalid("production archive horizon time underflowed"))?;
+        self.prepare_production_archive_commit(candidate_limit, store, Some(before))
+    }
+
+    /// Whether a horizon commit must wait: the root holds a retention handle
+    /// or a stale receipt the host has not acknowledged, whose directory a
+    /// walk could start from behind the new base.
+    fn archive_horizon_blocked(&self) -> bool {
+        !self.archive.pending_handles.is_empty()
+            || self.archive.maintenance_receipts.values().any(|receipt| {
+                receipt.disposition == ProductionArchiveRetentionPhaseV1::RejectedStale
+            })
+    }
+
+    /// The horizon a commit with horizon time `before` sets on this root,
+    /// from the root's commit stamps (G-138).
+    fn archive_horizon_at(
+        &self,
+        before: SimTime,
+    ) -> Result<ProductionArchiveHorizonV1, CanwuError> {
+        let head = self.archive.committed_batch_count;
+        if head == 0 {
+            return Err(refuse(
+                "archive_horizon_empty: the production archive has no commit",
+            ));
+        }
+        let current_base = self
+            .archive
+            .horizon
+            .as_ref()
+            .map_or(1, |horizon| horizon.base_revision);
+        // The base is the newest stamped commit that settled before
+        // `before`. Every commit behind it settled no later than it, so
+        // nothing that leaves is newer than `before`; the base itself stays,
+        // so the window keeps at most one stamp interval more than it must.
+        // It is at most the head before this commit, never the horizon
+        // commit itself. A commit settled before the limit applied, as in a
+        // root activated with an archive head, has no stamp and leaves only
+        // behind a stamped one.
+        let base = self
+            .archive
+            .commit_stamps
+            .range(current_base..=head)
+            .take_while(|(_, stamp)| stamp.at < before)
+            .last();
+        match base {
+            Some((&base_revision, stamp)) if base_revision > current_base => {
+                Ok(ProductionArchiveHorizonV1 {
+                    before,
+                    base_root: stamp.directory_root.clone(),
+                    base_revision,
+                })
+            }
+            _ => Err(refuse(
+                "archive_horizon_unmoved: the production archive horizon would not move",
+            )),
+        }
+    }
+
+    /// Whether a commit's horizon may apply at `at`: the head's own horizon,
+    /// carried forward, or a new one that is due, unblocked, and the one this
+    /// root computes for its horizon time.
+    fn archive_commit_horizon_is_due(
+        &self,
+        commit: &VerifiedProductionArchiveCommitV1,
+        at: SimTime,
+    ) -> bool {
+        if commit.horizon == self.archive.horizon {
+            return true;
+        }
+        let (Some(horizon), Some(age)) = (&commit.horizon, self.limits.archive_horizon_min_age)
+        else {
+            return false;
+        };
+        !self.archive_horizon_blocked()
+            && horizon.before.checked_add(age).is_some_and(|due| due <= at)
+            && self
+                .archive_horizon_at(horizon.before)
+                .is_ok_and(|expected| &expected == horizon)
+    }
+
+    /// Prepares an ordinary commit, or with `horizon_before` a horizon
+    /// commit with that horizon time.
+    pub(crate) fn prepare_production_archive_commit(
+        &self,
+        candidate_limit: usize,
+        store: &dyn ProductionArchiveStore,
+        horizon_before: Option<SimTime>,
+    ) -> Result<PreparedProductionArchiveBatchV1, CanwuError> {
         if candidate_limit == 0 || candidate_limit > MAX_ARCHIVE_PREPARE_CANDIDATES {
             return Err(invalid("production archive candidate budget is invalid"));
         }
@@ -612,6 +764,22 @@ impl ProductionState {
                 "archive_backpressure: production archive retention capacity is exhausted",
             ));
         }
+        let new_horizon = match horizon_before {
+            Some(before) => {
+                if self.limits.archive_horizon_min_age.is_none() {
+                    return Err(refuse(
+                        "archive_horizon_unset: the production root keeps no archive horizon",
+                    ));
+                }
+                if self.archive_horizon_blocked() {
+                    return Err(refuse(
+                        "archive_horizon_blocked: acknowledge every production archive retention handle first",
+                    ));
+                }
+                Some(self.archive_horizon_at(before)?)
+            }
+            None => None,
+        };
         let candidates = self
             .applied_archive_receipts()
             .map(ArchiveCandidate::Receipt)
@@ -674,13 +842,22 @@ impl ProductionState {
                 })
             })
             .collect::<Result<Vec<_>, CanwuError>>()?;
-        let lookup = canwu_resource::prepare_resource_archive_lookup_entries(
-            &ProductionLookupPages(store),
-            previous_lookup_root.as_deref(),
-            entries,
-        )
-        .map_err(|error| lookup_error(&error))?;
-        let directory = self.archive_directory(&pages, lookup.root)?;
+        let (lookup, horizon) = match new_horizon {
+            Some(horizon) => (
+                self.horizon_lookup(store, &horizon, previous_lookup_root.as_deref(), entries)?,
+                Some(horizon),
+            ),
+            None => (
+                canwu_resource::prepare_resource_archive_lookup_entries(
+                    &ProductionLookupPages(store),
+                    previous_lookup_root.as_deref(),
+                    entries,
+                )
+                .map_err(|error| lookup_error(&error))?,
+                self.archive.horizon.clone(),
+            ),
+        };
+        let directory = self.archive_directory(&pages, lookup.root, horizon)?;
         let handle_id = canonical_hash(
             "canwu.production.archive-retention-id.v1",
             &(&expected_source_root, &directory.id),
@@ -720,6 +897,70 @@ impl ProductionState {
             directory,
             retention,
         })
+    }
+
+    /// The lookup index of a horizon commit: rebuilt over the records of the
+    /// commits from the horizon's base to the head, and `entries`, the
+    /// commit's own; a key archived more than once keeps its newest record.
+    /// Every page of the previous index that the new one does not reach is
+    /// superseded.
+    fn horizon_lookup(
+        &self,
+        store: &dyn ProductionArchiveStore,
+        horizon: &ProductionArchiveHorizonV1,
+        previous_lookup_root: Option<&str>,
+        entries: Vec<ResourceArchiveLookupEntryV1>,
+    ) -> Result<canwu_resource::PreparedResourceArchiveLookupV1, CanwuError> {
+        let mut chain = Vec::new();
+        let mut next = self.archive.directory_root.clone();
+        loop {
+            let root = next
+                .take()
+                .ok_or_else(|| invalid("production archive chain ends before the horizon base"))?;
+            if u64::try_from(chain.len()).unwrap_or(u64::MAX) >= self.archive.committed_batch_count
+            {
+                return Err(invalid(
+                    "production archive chain exceeds its committed batch bound",
+                ));
+            }
+            let directory = load_production_archive_directory(store, &root)?;
+            next.clone_from(&directory.previous_root);
+            chain.push(directory);
+            if root == horizon.base_root {
+                break;
+            }
+        }
+        let mut window = BTreeMap::new();
+        for directory in chain.iter().rev() {
+            for entry in production_archive_commit_lookup_entries(store, directory)? {
+                window.insert(entry.key_digest.clone(), entry);
+            }
+        }
+        for entry in entries {
+            window.insert(entry.key_digest.clone(), entry);
+        }
+        let mut lookup = canwu_resource::prepare_resource_archive_lookup_entries(
+            &ProductionLookupPages(store),
+            None,
+            window.into_values().collect(),
+        )
+        .map_err(|error| lookup_error(&error))?;
+        if let Some(previous) = previous_lookup_root {
+            let mut previous_pages = BTreeSet::new();
+            canwu_resource::collect_resource_archive_lookup_pages(
+                &ProductionLookupPages(store),
+                previous,
+                "",
+                true,
+                &mut previous_pages,
+            )
+            .map_err(|error| lookup_error(&error))?;
+            lookup.superseded = previous_pages
+                .into_iter()
+                .filter(|page| !lookup.pages.contains_key(page))
+                .collect();
+        }
+        Ok(lookup)
     }
 
     /// The blobs, with their membership and temporal pages, of a commit of
@@ -783,6 +1024,7 @@ impl ProductionState {
         &self,
         pages: &[PreparedProductionArchivePageV1],
         lookup_root: String,
+        horizon: Option<ProductionArchiveHorizonV1>,
     ) -> Result<ProductionArchiveIndexDirectoryV1, CanwuError> {
         let add = |total: u64, value: usize| {
             u64::try_from(value)
@@ -821,6 +1063,7 @@ impl ProductionState {
             archived_receipt_count: add(self.archive.archived_receipt_count, receipts)?,
             archived_residue_count: add(self.archive.archived_residue_count, residues)?,
             lookup_root,
+            horizon,
             semantic_digest: String::new(),
         };
         directory.semantic_digest =
@@ -852,7 +1095,10 @@ impl ProductionState {
                 "production archive commit names another production root",
             ));
         }
-        let applied = self.archive_source_root()? == commit.expected_source_root;
+        // A horizon commit that is not due, or names another base than this
+        // root computes, settles as stale (G-138).
+        let applied = self.archive_source_root()? == commit.expected_source_root
+            && self.archive_commit_horizon_is_due(commit, at);
         if applied {
             let head_receipts = self.applied_archive_receipts().cloned().collect::<Vec<_>>();
             if commit.selected_receipts != head_receipts {
@@ -883,7 +1129,8 @@ impl ProductionState {
                 )
                 .collect::<Vec<_>>();
             let pages = self.archive_pages(&commit.expected_source_root, &candidates)?;
-            let directory = self.archive_directory(&pages, commit.lookup_root.clone())?;
+            let directory =
+                self.archive_directory(&pages, commit.lookup_root.clone(), commit.horizon.clone())?;
             if directory.id != commit.directory_root
                 || commit.retention.object_ids
                     != expected_retention_objects(
@@ -957,6 +1204,42 @@ impl ProductionState {
                 .committed_batch_count
                 .checked_add(1)
                 .ok_or_else(|| invalid("production archive batch count overflowed"))?;
+            // The archive horizon (G-138): a new one moves the base and
+            // drops the stamps behind it; every commit is stamped while the
+            // limit is set.
+            if commit.horizon != self.archive.horizon {
+                self.archive.horizon.clone_from(&commit.horizon);
+                if let Some(horizon) = &self.archive.horizon {
+                    let base = horizon.base_revision;
+                    self.archive
+                        .commit_stamps
+                        .retain(|revision, _| *revision >= base);
+                }
+            }
+            // A commit is stamped when it settles at least
+            // 1/ARCHIVE_HORIZON_STAMPS_PER_AGE of the minimum age after the
+            // newest stamp, so the root keeps a bounded number of stamps
+            // per minimum age whatever the commit rate.
+            if let Some(age) = self.limits.archive_horizon_min_age
+                && self
+                    .archive
+                    .commit_stamps
+                    .last_key_value()
+                    .is_none_or(|(_, newest)| {
+                        newest
+                            .at
+                            .checked_add(archive_horizon_stamp_interval(age))
+                            .is_none_or(|due| due <= at)
+                    })
+            {
+                self.archive.commit_stamps.insert(
+                    self.archive.committed_batch_count,
+                    ProductionArchiveCommitStampV1 {
+                        at,
+                        directory_root: commit.directory_root.clone(),
+                    },
+                );
+            }
         }
         let disposition = if applied {
             ProductionArchiveRetentionPhaseV1::Committed
@@ -1454,6 +1737,115 @@ fn prepare_archive_page(
     })
 }
 
+/// How many commit stamps a production root keeps at most per
+/// [`crate::ProductionLimitsV1::archive_horizon_min_age`] (G-138).
+pub const ARCHIVE_HORIZON_STAMPS_PER_AGE: i64 = 64;
+
+/// The least time between two commit stamps: 1/64 of the minimum age, and at
+/// least one minute.
+fn archive_horizon_stamp_interval(age: canwu_api::SimDuration) -> canwu_api::SimDuration {
+    canwu_api::SimDuration::minutes((age.as_minutes() / ARCHIVE_HORIZON_STAMPS_PER_AGE).max(1))
+}
+
+/// Writes encoded lookup pages through `flush` in chunks of at most
+/// `max_objects` pages and at most `max_bytes` bytes (G-138, F6), in order.
+/// A chunk is flushed before a page that would make it hold more than
+/// `max_objects` pages or more than `max_bytes` bytes; a single page larger
+/// than `max_bytes` is flushed alone. No pages flush nothing.
+fn write_lookup_pages_in_chunks<'a, P, F>(
+    pages: P,
+    max_objects: usize,
+    max_bytes: usize,
+    mut flush: F,
+) -> Result<(), CanwuError>
+where
+    P: IntoIterator<Item = Result<(&'a str, Vec<u8>), CanwuError>>,
+    F: FnMut(&[(&'a str, &'a str, Vec<u8>)]) -> Result<(), CanwuError>,
+{
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0_usize;
+    for page in pages {
+        let (id, bytes) = page?;
+        if !chunk.is_empty()
+            && (chunk.len() >= max_objects || chunk_bytes.saturating_add(bytes.len()) > max_bytes)
+        {
+            flush(&chunk)?;
+            chunk.clear();
+            chunk_bytes = 0;
+        }
+        chunk_bytes = chunk_bytes.saturating_add(bytes.len());
+        chunk.push((PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE, id, bytes));
+    }
+    if chunk.is_empty() {
+        Ok(())
+    } else {
+        flush(&chunk)
+    }
+}
+
+/// Stores each object and reads it back.
+fn store_and_read_back(
+    store: &dyn ProductionArchiveStore,
+    objects: &[(&str, &str, Vec<u8>)],
+) -> Result<(), CanwuError> {
+    for (namespace, object_id, bytes) in objects {
+        store.store_production_archive_object(namespace, object_id, bytes)?;
+        let loaded = store
+            .load_production_archive_object(namespace, object_id)?
+            .ok_or_else(|| invalid("production archive readback object is unavailable"))?;
+        if &loaded != bytes {
+            return Err(invalid(
+                "production archive readback bytes differ from the stored object",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The lookup entries of one commit of an archive window (G-138), from its
+/// membership pages alone: each page is authenticated by its content id and
+/// must name the blob the directory lists at its position. The pages bind
+/// their blobs' records since the commit was stored and verified, and the
+/// restore audit checks that binding again, so a horizon rebuild reads about
+/// 0.2 KB per window record instead of every record.
+fn production_archive_commit_lookup_entries(
+    store: &dyn ProductionArchiveStore,
+    directory: &ProductionArchiveIndexDirectoryV1,
+) -> Result<Vec<ResourceArchiveLookupEntryV1>, CanwuError> {
+    authenticate_production_archive_directory_identity(directory)?;
+    if directory.membership_pages.len() != directory.blob_ids.len() {
+        return Err(invalid(
+            "production archive directory lists unequal blobs and membership pages",
+        ));
+    }
+    let mut entries = Vec::new();
+    for (page_id, blob_id) in directory.membership_pages.iter().zip(&directory.blob_ids) {
+        let page: ProductionArchiveMembershipPageV1 =
+            load_encoded(store, PRODUCTION_ARCHIVE_MEMBERSHIP_PAGE_NAMESPACE, page_id)?
+                .ok_or_else(|| invalid("production archive membership page is missing"))?;
+        let mut detached = page.clone();
+        let id = std::mem::take(&mut detached.id);
+        let digest = std::mem::take(&mut detached.semantic_digest);
+        let expected = canonical_hash("canwu.production.archive-membership-page.v1", &detached)?;
+        if id != *page_id || digest != expected || id != expected {
+            return Err(invalid("production archive membership page is forged"));
+        }
+        for membership in page.memberships {
+            if &membership.blob_id != blob_id {
+                return Err(invalid(
+                    "production archive membership names another blob than its directory",
+                ));
+            }
+            entries.push(ResourceArchiveLookupEntryV1 {
+                key_digest: production_archive_lookup_key_digest(&membership.key)?,
+                blob_id: membership.blob_id,
+                ordinal: membership.ordinal,
+            });
+        }
+    }
+    Ok(entries)
+}
+
 /// What one authenticated archive commit holds.
 struct ProductionArchiveCommitClosure {
     /// Every archived key with the blob and ordinal its membership binds.
@@ -1500,20 +1892,80 @@ fn is_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Loads the head directory of a restored root, its lookup index's root
+/// page, under a horizon its base directory, and the target directory of
+/// each pending retention handle (G-138): the two ends of the chain the
+/// root reads, the index every lookup starts from, and what each open
+/// handle names.
+///
+/// Returns the first of them the store does not hold, or `None` when all
+/// are there. A present object that is forged or names another horizon is
+/// an error. A sweep marks every index it keeps whole, and the ids are
+/// content digests, so a present root page stands for a kept index.
+pub(crate) fn missing_production_archive_end(
+    state: &ProductionState,
+    store: &dyn ProductionArchiveStore,
+    head: &str,
+) -> Result<Option<&'static str>, CanwuError> {
+    let horizon = state.archive.horizon.as_ref();
+    let Some(directory) = load_present_production_archive_directory(store, head)? else {
+        return Ok(Some("archive head directory"));
+    };
+    if directory.horizon.as_ref() != horizon {
+        return Err(invalid(
+            "production archive head directory names another horizon than its root",
+        ));
+    }
+    if let Some(horizon) = horizon
+        && load_present_production_archive_directory(store, &horizon.base_root)?.is_none()
+    {
+        return Ok(Some("archive base directory"));
+    }
+    if store
+        .load_production_archive_object(
+            PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE,
+            &directory.lookup_root,
+        )?
+        .is_none()
+    {
+        return Ok(Some("archive head's lookup index"));
+    }
+    for handle in state.archive.pending_handles.values() {
+        if load_present_production_archive_directory(store, &handle.target_directory_root)?
+            .is_none()
+        {
+            return Ok(Some("pending retention handle's directory"));
+        }
+    }
+    Ok(None)
+}
+
 /// Loads one directory by id and authenticates its identity only: the single
 /// directory read of a lookup and of an archive preparation.
 fn load_production_archive_directory(
     store: &dyn ProductionArchiveStore,
     root: &str,
 ) -> Result<ProductionArchiveIndexDirectoryV1, CanwuError> {
-    let directory: ProductionArchiveIndexDirectoryV1 =
+    load_present_production_archive_directory(store, root)?
+        .ok_or_else(|| invalid("production archive directory is unavailable"))
+}
+
+/// [`load_production_archive_directory`], with an absent directory as
+/// `None` rather than an error.
+fn load_present_production_archive_directory(
+    store: &dyn ProductionArchiveStore,
+    root: &str,
+) -> Result<Option<ProductionArchiveIndexDirectoryV1>, CanwuError> {
+    let Some(directory): Option<ProductionArchiveIndexDirectoryV1> =
         load_encoded(store, PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE, root)?
-            .ok_or_else(|| invalid("production archive directory is unavailable"))?;
+    else {
+        return Ok(None);
+    };
     authenticate_production_archive_directory_identity(&directory)?;
     if directory.id != root {
         return Err(invalid("production archive directory identity differs"));
     }
-    Ok(directory)
+    Ok(Some(directory))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2539,6 +2991,11 @@ pub fn validate_production_archive(
     let mut lookup_root = None;
     let mut blob_ids = Vec::new();
     let mut entries = Vec::new();
+    // Under an archive horizon (G-138) the walk ends at its base; a
+    // directory missing on the way means the save predates a sweep.
+    let horizon = state.archive.horizon.as_ref();
+    let opted_in = state.limits.archive_horizon_min_age.is_some();
+    let mut reached_base = false;
     while let Some(root) = next {
         if !visited.insert(root.clone()) {
             return Err(invalid("production archive directory chain is cyclic"));
@@ -2553,7 +3010,24 @@ pub fn validate_production_archive(
         }
         let directory: ProductionArchiveIndexDirectoryV1 =
             load_encoded(store, PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE, &root)?
-                .ok_or_else(|| invalid("production archive head directory is unavailable"))?;
+                .ok_or_else(|| {
+                    if opted_in {
+                        CanwuError::new(
+                            ErrorCode::ArchiveBehindHorizon,
+                            format!(
+                                "production archive directory {root} is gone: the save with head {} predates the store's archive horizon",
+                                state.archive.directory_root.as_deref().unwrap_or("-")
+                            ),
+                        )
+                    } else {
+                        invalid("production archive head directory is unavailable")
+                    }
+                })?;
+        if directories == 1 && directory.horizon.as_ref() != horizon {
+            return Err(invalid(
+                "production archive head directory names another horizon than its root",
+            ));
+        }
         let closure = authenticate_production_archive_directory_closure(store, &directory)?;
         if directory.id != root
             || (
@@ -2614,9 +3088,27 @@ pub fn validate_production_archive(
                 .checked_sub(closure.residues)
                 .ok_or_else(|| invalid("production archive residue count underflowed"))?,
         );
+        if horizon.is_some_and(|horizon| horizon.base_root == root) {
+            reached_base = true;
+            break;
+        }
         next = directory.previous_root;
     }
-    if expected != (0, 0, 0, 0) || directories != state.archive.committed_batch_count {
+    let closes = match horizon {
+        // Behind the base the counts are the base's own; the chain from the
+        // base on is one commit per revision.
+        Some(horizon) => {
+            reached_base
+                && state
+                    .archive
+                    .committed_batch_count
+                    .checked_sub(horizon.base_revision)
+                    .and_then(|window| window.checked_add(1))
+                    == Some(directories)
+        }
+        None => expected == (0, 0, 0, 0) && directories == state.archive.committed_batch_count,
+    };
+    if !closes {
         return Err(invalid(
             "production archive directory chain does not close its authoritative counts",
         ));
@@ -2688,13 +3180,28 @@ pub fn validate_production_archive(
 /// archived key. [`crate::enqueue_production_archive`] establishes that for
 /// each commit it queues, and [`validate_production_archive`] checks it for
 /// the head of a restored root.
+///
+/// The answer (G-138): `Found` with the record; `Absent` for a key never
+/// archived, given only while no horizon has applied to the root, so it is
+/// exact; and, once a horizon has applied, `BehindHorizon` for a key the
+/// window does not hold. The index of a root with a horizon holds only the
+/// commits from its base on, and the root keeps no record of the keys behind
+/// it, so `BehindHorizon` means "not archived at or after the base; archived
+/// before it, or never". Treat it as "not available".
 pub fn archived_production_terminal_record(
     state: &ProductionState,
     store: &dyn ProductionArchiveStore,
     key: &ProductionTerminalArchiveKeyV1,
-) -> Result<Option<ProductionArchivedRecordV1>, CanwuError> {
+) -> Result<ArchivedRecordV1<ProductionArchivedRecordV1>, CanwuError> {
+    let miss = || match &state.archive.horizon {
+        Some(horizon) => ArchivedRecordV1::BehindHorizon(ArchiveBehindHorizonV1::new(
+            horizon.before,
+            horizon.base_revision,
+        )),
+        None => ArchivedRecordV1::Absent,
+    };
     let Some(root) = &state.archive.directory_root else {
-        return Ok(None);
+        return Ok(miss());
     };
     let directory = load_production_archive_directory(store, root)?;
     let Some(entry) = canwu_resource::find_resource_archive_lookup_entry(
@@ -2704,7 +3211,7 @@ pub fn archived_production_terminal_record(
     )
     .map_err(|error| lookup_error(&error))?
     else {
-        return Ok(None);
+        return Ok(miss());
     };
     let blob: ProductionArchiveBlobV1 =
         load_encoded(store, PRODUCTION_ARCHIVE_BLOB_NAMESPACE, &entry.blob_id)?
@@ -2751,7 +3258,7 @@ pub fn archived_production_terminal_record(
             "production archive lookup entry differs from its typed record",
         ));
     }
-    Ok(Some(record))
+    Ok(ArchivedRecordV1::Found(record))
 }
 
 /// The lookup pages a live run reads: the pages reachable from the index of
@@ -2804,16 +3311,53 @@ pub fn live_production_archive_lookup_pages<'a>(
 /// never drops a page that a restore, replay, or fork through that commit
 /// could read, and a host application that deleted superseded pages is not
 /// refused.
+///
+/// Under an archive horizon (G-138) a walk ends at a horizon base in
+/// `stops`, and a walk from a root under an applied horizon marks the
+/// lookup index of that root only: the commits after it give up their
+/// restore points (only the latest save lineage restores after a sweep), so
+/// their cumulative indexes leave. `roots` says for each root whether it is
+/// under an applied horizon: `Some(true)` or `Some(false)` from the
+/// production root it belongs to, `None` for a queued commit, which is
+/// under one when its directory carries a horizon whose base is in `stops`
+/// (an ordinary commit queued under the applied horizon), and not when it
+/// is a first or moved horizon commit not yet applied. Walks from roots not
+/// under a horizon run first, so a directory both kinds of walk reach
+/// always has its index marked, whatever the order of directory ids
+/// (review C7): a run without a horizon marks as before, a queued horizon
+/// commit included.
 pub(crate) fn reachable_production_archive_objects(
     store: &dyn ProductionArchiveStore,
-    mut roots: BTreeSet<String>,
+    roots: &BTreeMap<String, Option<bool>>,
     complete_roots: &BTreeSet<String>,
+    stops: &BTreeSet<String>,
     directory_bound: usize,
 ) -> Result<BTreeMap<&'static str, BTreeSet<String>>, CanwuError> {
     let mut objects = BTreeMap::<&'static str, BTreeSet<String>>::new();
     let mut lookup_roots = Vec::new();
     let mut visited = BTreeSet::new();
-    while let Some(root) = roots.pop_first() {
+    let mut flagged = Vec::with_capacity(roots.len());
+    for (root, under) in roots {
+        let under = match under {
+            Some(under) => *under,
+            None => load_encoded::<ProductionArchiveIndexDirectoryV1>(
+                store,
+                PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
+                root,
+            )?
+            .ok_or_else(|| invalid("production archive directory is unavailable"))?
+            .horizon
+            .is_some_and(|horizon| stops.contains(&horizon.base_root)),
+        };
+        flagged.push((root.clone(), under));
+    }
+    // The stack pops from the end: roots under a horizon go first so that
+    // they are walked last, and each kind keeps id order.
+    flagged.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
+    // Each pending walk names its directory and whether its root is under a
+    // horizon.
+    let mut pending = flagged;
+    while let Some((root, under_horizon)) = pending.pop() {
         if !visited.insert(root.clone()) {
             continue;
         }
@@ -2829,10 +3373,12 @@ pub(crate) fn reachable_production_archive_objects(
             return Err(invalid("production archive directory identity differs"));
         }
         authenticate_production_archive_directory(store, &directory)?;
-        lookup_roots.push((
-            !complete_roots.contains(&root),
-            directory.lookup_root.clone(),
-        ));
+        if !under_horizon || roots.contains_key(&root) {
+            lookup_roots.push((
+                !complete_roots.contains(&root),
+                directory.lookup_root.clone(),
+            ));
+        }
         objects
             .entry(PRODUCTION_ARCHIVE_BLOB_NAMESPACE)
             .or_default()
@@ -2845,12 +3391,15 @@ pub(crate) fn reachable_production_archive_objects(
             .entry(PRODUCTION_ARCHIVE_TEMPORAL_PAGE_NAMESPACE)
             .or_default()
             .extend(directory.temporal_pages.iter().cloned());
+        let at_base = stops.contains(&root);
         objects
             .entry(PRODUCTION_ARCHIVE_INDEX_DIRECTORY_NAMESPACE)
             .or_default()
             .insert(root);
-        if let Some(previous) = directory.previous_root {
-            roots.insert(previous);
+        if let Some(previous) = directory.previous_root
+            && !at_base
+        {
+            pending.push((previous, under_horizon));
         }
     }
     // Complete indexes first: a page they share with another index is then
@@ -2886,4 +3435,101 @@ fn load_encoded<T: DeserializeOwned>(
             })
         })
         .transpose()
+}
+
+impl ProductionArchiveRetentionHandleV1 {
+    /// This handle as an archive sweep sees it (G-138), for
+    /// [`canwu_api::archive_sweep_keep_set`].
+    #[must_use]
+    pub fn sweep_handle(&self) -> canwu_api::ArchiveSweepHandle {
+        canwu_api::ArchiveSweepHandle {
+            phase: match self.phase {
+                ProductionArchiveRetentionPhaseV1::Prepared => {
+                    canwu_api::ArchiveSweepHandlePhase::Prepared
+                }
+                ProductionArchiveRetentionPhaseV1::Verified => {
+                    canwu_api::ArchiveSweepHandlePhase::Verified
+                }
+                ProductionArchiveRetentionPhaseV1::DurableIngress => {
+                    canwu_api::ArchiveSweepHandlePhase::DurableIngress
+                }
+                ProductionArchiveRetentionPhaseV1::Committed
+                | ProductionArchiveRetentionPhaseV1::RejectedStale
+                | ProductionArchiveRetentionPhaseV1::Abandoned => {
+                    canwu_api::ArchiveSweepHandlePhase::Settled
+                }
+            },
+            objects: self.object_ids.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CanwuError, PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE, write_lookup_pages_in_chunks,
+    };
+
+    /// The chunk sizes `write_lookup_pages_in_chunks` flushes for pages of
+    /// the given byte lengths, under tiny budgets (G-138 review C8).
+    fn chunks(lengths: &[usize], max_objects: usize, max_bytes: usize) -> Vec<Vec<usize>> {
+        let ids: Vec<String> = (0..lengths.len()).map(|n| format!("page-{n}")).collect();
+        let mut flushed = Vec::new();
+        write_lookup_pages_in_chunks(
+            ids.iter()
+                .zip(lengths)
+                .map(|(id, length)| Ok::<_, CanwuError>((id.as_str(), vec![0_u8; *length]))),
+            max_objects,
+            max_bytes,
+            |chunk| {
+                assert!(chunk.iter().all(
+                    |(namespace, _, _)| *namespace == PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE
+                ));
+                flushed.push(chunk.iter().map(|(_, _, bytes)| bytes.len()).collect());
+                Ok(())
+            },
+        )
+        .expect("the pages are written");
+        flushed
+    }
+
+    #[test]
+    fn lookup_pages_are_written_in_chunks_within_both_budgets() {
+        // No pages write nothing.
+        assert!(chunks(&[], 3, 100).is_empty());
+        // Exactly the object budget is one chunk; one page more starts a
+        // second.
+        assert_eq!(chunks(&[10, 10, 10], 3, 100), vec![vec![10, 10, 10]]);
+        assert_eq!(
+            chunks(&[10, 10, 10, 10], 3, 100),
+            vec![vec![10, 10, 10], vec![10]]
+        );
+        // Exactly the byte budget fits; a last page past it starts a chunk.
+        assert_eq!(chunks(&[50, 50], 3, 100), vec![vec![50, 50]]);
+        assert_eq!(chunks(&[40, 40, 30], 3, 100), vec![vec![40, 40], vec![30]]);
+        // A page larger than the byte budget goes alone.
+        assert_eq!(
+            chunks(&[10, 150, 10], 3, 100),
+            vec![vec![10], vec![150], vec![10]]
+        );
+    }
+
+    #[test]
+    fn a_failed_chunk_stops_the_write() {
+        let ids = ["a", "b", "c"];
+        let mut calls = 0;
+        let error = write_lookup_pages_in_chunks(
+            ids.iter()
+                .map(|id| Ok::<_, CanwuError>((*id, vec![0_u8; 1]))),
+            1,
+            100,
+            |_| {
+                calls += 1;
+                Err(super::invalid("the store refused the chunk"))
+            },
+        )
+        .expect_err("the first failed chunk ends the write");
+        assert_eq!(calls, 1);
+        assert!(error.message.contains("refused"), "{error:?}");
+    }
 }

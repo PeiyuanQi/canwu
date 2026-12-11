@@ -488,8 +488,14 @@ lookup index keeps the per-operation check for an archived operation key
 independent of the number of commits. Since 0.16.0 the root persists as a
 live root and one record per hot terminal bucket, so a boundary reads and
 writes only the live root and the buckets of the records it touches, costs
-the same at every backlog, and reads nothing of the root when it has nothing
-for the resource plugin. Since 0.16.0 no packet a host or a
+the same at every backlog, and reads only the expiry index of the live root
+when it has nothing for the resource plugin. Since 0.31.0 a demand expires
+at its `expires_at` instant without an allocation pass: the lifecycle
+sweeps due demands in every boundary it runs in, before and after the
+boundary's operations, and wakes itself at the earliest expiry instant;
+while the archive room cannot hold a due demand's closure, the demand stays
+open and the boundary of the resource write that frees room expires it.
+Since 0.16.0 no packet a host or a
 holder can send fails a resource boundary: a packet whose result has no room,
 whose operation key another request holds, or that fails its settlement
 checks is skipped with a named reason and sent again, scheduled work another

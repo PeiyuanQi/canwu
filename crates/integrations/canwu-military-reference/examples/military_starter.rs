@@ -163,6 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         scouts: 10,
                         evidence: Vec::new(),
                     }),
+                    wave_men: None,
                 })),
             )?,
         ],
@@ -268,6 +269,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     interceptor: None,
                     night: Some(true),
                     defenders: None,
+                    wave_men: None,
+                    intercept_sum_bp: None,
                 },
             )?);
         }

@@ -19,8 +19,8 @@
 mod support;
 
 use canwu_api::{
-    ArchiveStore, BoundaryRequest, Canwu, CompactedCanwu, EntityRef, ErrorCode, GovernmentId,
-    KnowledgeHolderRef, PersonId, SimTime,
+    ArchiveStore, ArchivedRecordV1, BoundaryRequest, Canwu, CompactedCanwu, EntityRef, ErrorCode,
+    GovernmentId, KnowledgeHolderRef, PersonId, SimTime,
 };
 use canwu_fiscal::{
     FISCAL_ARCHIVE_BLOB_NAMESPACE, FISCAL_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
@@ -117,7 +117,7 @@ fn lookup(
     canwu: &Canwu,
     store: &MemoryArchiveStore,
     key: &FiscalArchiveKeyV1,
-) -> Option<FiscalArchivedRecordV1> {
+) -> ArchivedRecordV1<FiscalArchivedRecordV1> {
     archived_fiscal_record(&fiscal_state(canwu), store, key).expect("an archive lookup")
 }
 
@@ -266,7 +266,7 @@ fn a_closed_book_takes_only_findings_and_leaves_the_state_with_its_totals() {
     assert_eq!(state.archive.archived_book_count, 1);
     assert_eq!(state.archive.archived_totals_count, 1);
 
-    let Some(FiscalArchivedRecordV1::Book(book)) =
+    let ArchivedRecordV1::Found(FiscalArchivedRecordV1::Book(book)) =
         lookup(&canwu, &store, &book_key(&scope, "2026"))
     else {
         panic!("the archived book resolves");
@@ -282,14 +282,17 @@ fn a_closed_book_takes_only_findings_and_leaves_the_state_with_its_totals() {
         ),
         (100, 40, 60)
     );
-    let Some(FiscalArchivedRecordV1::InstitutionTotals(totals)) =
+    let ArchivedRecordV1::Found(FiscalArchivedRecordV1::InstitutionTotals(totals)) =
         lookup(&canwu, &store, &totals_key("2026"))
     else {
         panic!("the institution's totals resolve");
     };
     assert_eq!(totals.books, 1);
     assert_eq!(totals.totals, book.totals);
-    assert_eq!(lookup(&canwu, &store, &book_key(&scope, "2027")), None);
+    assert_eq!(
+        lookup(&canwu, &store, &book_key(&scope, "2027")),
+        ArchivedRecordV1::Absent
+    );
     audit_fiscal_archive(&store, &state).expect("the archive audits");
 
     // No new book at or below either watermark: not in the archived scope,
@@ -342,12 +345,15 @@ fn institution_totals_are_archived_once_by_the_commit_that_empties_the_cycle() {
     let entry = office_cycle(&canwu, "2026").expect("2026 is still hot");
     assert_eq!((entry.hot_books, entry.archived_books), (1, 1));
     assert_eq!(entry.archived_totals[0].assessed, 100);
-    assert_eq!(lookup(&canwu, &store, &totals_key("2026")), None);
+    assert_eq!(
+        lookup(&canwu, &store, &totals_key("2026")),
+        ArchivedRecordV1::Absent
+    );
 
     // The second empties the cycle and archives the totals of both.
     archive(&mut canwu, &store, 1);
     assert!(office_cycle(&canwu, "2026").is_none());
-    let Some(FiscalArchivedRecordV1::InstitutionTotals(totals)) =
+    let ArchivedRecordV1::Found(FiscalArchivedRecordV1::InstitutionTotals(totals)) =
         lookup(&canwu, &store, &totals_key("2026"))
     else {
         panic!("the totals of 2026");
@@ -403,7 +409,7 @@ fn institution_totals_are_archived_once_by_the_commit_that_empties_the_cycle() {
         Some("2027")
     );
     for (cycle, assessed) in [("2025", 400), ("2026", 300), ("2027", 300)] {
-        let Some(FiscalArchivedRecordV1::InstitutionTotals(totals)) =
+        let ArchivedRecordV1::Found(FiscalArchivedRecordV1::InstitutionTotals(totals)) =
             lookup(&canwu, &store, &totals_key(cycle))
         else {
             panic!("the totals of {cycle}");
@@ -463,11 +469,11 @@ fn a_commit_spans_several_blobs_and_the_index_is_cumulative() {
                     &store,
                     &book_key(&treasury_scope(scope), &cycle.to_string())
                 ),
-                Some(FiscalArchivedRecordV1::Book(_))
+                ArchivedRecordV1::Found(FiscalArchivedRecordV1::Book(_))
             ));
         }
     }
-    let Some(FiscalArchivedRecordV1::MaintenanceReceipt(head_receipt)) = lookup(
+    let ArchivedRecordV1::Found(FiscalArchivedRecordV1::MaintenanceReceipt(head_receipt)) = lookup(
         &canwu,
         &store,
         &FiscalArchiveKeyV1::MaintenanceReceipt {
@@ -937,7 +943,7 @@ fn a_continuation_restored_run_archives_citations_newer_than_its_base_until_it_s
         CompactedCanwu::from_continuation_checkpoint_verified(checkpoint, &hash, &plugins)
             .expect("the save after the commit restores");
     assert_eq!(again.checkpoint_hash(), restored.checkpoint_hash());
-    let Some(FiscalArchivedRecordV1::Book(archived)) = archived_fiscal_record(
+    let ArchivedRecordV1::Found(FiscalArchivedRecordV1::Book(archived)) = archived_fiscal_record(
         &sealed_fiscal_state(&again),
         &store,
         &book_key(&scope, "2026"),

@@ -2736,8 +2736,18 @@ fn archive_resource_input(
     store: &TestProductionArchiveStore,
     input: &ResourceInputBinding,
 ) {
+    archive_resource_input_with(resource, store, input, Vec::new());
+}
+
+/// [`archive_resource_input`] whose first archive commit also holds `extra`.
+fn archive_resource_input_with(
+    resource: &mut ResourceState,
+    store: &TestProductionArchiveStore,
+    input: &ResourceInputBinding,
+    extra: Vec<canwu_resource::ResourceTerminalArchiveRecordV1>,
+) {
     let (consumption, outcome) = archived_resource_input_payloads(input);
-    let records = vec![
+    let mut records = vec![
         canwu_resource::ResourceTerminalArchiveRecordV1 {
             key: canwu_resource::ResourceTerminalRecordKeyV1::Consumption(
                 input.consumption.id.clone(),
@@ -2763,6 +2773,8 @@ fn archive_resource_input(
             payload: canwu_resource::ResourceTerminalArchivePayloadV1::Outcome(outcome),
         },
     ];
+    records.extend(extra);
+    let record_count = u64::try_from(records.len()).expect("record count");
     let mut blob = canwu_resource::ResourceArchiveBlobV1 {
         format_version: 1,
         expected_source_root: "c".repeat(64),
@@ -2816,7 +2828,7 @@ fn archive_resource_input(
         membership_pages: vec![membership.id.clone()],
         temporal_pages: vec![temporal.id.clone()],
         blob_ids: vec![blob.content_id.clone()],
-        archived_record_count: 2,
+        archived_record_count: record_count,
         lookup_root: lookup.root.clone(),
         semantic_digest: String::new(),
     };
@@ -2861,11 +2873,36 @@ fn archive_resource_input(
     }
     resource.archive_head.revision = 1;
     resource.archive_head.directory_root = Some(directory.id);
-    resource.archive_head.archived_record_count = 2;
+    resource.archive_head.archived_record_count = record_count;
     resource.archive_head.semantic_digest.clear();
     resource.archive_head.semantic_digest =
         canwu_resource::canonical_digest("canwu.resource.archive-head.v1", &resource.archive_head)
             .expect("resource archive head digest");
+}
+
+/// Gives `leg` the canonical digest an archived allocation leg must carry.
+fn seal_allocation_leg(leg: &mut ResourceAllocationLeg) {
+    leg.semantic_digest.clear();
+    leg.semantic_digest =
+        canwu_resource::canonical_digest("canwu.resource.allocation-leg.v1", &*leg)
+            .expect("allocation leg digest");
+}
+
+/// The archive record of the sealed allocation leg `leg`.
+fn archived_allocation_leg_record(
+    leg: &ResourceAllocationLeg,
+    terminal_sequence: u64,
+) -> canwu_resource::ResourceTerminalArchiveRecordV1 {
+    canwu_resource::ResourceTerminalArchiveRecordV1 {
+        key: canwu_resource::ResourceTerminalRecordKeyV1::AllocationLeg(leg.id.clone()),
+        operation_key: leg.operation_key.clone(),
+        quantity: leg.quantity,
+        remainder: 0,
+        exact_evidence: Vec::new(),
+        semantic_digest: leg.semantic_digest.clone(),
+        terminal_sequence,
+        payload: canwu_resource::ResourceTerminalArchivePayloadV1::AllocationLeg(leg.clone()),
+    }
 }
 
 fn canonicalize_archived_resource_input(input: &mut ResourceInputBinding) {
@@ -5203,34 +5240,12 @@ fn active_production_continuation_resolves_compacted_resource_evidence_from_arch
     );
 }
 
-#[test]
-fn restored_active_project_advances_through_canonical_ingress_with_resource_archive() {
-    let (mut production, holder, site_id, facility_id) = base_state();
-    production
-        .facilities
-        .get_mut(&facility_id)
-        .expect("facility")
-        .lifecycle = FacilityLifecycle::Planned;
-    let process_id = ProcessRevisionId::new("production:household-process:v1").expect("process");
-    production
-        .processes
-        .get_mut(&process_id)
-        .expect("process")
-        .requirements
-        .clear();
-    let mut project = facility_project(
-        &mut production,
-        &holder,
-        &site_id,
-        &facility_id,
-        &process_id,
-        "canonical-archived-continuation",
-        FacilityProjectKind::Construction,
-        SimTime::EPOCH,
-    );
-    project.evidence.clear();
-    canonicalize_archived_resource_input(&mut project.inputs[0]);
-
+/// A technology binding a restored facility project validates against: the
+/// technique spec, its revision, and a qualification of `holder`, with the
+/// three records the scenario must hold.
+fn restorable_project_technology(
+    holder: &KnowledgeHolderRef,
+) -> (TechnologyEvidenceBinding, [canwu_api::DomainRecord; 3]) {
     let technique_spec_id = "technology:canonical-project-spec";
     let technique_revision_id = "technology:canonical-project-revision";
     let qualification_id = "technology:canonical-project-qualification";
@@ -5298,7 +5313,7 @@ fn restored_active_project_advances_through_canonical_ingress_with_resource_arch
             ),
         }],
     };
-    project.technology = TechnologyEvidenceBinding {
+    let binding = TechnologyEvidenceBinding {
         technique_revision: version::<canwu_technology::TechniqueRevision>(technique_revision_id),
         capability_qualification: Some(version::<canwu_technology::CapabilityQualification>(
             qualification_id,
@@ -5311,6 +5326,39 @@ fn restored_active_project_advances_through_canonical_ingress_with_resource_arch
         )
         .expect("technology binding digest"),
     };
+    (binding, [technique_spec, technique_revision, qualification])
+}
+
+#[test]
+fn restored_active_project_advances_through_canonical_ingress_with_resource_archive() {
+    let (mut production, holder, site_id, facility_id) = base_state();
+    production
+        .facilities
+        .get_mut(&facility_id)
+        .expect("facility")
+        .lifecycle = FacilityLifecycle::Planned;
+    let process_id = ProcessRevisionId::new("production:household-process:v1").expect("process");
+    production
+        .processes
+        .get_mut(&process_id)
+        .expect("process")
+        .requirements
+        .clear();
+    let mut project = facility_project(
+        &mut production,
+        &holder,
+        &site_id,
+        &facility_id,
+        &process_id,
+        "canonical-archived-continuation",
+        FacilityProjectKind::Construction,
+        SimTime::EPOCH,
+    );
+    project.evidence.clear();
+    canonicalize_archived_resource_input(&mut project.inputs[0]);
+
+    let (technology, technology_records) = restorable_project_technology(&holder);
+    project.technology = technology;
     let project_id = project.id.clone();
     let acquisition = project.completion_certificate.acquisition.clone();
     production
@@ -5372,9 +5420,7 @@ fn restored_active_project_advances_through_canonical_ingress_with_resource_arch
     scenario
         .domain_records
         .extend(resource.into_records().expect("resource archive root"));
-    scenario
-        .domain_records
-        .extend([technique_spec, technique_revision, qualification]);
+    scenario.domain_records.extend(technology_records);
     let production_plugin = ProductionPlugin;
     let resource_plugin = ResourcePlugin::default();
     let technology_plugin = canwu_technology::TechnologyPlugin;
@@ -5625,6 +5671,254 @@ fn restored_active_project_advances_through_canonical_ingress_with_resource_arch
         .is_err(),
         "restored continuation must reject a tampered resource archive provider"
     );
+}
+
+/// Engine finding e-prd-leg (0.31.0): a facility project holds a consumed
+/// resource input whose demand closed, so the input's allocation leg is an
+/// archive candidate (as `mark_terminal_demand_closure` makes every leg of a
+/// closed demand one), and an ordinary resource archive commit takes it while
+/// the project still holds the input. Snapshot, checkpoint journal, replay,
+/// and continuation restores read the leg from the resource archive, as they
+/// read the input's consumption and outcome; an archived leg of another
+/// version, or one released rather than consumed, is still refused.
+#[test]
+fn a_held_input_whose_consumed_leg_was_archived_restores_from_the_resource_archive() {
+    let (mut production, holder, site_id, facility_id) = base_state();
+    production
+        .facilities
+        .get_mut(&facility_id)
+        .expect("facility")
+        .lifecycle = FacilityLifecycle::Planned;
+    let process_id = ProcessRevisionId::new("production:household-process:v1").expect("process");
+    production
+        .processes
+        .get_mut(&process_id)
+        .expect("process")
+        .requirements
+        .clear();
+    let mut project = facility_project(
+        &mut production,
+        &holder,
+        &site_id,
+        &facility_id,
+        &process_id,
+        "archived-input-leg",
+        FacilityProjectKind::Construction,
+        SimTime::EPOCH,
+    );
+    project.evidence.clear();
+    let (technology, technology_records) = restorable_project_technology(&holder);
+    project.technology = technology;
+
+    // The resource root: the input's consumption and outcome are in the
+    // resource archive already, and its consumed leg is hot, with the
+    // canonical digest an archived leg carries, and an archive candidate.
+    let mut resource = resource_state_for_project(&production, &project);
+    let leg_id = project.inputs[0].allocation_leg.id.clone();
+    let leg_key = canwu_resource::ResourceTerminalRecordKeyV1::AllocationLeg(leg_id.clone());
+    let mut leg = resource
+        .allocation_legs
+        .get(&leg_id)
+        .cloned()
+        .expect("consumed input leg");
+    seal_allocation_leg(&mut leg);
+    resource.allocation_legs.insert(leg_id.clone(), leg.clone());
+    project.inputs[0].allocation_leg = ResourceAllocationLegVersionV1::from(&leg);
+    // The archived outcome's request embeds the exact leg, digest included.
+    canonicalize_archived_resource_input(&mut project.inputs[0]);
+    let sequence = resource.next_admitted_sequence;
+    resource.next_admitted_sequence = sequence + 1;
+    resource
+        .terminal_archive_candidates
+        .insert(sequence, leg_key.clone());
+    resource
+        .refresh_hot_terminal_ledger()
+        .expect("hot terminal ledger with the consumed leg");
+    let store = TestProductionArchiveStore::default();
+    archive_resource_input(&mut resource, &store, &project.inputs[0]);
+    resource
+        .validate()
+        .expect("resource root whose consumed input leg is an archive candidate");
+
+    let project_id = project.id.clone();
+    for (label, operation) in [
+        (
+            "create",
+            ProductionOperation::CreateFacilityProject {
+                project: project.clone(),
+            },
+        ),
+        (
+            "authorize",
+            ProductionOperation::AuthorizeFacilityProject {
+                project: project_id.clone(),
+            },
+        ),
+    ] {
+        production
+            .apply_operation(
+                &command(
+                    &production,
+                    &holder,
+                    &format!("production:archived-input-leg:{label}"),
+                    operation,
+                ),
+                SimTime::EPOCH,
+            )
+            .expect("archived input leg project fixture");
+    }
+    let mut scenario = scenario_with_production(production);
+    scenario
+        .domain_records
+        .extend(resource.into_records().expect("resource root"));
+    scenario.domain_records.extend(technology_records);
+    let production_plugin = ProductionPlugin;
+    let resource_plugin = ResourcePlugin::default();
+    let technology_plugin = canwu_technology::TechnologyPlugin;
+    let plugins: [&dyn canwu_api::SimulationPlugin; 3] =
+        [&production_plugin, &resource_plugin, &technology_plugin];
+    let mut canwu =
+        Canwu::new_with_plugins(218, scenario, &plugins).expect("archived input leg runtime");
+    from_production_snapshot_json_with_archives(
+        &canwu.snapshot_json().expect("snapshot with the hot leg"),
+        &plugins,
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    )
+    .expect("the project restores while its consumed leg is hot");
+
+    // An ordinary resource archive commit takes the leg.
+    let (_, before) = canwu_resource::resource_state(&canwu)
+        .expect("resource query before the archive commit")
+        .expect("resource state before the archive commit");
+    let commit = before
+        .prepare_resource_archive(before.terminal_archive_candidates.len(), &store)
+        .expect("prepare the resource archive commit");
+    assert!(commit.selected.contains(&leg_key));
+    canwu_resource::enqueue_resource_archive(&mut canwu, &commit, &store)
+        .expect("enqueue the resource archive commit");
+    settle_at_epoch(&mut canwu, "resource archive commit boundary");
+    let (_, after) = canwu_resource::resource_state(&canwu)
+        .expect("resource query after the archive commit")
+        .expect("resource state after the archive commit");
+    assert!(
+        !after.allocation_legs.contains_key(&leg_id),
+        "the archive commit took the consumed leg out of the hot root"
+    );
+    let input = production_state(&canwu).facility_projects[&project_id].inputs[0].clone();
+    assert_eq!(
+        input.allocation_leg.id, leg_id,
+        "the project still holds the input"
+    );
+
+    // Every restore reads the leg from the archive.
+    let snapshot = canwu
+        .snapshot_json()
+        .expect("snapshot with the archived leg");
+    let mut restored = from_production_snapshot_json_with_archives(
+        &snapshot,
+        &plugins,
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    )
+    .expect("snapshot restore reads the archived consumed leg");
+    from_production_checkpoint_journal_with_archives(
+        canwu.checkpoint_journal().expect("checkpoint journal"),
+        &plugins,
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    )
+    .expect("checkpoint journal restore reads the archived consumed leg");
+    replay_production_from_journal_with_archives(
+        &plugins,
+        &canwu.replay_journal(),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    )
+    .expect("replay reads the archived consumed leg");
+    let (checkpoint, continuation_hash) = canwu
+        .continuation_checkpoint()
+        .expect("continuation checkpoint");
+    let continued = canwu_api::CompactedCanwu::from_continuation_checkpoint_verified(
+        checkpoint,
+        &continuation_hash,
+        &plugins,
+    )
+    .expect("continuation restore");
+    let (_, continued_resource) = canwu_resource::resource_state(&continued)
+        .expect("continued resource query")
+        .expect("continued resource state");
+    validate_production_resource_continuation(&continued_resource, &store, &input)
+        .expect("the continued run's input check reads the archived consumed leg");
+    enqueue_production_resource_continuation(&mut restored, &project_id, &store)
+        .expect("the continuation witness reads the archived consumed leg");
+    settle_at_epoch(&mut restored, "continuation witness boundary");
+    assert!(
+        production_state(&restored)
+            .resource_continuation_witnesses
+            .contains_key(&project_id)
+    );
+    from_production_snapshot_json_with_archives(
+        &restored.snapshot_json().expect("witnessed snapshot"),
+        &plugins,
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    )
+    .expect("the witnessed project restores with its leg archived");
+
+    // An archived leg of another version is refused.
+    let mut other_version = input.clone();
+    other_version.allocation_leg.revision = ResourceRevision::new(2).expect("revision");
+    let error = validate_production_resource_continuation(&after, &store, &other_version)
+        .expect_err("an archived leg of another version is refused");
+    assert!(
+        error
+            .message
+            .contains("differs from its exact resource binding"),
+        "{error}"
+    );
+    // An archived leg that was released, not consumed, is refused; the same
+    // archive with the consumed leg is accepted.
+    let archived = canwu_resource::archived_resource_terminal_record(&after, &store, &leg_key)
+        .expect("archived leg lookup")
+        .expect("archived leg");
+    let canwu_resource::ResourceTerminalArchivePayloadV1::AllocationLeg(archived_leg) =
+        archived.payload
+    else {
+        panic!("the archived leg has the allocation leg payload");
+    };
+    assert_eq!(archived_leg, leg);
+    for (status, accepted) in [
+        (AllocationLegStatus::Consumed, true),
+        (AllocationLegStatus::Released, false),
+    ] {
+        let mut archived_leg = archived_leg.clone();
+        archived_leg.status = status;
+        seal_allocation_leg(&mut archived_leg);
+        let mut bound = input.clone();
+        bound.allocation_leg = ResourceAllocationLegVersionV1::from(&archived_leg);
+        canonicalize_archived_resource_input(&mut bound);
+        let mut root = ResourceState::empty(ResourceLimitsV1::canonical()).expect("resource state");
+        let archive = TestProductionArchiveStore::default();
+        archive_resource_input_with(
+            &mut root,
+            &archive,
+            &bound,
+            vec![archived_allocation_leg_record(&archived_leg, 3)],
+        );
+        let checked = validate_production_resource_continuation(&root, &archive, &bound);
+        if accepted {
+            checked.expect("an archived consumed leg is accepted");
+        } else {
+            let error = checked.expect_err("an archived released leg is refused");
+            assert!(
+                error
+                    .message
+                    .contains("differs from its exact resource binding"),
+                "{error}"
+            );
+        }
+    }
 }
 
 #[test]

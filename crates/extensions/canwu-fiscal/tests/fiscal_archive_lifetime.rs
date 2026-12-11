@@ -16,7 +16,7 @@
 
 mod support;
 
-use canwu_api::{Canwu, EntityRef, PersonId, ResourceId};
+use canwu_api::{ArchivedRecordV1, Canwu, EntityRef, PersonId, ResourceId};
 use canwu_fiscal::{
     FiscalAction, FiscalActionDisposition, FiscalAppointmentDecision, FiscalAppointmentParty,
     FiscalAppointmentPolicy, FiscalArchiveIngressReceiptV1, FiscalArchiveKeyV1,
@@ -460,15 +460,17 @@ fn run(rounds: usize) -> Run {
         "resolved proposals stay bounded"
     );
     for index in 0..cycles {
-        let Some(FiscalArchivedRecordV1::InstitutionTotals(totals)) = archived_fiscal_record(
-            &state,
-            &store,
-            &FiscalArchiveKeyV1::InstitutionTotals {
-                institution: treasury(),
-                accounting_cycle_id: cycle(index),
-            },
-        )
-        .expect("a lookup") else {
+        let ArchivedRecordV1::Found(FiscalArchivedRecordV1::InstitutionTotals(totals)) =
+            archived_fiscal_record(
+                &state,
+                &store,
+                &FiscalArchiveKeyV1::InstitutionTotals {
+                    institution: treasury(),
+                    accounting_cycle_id: cycle(index),
+                },
+            )
+            .expect("a lookup")
+        else {
             panic!("the totals of cycle {index}");
         };
         assert_eq!(totals.books, u32::try_from(SCOPES).expect("scopes"));

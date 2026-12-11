@@ -543,10 +543,30 @@ fn validate_resource_input_restore(
     resource_archive: Option<&dyn canwu_resource::ResourceArchiveStore>,
     input: &crate::ResourceInputBinding,
 ) -> Result<(), CanwuError> {
-    let leg = resource_state
-        .allocation_legs
-        .get(&input.allocation_leg.id)
-        .ok_or_else(|| invalid("production input allocation leg is unavailable at restore"))?;
+    // A consumed leg of a closed demand is an archive candidate with its
+    // demand's closure, so an ordinary resource archive commit can take it
+    // while this input is still held: it is then read from the archive, as
+    // the consumption and the outcome below are.
+    let archived_leg;
+    let leg = if let Some(leg) = resource_state.allocation_legs.get(&input.allocation_leg.id) {
+        leg
+    } else {
+        let archived = exact_resource_archive_record(
+            resource_state,
+            resource_archive,
+            &canwu_resource::ResourceTerminalRecordKeyV1::AllocationLeg(
+                input.allocation_leg.id.clone(),
+            ),
+        )?;
+        let canwu_resource::ResourceTerminalArchivePayloadV1::AllocationLeg(leg) = archived.payload
+        else {
+            return Err(invalid(
+                "archived production input has the wrong typed allocation leg payload",
+            ));
+        };
+        archived_leg = leg;
+        &archived_leg
+    };
     if canwu_resource::ResourceAllocationLegVersionV1::from(leg) != input.allocation_leg
         || leg.status != canwu_resource::AllocationLegStatus::Consumed
     {
@@ -594,6 +614,16 @@ fn validate_resource_input_restore(
     )
 }
 
+/// Checks one production resource input against its exact resource
+/// evidence: the consumed allocation leg, the consumption, and the consume
+/// outcome, each read from hot `resource_state` or else from the lookup index
+/// of its resource archive head in `resource_archive`, as restore reads them.
+///
+/// It audits nothing: it trusts that `resource_archive` holds the archive
+/// `resource_state` names. The restore wrappers
+/// ([`from_production_snapshot_json_with_archives`] and the others) audit the
+/// store first, and [`crate::enqueue_production_resource_continuation`]
+/// authenticates the archive head it reads.
 pub fn validate_production_resource_continuation(
     resource_state: &canwu_resource::ResourceState,
     resource_archive: &dyn canwu_resource::ResourceArchiveStore,

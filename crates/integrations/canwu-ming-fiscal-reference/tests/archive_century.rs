@@ -181,6 +181,7 @@ fn a_century_with_an_archive_cadence_keeps_the_fiscal_records_bounded() {
                 },
             )
             .expect("a lookup")
+            .found()
         })
         .expect("the first year's book");
     let FiscalArchivedRecordV1::Book(first) = first else {

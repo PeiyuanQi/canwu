@@ -447,6 +447,18 @@ fn assert_restore_and_replay_with_plugins(canwu: &Canwu, plugins: &[&dyn Simulat
 
 #[must_use]
 pub fn catalog() -> CompiledFiscalCatalog {
+    catalog_with_regions(&[])
+}
+
+/// The fixture catalog with `extra` regions besides `region.a`: regions no
+/// rule or transition covers, where a scope may still be bound.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn catalog_with_regions(extra: &[&str]) -> CompiledFiscalCatalog {
+    let region_ids: Vec<String> = std::iter::once("region.a")
+        .chain(extra.iter().copied())
+        .map(str::to_owned)
+        .collect();
     let window = HistoricalYearWindow {
         start: 100,
         end: 200,
@@ -461,7 +473,7 @@ pub fn catalog() -> CompiledFiscalCatalog {
             title: "Gap fixture".to_owned(),
             historical_scope: window.clone(),
             period_ids: vec!["period.a".to_owned()],
-            region_ids: vec!["region.a".to_owned()],
+            region_ids: region_ids.clone(),
             mechanisms: vec![FiscalMechanism::LandTax],
         },
         periods: vec![FiscalPeriodDefinition {
@@ -470,10 +482,13 @@ pub fn catalog() -> CompiledFiscalCatalog {
             window: window.clone(),
             branch: None,
         }],
-        regions: vec![FiscalRegionDefinition {
-            id: "region.a".to_owned(),
-            label: "Fixture region".to_owned(),
-        }],
+        regions: region_ids
+            .into_iter()
+            .map(|id| FiscalRegionDefinition {
+                id,
+                label: "Fixture region".to_owned(),
+            })
+            .collect(),
         institutions: Vec::new(),
         rules: [(RULE, "Land levy"), (REFORMED_RULE, "Reformed land levy")]
             .into_iter()
@@ -514,7 +529,12 @@ pub fn catalog() -> CompiledFiscalCatalog {
             provenance_ids: provenance.clone(),
             confidence: HistoricalConfidence::Medium,
         }],
-        coverage: vec![FiscalCoverageDeclaration {
+        // A supported cell needs a definition whose jurisdiction holds its
+        // region, and no rule or transition holds an extra region; so the
+        // extra regions, when there are any, are declared explicitly unknown
+        // above the supported declaration. Without extra regions the catalog
+        // is the one every other suite uses.
+        coverage: std::iter::once(FiscalCoverageDeclaration {
             id: "coverage.a".to_owned(),
             priority: 1,
             selector: FiscalCoverageSelector {
@@ -528,8 +548,21 @@ pub fn catalog() -> CompiledFiscalCatalog {
                 REFORMED_RULE.to_owned(),
                 REFORM.to_owned(),
             ]),
+            provenance_ids: provenance.clone(),
+        })
+        .chain((!extra.is_empty()).then(|| FiscalCoverageDeclaration {
+            id: "coverage.extra".to_owned(),
+            priority: 2,
+            selector: FiscalCoverageSelector {
+                period_ids: BTreeSet::new(),
+                region_ids: extra.iter().map(|region| (*region).to_owned()).collect(),
+                mechanisms: BTreeSet::new(),
+            },
+            status: FiscalCoverageStatus::ExplicitUnknown,
+            definition_ids: BTreeSet::new(),
             provenance_ids: provenance,
-        }],
+        }))
+        .collect(),
         provenance: vec![FiscalProvenance {
             id: "source.fixture".to_owned(),
             citation: "Synthetic fixture".to_owned(),

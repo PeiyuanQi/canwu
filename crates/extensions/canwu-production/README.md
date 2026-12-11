@@ -292,7 +292,25 @@ package-owned archive protocol:
   archived record (`lookup_root`), in the page format of the resource
   archive's index and stored under `PRODUCTION_ARCHIVE_LOOKUP_PAGE_NAMESPACE`.
   `archived_production_terminal_record` reads the head directory, one page per
-  index level, and on a hit one blob, whatever the number of commits.
+  index level, and on a hit one blob, whatever the number of commits. Since
+  0.31.0 it returns `canwu_api::ArchivedRecordV1`: `Found`, `BehindHorizon`,
+  or `Absent`.
+- Since 0.31.0 a root whose limits set `archive_horizon_min_age` can take an
+  archive horizon. Applied commits are stamped from boundary time, and a
+  horizon commit (`prepare_production_archive_horizon`) moves the archive's
+  base to the newest commit stamped before `now − min_age`. Its lookup index
+  covers the base onward, and walks and audits stop at the base. Once a
+  horizon has applied, every lookup miss is `BehindHorizon`, a key never
+  archived included. The host sweeps its store with
+  `canwu_api::archive_sweep_keep_set` and the floor from
+  `production_archive_sweep_floor`, deleting only in the namespaces of the
+  registered archive plugins (production's own are the five
+  `PRODUCTION_ARCHIVE_*_NAMESPACE`s); decision blobs, decision bucket pages,
+  state pages, and evidence segments in the same store are outside the sweep
+  (the helper's rustdoc, step 4), and runs
+  `check_production_archive_restore` on every load; after a sweep only the
+  latest save lineage restores. Without the limit nothing changes. The
+  contract is `docs/proposals/archive-horizon.md`.
 - The maintenance receipt of an applied commit is an archive candidate, and
   the next commit archives it first, so the root holds at most one and a run
   can make any number of commits. The receipt of a stale commit is not a

@@ -226,12 +226,23 @@ fn step_key<K: Ord + Clone>(
     key: &K,
     add: bool,
 ) -> Result<(), ResourceError> {
+    step_key_amount(map, key, 1, add)
+}
+
+/// Counts `amount` under `key` in or out, removing a count that falls to
+/// zero, so a map holds positive counts only.
+fn step_key_amount<K: Ord + Clone>(
+    map: &mut BTreeMap<K, u64>,
+    key: &K,
+    amount: u64,
+    add: bool,
+) -> Result<(), ResourceError> {
     if add {
         let count = map.entry(key.clone()).or_default();
-        *count = count.checked_add(1).ok_or(ResourceError::Overflow)?;
+        *count = count.checked_add(amount).ok_or(ResourceError::Overflow)?;
     } else {
         let count = map.get_mut(key).ok_or(ResourceError::Overflow)?;
-        *count = count.checked_sub(1).ok_or(ResourceError::Overflow)?;
+        *count = count.checked_sub(amount).ok_or(ResourceError::Overflow)?;
         if *count == 0 {
             map.remove(key);
         }
@@ -452,6 +463,54 @@ impl ResourceLiveLedgerV1 {
     /// Whether the ledger counts no record: every live record is attached.
     fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// Counts every record `other` counts in or out, field by field.
+    fn merge(&mut self, other: &Self, add: bool) -> Result<(), ResourceError> {
+        let Self {
+            accounts,
+            balance,
+            account_floor_policies,
+            access_grants,
+            definitions,
+            units,
+            custodians,
+            partitions,
+            admission_epochs,
+            partition_reserved_pending_slots,
+            partition_guaranteed_units,
+            bytes,
+        } = other;
+        for (value, amount) in [
+            (&mut self.accounts, *accounts),
+            (&mut self.access_grants, *access_grants),
+            (&mut self.definitions, *definitions),
+            (&mut self.units, *units),
+            (&mut self.custodians, *custodians),
+            (&mut self.partitions, *partitions),
+            (&mut self.admission_epochs, *admission_epochs),
+            (
+                &mut self.partition_reserved_pending_slots,
+                *partition_reserved_pending_slots,
+            ),
+            (
+                &mut self.partition_guaranteed_units,
+                *partition_guaranteed_units,
+            ),
+            (&mut self.bytes, *bytes),
+        ] {
+            step_amount(value, amount, add)?;
+        }
+        self.balance = if add {
+            self.balance.checked_add(*balance)
+        } else {
+            self.balance.checked_sub(*balance)
+        }
+        .ok_or(ResourceError::Overflow)?;
+        for (policy, count) in account_floor_policies {
+            step_key_amount(&mut self.account_floor_policies, policy, *count, add)?;
+        }
+        Ok(())
     }
 }
 
@@ -1663,6 +1722,55 @@ impl ResourceState {
         Ok(())
     }
 
+    /// Takes the attached hot terminal record `entry` out of the state, the
+    /// inverse of [`Self::attach_hot_terminal`]: its candidate entry, its
+    /// body, and a reservation's place in the reservation index. A demand's
+    /// reservations are records of their own and stay, and so does the
+    /// ledger.
+    fn take_attached_hot_terminal(&mut self, entry: &ResourceHotTerminalEntryV1) {
+        self.terminal_archive_candidates.remove(&entry.sequence);
+        if let ResourceTerminalRecordKeyV1::Demand(id) = &entry.key {
+            self.demands.remove(id);
+        } else {
+            self.detach_hot_terminal(&entry.key);
+        }
+    }
+
+    /// Takes the attached live record `key` out of the state, the inverse of
+    /// [`Self::attach_live`]: its body, and a partition's admission epoch.
+    /// The ledger stays.
+    fn take_attached_live(&mut self, key: &ResourceLiveRecordKeyV1) {
+        match key {
+            ResourceLiveRecordKeyV1::Account(id) => {
+                self.accounts.remove(id);
+            }
+            ResourceLiveRecordKeyV1::AccessGrant(id) => {
+                self.access_grants.remove(id);
+            }
+            ResourceLiveRecordKeyV1::Definition(id) => {
+                self.definitions.remove(id);
+            }
+            ResourceLiveRecordKeyV1::Unit(id) => {
+                self.units.remove(id);
+            }
+            ResourceLiveRecordKeyV1::Custodian(holder) => {
+                self.custodian_accounts.remove(holder);
+            }
+            ResourceLiveRecordKeyV1::Partition(key) => {
+                if let Ok(index) = self
+                    .run_budget
+                    .partitions
+                    .binary_search_by(|partition| partition.key().cmp(key))
+                {
+                    self.run_budget.partitions.remove(index);
+                }
+                self.completion_leases
+                    .epochs
+                    .remove(&(key.authority.clone(), key.operation_namespace.clone()));
+            }
+        }
+    }
+
     /// Splits this state into its live root and the entries of its attached
     /// bucketed records. The live root's ledgers then count the encoded bytes
     /// of every hot terminal entry and every live record, attached or not.
@@ -2054,6 +2162,223 @@ pub(crate) fn decode_live_root(record: &DomainRecord) -> Result<ResourceState, C
         ));
     }
     Ok(state)
+}
+
+/// Moves a whole state onto another live root. `whole` is a whole state read
+/// from the live root `old`, with the records of the buckets that changed
+/// taken out; the result holds the live part of `new` in place of `old`'s,
+/// and keeps every record of the unchanged buckets where it is: moved with
+/// its map, not attached again.
+///
+/// The maps a live root never holds (accounts, access grants, definitions,
+/// unit revisions, custodian indexes, run budget partitions and admission
+/// epochs, archive candidates; [`decode_live_root`] refuses them) stay
+/// `whole`'s. The maps a live root shares with its hot terminal buckets lose
+/// `old`'s entries and gain `new`'s, and an entry both hold is refused, as a
+/// whole read refuses it. Every other part is `new`'s, the ledgers as
+/// persisted: the caller takes the unchanged buckets out of them. `new` is
+/// destructured field by field, so a field added to [`ResourceState`] does
+/// not compile here until it is placed.
+fn graft_live_root(
+    mut whole: ResourceState,
+    old: &ResourceState,
+    new: ResourceState,
+) -> Result<ResourceState, CanwuError> {
+    let ResourceState {
+        format_version,
+        state_revision,
+        continuation,
+        identity_evidence,
+        limits,
+        definitions: _,
+        units: _,
+        protected_floor_policies,
+        accounts: _,
+        demands,
+        reservations,
+        allocation_legs,
+        transfers,
+        consumptions,
+        losses,
+        fulfillments,
+        outcomes,
+        report_grants,
+        access_grants: _,
+        observation_heads,
+        observation_head_by_grant,
+        report_dirty_grants,
+        report_due_index,
+        report_cursor,
+        run_budget,
+        completion_leases,
+        external_completion_participants,
+        completion_report_reservations,
+        completion_report_ready,
+        demand_due_index,
+        demand_expiry_index,
+        reservation_by_demand,
+        dirty_demands,
+        active_transfers,
+        terminal_archive_candidates: _,
+        terminal_archive_waiting,
+        archive_head,
+        archive_retention_handles,
+        archive_maintenance_receipts,
+        conservation,
+        next_admitted_sequence,
+        hot_terminal,
+        live,
+        custodian_accounts: _,
+        partition_probes,
+    } = new;
+    let crate::RunBudgetRevisionV1 {
+        revision,
+        total_completion_units,
+        shared_pending_slots,
+        partitions: _,
+        semantic_digest,
+    } = run_budget;
+    let crate::CompletionLeaseBookV1 {
+        acquisitions,
+        grants,
+        epochs: _,
+        certificates,
+        target_locks,
+        expiry_due,
+        receipts,
+        reserved_units,
+        next_sequence,
+        batch_members,
+    } = completion_leases;
+    let crate::ExternalCompletionParticipantBookV1 {
+        grants: participant_grants,
+        terminal_grants,
+        target_locks: participant_target_locks,
+        expiry_due: participant_expiry_due,
+        reserved_units: participant_reserved_units,
+    } = external_completion_participants;
+
+    // The maps a live root shares with the hot terminal buckets.
+    graft_map(&mut whole.demands, &old.demands, demands)?;
+    graft_map(&mut whole.reservations, &old.reservations, reservations)?;
+    graft_map(
+        &mut whole.allocation_legs,
+        &old.allocation_legs,
+        allocation_legs,
+    )?;
+    graft_map(&mut whole.transfers, &old.transfers, transfers)?;
+    graft_map(&mut whole.consumptions, &old.consumptions, consumptions)?;
+    graft_map(&mut whole.losses, &old.losses, losses)?;
+    graft_map(&mut whole.fulfillments, &old.fulfillments, fulfillments)?;
+    graft_map(&mut whole.outcomes, &old.outcomes, outcomes)?;
+    graft_map(
+        &mut whole.archive_maintenance_receipts,
+        &old.archive_maintenance_receipts,
+        archive_maintenance_receipts,
+    )?;
+    graft_map(
+        &mut whole.completion_leases.receipts,
+        &old.completion_leases.receipts,
+        receipts,
+    )?;
+    graft_map(
+        &mut whole.external_completion_participants.terminal_grants,
+        &old.external_completion_participants.terminal_grants,
+        terminal_grants,
+    )?;
+    graft_index(
+        &mut whole.reservation_by_demand,
+        &old.reservation_by_demand,
+        reservation_by_demand,
+    );
+
+    // The live root's own parts.
+    whole.format_version = format_version;
+    whole.state_revision = state_revision;
+    whole.continuation = continuation;
+    whole.identity_evidence = identity_evidence;
+    whole.limits = limits;
+    whole.protected_floor_policies = protected_floor_policies;
+    whole.report_grants = report_grants;
+    whole.observation_heads = observation_heads;
+    whole.observation_head_by_grant = observation_head_by_grant;
+    whole.report_dirty_grants = report_dirty_grants;
+    whole.report_due_index = report_due_index;
+    whole.report_cursor = report_cursor;
+    whole.run_budget.revision = revision;
+    whole.run_budget.total_completion_units = total_completion_units;
+    whole.run_budget.shared_pending_slots = shared_pending_slots;
+    whole.run_budget.semantic_digest = semantic_digest;
+    whole.completion_leases.acquisitions = acquisitions;
+    whole.completion_leases.grants = grants;
+    whole.completion_leases.certificates = certificates;
+    whole.completion_leases.target_locks = target_locks;
+    whole.completion_leases.expiry_due = expiry_due;
+    whole.completion_leases.reserved_units = reserved_units;
+    whole.completion_leases.next_sequence = next_sequence;
+    whole.completion_leases.batch_members = batch_members;
+    whole.external_completion_participants.grants = participant_grants;
+    whole.external_completion_participants.target_locks = participant_target_locks;
+    whole.external_completion_participants.expiry_due = participant_expiry_due;
+    whole.external_completion_participants.reserved_units = participant_reserved_units;
+    whole.completion_report_reservations = completion_report_reservations;
+    whole.completion_report_ready = completion_report_ready;
+    whole.demand_due_index = demand_due_index;
+    whole.demand_expiry_index = demand_expiry_index;
+    whole.dirty_demands = dirty_demands;
+    whole.active_transfers = active_transfers;
+    whole.terminal_archive_waiting = terminal_archive_waiting;
+    whole.archive_head = archive_head;
+    whole.archive_retention_handles = archive_retention_handles;
+    whole.conservation = conservation;
+    whole.next_admitted_sequence = next_admitted_sequence;
+    whole.hot_terminal = hot_terminal;
+    whole.live = live;
+    whole.partition_probes = partition_probes;
+    Ok(whole)
+}
+
+/// Takes `old`'s entries out of `whole` and puts `new`'s in, refusing an
+/// entry `whole` holds already.
+fn graft_map<K: Ord, V>(
+    whole: &mut BTreeMap<K, V>,
+    old: &BTreeMap<K, V>,
+    new: BTreeMap<K, V>,
+) -> Result<(), CanwuError> {
+    for key in old.keys() {
+        whole.remove(key);
+    }
+    for (key, value) in new {
+        if whole.insert(key, value).is_some() {
+            return Err(invalid(
+                "a resource live root holds a record its buckets hold too",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Takes `old`'s members out of the index `whole` and puts `new`'s in, member
+/// by member: a demand's hot terminal reservations are indexed beside the
+/// live ones its live root lists.
+fn graft_index<K: Ord, V: Ord>(
+    whole: &mut BTreeMap<K, BTreeSet<V>>,
+    old: &BTreeMap<K, BTreeSet<V>>,
+    new: BTreeMap<K, BTreeSet<V>>,
+) {
+    for (key, members) in old {
+        if let Some(held) = whole.get_mut(key) {
+            for member in members {
+                held.remove(member);
+            }
+            if held.is_empty() {
+                whole.remove(key);
+            }
+        }
+    }
+    for (key, members) in new {
+        whole.entry(key).or_default().extend(members);
+    }
 }
 
 /// The draft of the live root `live`, which has no attached bucketed record.
@@ -2496,21 +2821,26 @@ fn stored_bucket_indexes<'s, S: HotTerminalSource<'s> + ?Sized>(
     let mut hot = Vec::new();
     let mut live = Vec::new();
     for reference in source.bucket_references()? {
-        let (space, index) =
-            if let Some(index) = reference.id.strip_prefix(HOT_TERMINAL_BUCKET_PREFIX) {
-                (&mut hot, index)
-            } else if let Some(index) = reference.id.strip_prefix(LIVE_BUCKET_PREFIX) {
-                (&mut live, index)
-            } else {
-                return Err(invalid("a resource bucket record has an unknown identity"));
-            };
-        space.push(
-            index
-                .parse()
-                .map_err(|_| invalid("a resource bucket record has an unknown identity"))?,
-        );
+        match bucket_index(&reference)? {
+            (false, index) => hot.push(index),
+            (true, index) => live.push(index),
+        }
     }
     Ok((hot, live))
+}
+
+/// Whether a stored bucket is a live bucket, and its index, read from its
+/// identity.
+fn bucket_index(reference: &DomainRecordRef) -> Result<(bool, u32), CanwuError> {
+    let unknown = || invalid("a resource bucket record has an unknown identity");
+    let (live, index) = if let Some(index) = reference.id.strip_prefix(HOT_TERMINAL_BUCKET_PREFIX) {
+        (false, index)
+    } else if let Some(index) = reference.id.strip_prefix(LIVE_BUCKET_PREFIX) {
+        (true, index)
+    } else {
+        return Err(unknown());
+    };
+    Ok((live, index.parse().map_err(|_| unknown())?))
 }
 
 /// What a work read, kept without its source ([`ResourceRootWork::keep`]).
@@ -2544,6 +2874,9 @@ pub(crate) struct ResourceRootWork<'s, S: HotTerminalSource<'s>> {
     live_inherited: BTreeMap<u32, KeptBucket<ResourceLiveRecordKeyV1>>,
     /// Stored buckets this work parsed from the source.
     parsed: usize,
+    /// Bucketed records this work attached to its state, decoded or taken
+    /// from a kept decode.
+    attached_records: usize,
 }
 
 impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
@@ -2582,6 +2915,7 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
             inherited: BTreeMap::new(),
             live_inherited: BTreeMap::new(),
             parsed: 0,
+            attached_records: 0,
         }
     }
 
@@ -2809,6 +3143,7 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
                 size,
             },
         );
+        self.attached_records += 1;
         Ok(references)
     }
 
@@ -2866,6 +3201,7 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
                 size,
             },
         );
+        self.attached_records += 1;
         Ok(references)
     }
 
@@ -3026,6 +3362,89 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
                 &stored.declared,
                 by_bucket.get(bucket).into_iter().flatten().copied(),
             )?;
+        }
+        Ok(())
+    }
+
+    /// Makes whole a state that lacks exactly the records of the hot terminal
+    /// buckets `hot` and the live buckets `live`, and whose ledgers count
+    /// exactly those: attaches every entry those buckets store, and checks
+    /// what [`Self::attach_all`] and a whole reader check, as far as these
+    /// buckets bear on it. The ledgers must come to count no unattached
+    /// record, each of these hot terminal buckets must declare what its
+    /// entries cite, each hot terminal reservation they store must belong to
+    /// a hot terminal demand, and no hot terminal reservation may belong to
+    /// one of the `removed` demands (those the changed buckets held before)
+    /// unless that demand is still hot terminal. The other buckets were
+    /// checked when they were read and are unchanged.
+    fn attach_changed_buckets(
+        &mut self,
+        hot: &BTreeSet<u32>,
+        live: &BTreeSet<u32>,
+        removed: &[crate::ResourceDemandId],
+    ) -> Result<(), CanwuError> {
+        use ResourceTerminalRecordKeyV1 as Key;
+        for &bucket in hot {
+            let keys: Vec<_> = self.bucket(bucket)?.entries.keys().cloned().collect();
+            for key in &keys {
+                self.attach_terminal(key)?;
+            }
+        }
+        for &bucket in live {
+            let keys: Vec<_> = self.live_bucket(bucket)?.entries.keys().cloned().collect();
+            for key in &keys {
+                self.attach_live_key(key)?;
+            }
+        }
+        if !self.state.hot_terminal_records_attached()
+            || self.state.hot_terminal.bytes != 0
+            || !self.state.live_records_attached()
+        {
+            return Err(invalid(
+                "resource bucket ledgers differ from the stored entries",
+            ));
+        }
+        let hot_terminal = |key: Key| self.attached.contains_key(&key);
+        let orphan =
+            || invalid("a hot terminal reservation belongs to a demand that is not hot terminal");
+        for bucket in hot {
+            let stored = &self.buckets[bucket];
+            check_hot_bucket_declaration(
+                &stored.declared,
+                stored
+                    .entries
+                    .keys()
+                    .filter_map(|key| self.attached.get(key))
+                    .map(|attached| &attached.entry),
+            )?;
+            for key in stored.entries.keys() {
+                if let Key::Reservation(id) = key {
+                    let demand = self
+                        .state
+                        .reservations
+                        .get(id)
+                        .map(|reservation| reservation.demand.clone());
+                    if !demand.is_some_and(|demand| hot_terminal(Key::Demand(demand))) {
+                        return Err(orphan());
+                    }
+                }
+            }
+        }
+        for demand in removed {
+            if hot_terminal(Key::Demand(demand.clone())) {
+                continue;
+            }
+            if self
+                .state
+                .reservation_by_demand
+                .get(demand)
+                .is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| hot_terminal(Key::Reservation(id.clone())))
+                })
+            {
+                return Err(orphan());
+            }
         }
         Ok(())
     }
@@ -3384,8 +3803,11 @@ fn bucket_directive(
 /// holder-relative report is [`crate::resource_report`]).
 ///
 /// [`Self::keep`] turns a reader into a [`KeptResourceRoot`] that borrows
-/// nothing, and [`Self::reattach`] repeats its requests on the run's current
-/// root, reading again only the buckets whose records changed.
+/// nothing, and [`Self::reattach`] reads the run's current root from it,
+/// reading again only the buckets whose records changed: nothing at all
+/// while the run holds the live root the reader read, since that live root
+/// names every bucket it counts, and for a whole root only the records of
+/// the changed buckets.
 pub struct ResourceRootReader<'v, 'a> {
     live: Arc<DomainRecord>,
     /// Whether `live` is the run's own copy of the live root.
@@ -3395,6 +3817,13 @@ pub struct ResourceRootReader<'v, 'a> {
     /// Whether a request failed: its state is then partial, and a re-attach
     /// repeats every request instead of taking it.
     failed: bool,
+    /// Kept buckets the re-attach that built this reader compared with the
+    /// run's records ([`Self::buckets_checked`]).
+    checked: usize,
+    /// `live` decoded, without bucketed records, when a whole re-attach
+    /// decoded it: the next changed-root re-attach of what this reader keeps
+    /// takes it instead of decoding `live` again.
+    live_state: Option<ResourceState>,
 }
 
 /// What a reader was asked to attach, as sets: the attached state is the
@@ -3421,6 +3850,8 @@ impl<'v, 'a> ResourceRootReader<'v, 'a> {
             work,
             requests: RootRequests::default(),
             failed: false,
+            checked: 0,
+            live_state: None,
         }))
     }
 
@@ -3534,13 +3965,44 @@ impl<'v, 'a> ResourceRootReader<'v, 'a> {
     /// records changed since the kept root read them (or that it read for
     /// the first time); one whose root did not change at all counts none.
     ///
-    /// A diagnostic of decode work, not of all work (a re-attach after the
-    /// live root changed also attaches every kept record again), and it
-    /// depends on the host process's history (a fork or a reload shares or
-    /// copies records): it must never feed a simulation input.
+    /// A diagnostic of decode work, and it depends on the host process's
+    /// history (a fork or a reload shares or copies records): it must never
+    /// feed a simulation input. [`Self::records_attached`] counts the attach
+    /// work, and [`Self::buckets_checked`] the identity checks of a
+    /// re-attach.
     #[must_use]
     pub fn buckets_decoded(&self) -> usize {
         self.work.parsed
+    }
+
+    /// How many kept buckets the [`Self::reattach`] that built this reader
+    /// compared with the run's records to tell a changed bucket from an
+    /// unchanged one: none when the run holds the live root the kept reader
+    /// read, every bucket the run stores for a whole root whose live root
+    /// changed (by address, in one ordered pass), and every kept bucket
+    /// otherwise. Zero for a reader that was loaded, not re-attached.
+    ///
+    /// A diagnostic like [`Self::buckets_decoded`]; it must never feed a
+    /// simulation input.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn buckets_checked(&self) -> usize {
+        self.checked
+    }
+
+    /// How many bucketed records (hot terminal and live) this reader
+    /// attached to its state, decoded or taken from a kept decode. A whole
+    /// root re-attached after its live root changed counts only the records
+    /// of the buckets that changed: the records of the other buckets move
+    /// with the kept state. A re-attach of an unchanged live root counts
+    /// none.
+    ///
+    /// A diagnostic like [`Self::buckets_decoded`]; it must never feed a
+    /// simulation input.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn records_attached(&self) -> usize {
+        self.work.attached_records
     }
 
     /// What this reader read, kept without borrowing its source: the state,
@@ -3558,6 +4020,7 @@ impl<'v, 'a> ResourceRootReader<'v, 'a> {
         let work = self.work.keep();
         KeptResourceRoot {
             live: self.live,
+            live_state: self.live_state,
             live_shared: self.live_shared,
             failed: self.failed,
             requests: self.requests,
@@ -3607,6 +4070,8 @@ impl<'r> ResourceRootReader<'r, 'r> {
             work,
             requests: RootRequests::default(),
             failed: false,
+            checked: 0,
+            live_state: None,
         }))
     }
 
@@ -3618,24 +4083,48 @@ impl<'r> ResourceRootReader<'r, 'r> {
     /// A record counts as unchanged only when the run holds the very copy
     /// `kept` read: the allocation that [`CanwuRun::domain_record`] reads and
     /// [`CanwuRun::domain_record_shared`] returns, compared with
-    /// [`Arc::ptr_eq`]. That is never true of a record a step rewrote, of a
-    /// fork that wrote it, or of another run such as a restored one,
-    /// whatever their version numbers. A run handle whose
+    /// [`Arc::ptr_eq`] or by address. That is never true of a record a step
+    /// rewrote, of a fork that wrote it, or of another run such as a restored
+    /// one, whatever their version numbers. A run handle whose
     /// `domain_record_shared` returns another copy than the one
     /// `domain_record` reads (a fresh copy per call, or one cached by version)
     /// is read correctly but offers nothing to reuse: every re-attach reads
     /// everything again.
     ///
-    /// When the live root and every bucket `kept` read are unchanged (and,
-    /// for a whole root, no bucket was added), the reader takes `kept`'s
-    /// state and decodes nothing. Otherwise it decodes the live root,
-    /// repeats the requests, and decodes only the buckets whose records
+    /// **The live root names every bucket.** The resource plugin writes its
+    /// buckets only in the boundary that settles its packets or a report
+    /// round, and that boundary rewrites the live root in the same proposal,
+    /// with the state revision one higher, every time it writes a bucket; a
+    /// scenario installs the live root and its buckets together; and no other
+    /// plugin, and no host call, writes a record the resource plugin owns.
+    /// So while the run holds the very live root `kept` read, it holds every
+    /// bucket as `kept` read it, and no bucket was added. A re-attach then
+    /// checks no bucket ([`Self::buckets_checked`] is zero), decodes and
+    /// attaches nothing, and takes `kept`'s state, which equals a fresh read
+    /// with the same requests. A [`CanwuRun`] implementation that serves one
+    /// run's live root beside another run's (or an altered) bucket breaks
+    /// the contract of [`CanwuRun::domain_record_shared`], and is outside
+    /// this one.
+    ///
+    /// When the live root changed, a reader that attached the whole root
+    /// ([`Self::attach_all`]) finds the changed buckets in one ordered pass
+    /// over the buckets the run stores, comparing each record with the kept
+    /// one by address (no lookup by reference and no decode). It decodes the
+    /// run's live root (and the kept one, unless a whole re-attach built the
+    /// kept reader and kept it decoded), moves the kept state onto
+    /// the new live root, and decodes and attaches the entries of the
+    /// changed buckets only: the records of the unchanged buckets move with
+    /// the kept state, neither decoded nor attached again
+    /// ([`Self::records_attached`] counts the attaches). It checks what a
+    /// whole read checks as far as the changed buckets bear on it; the other
+    /// buckets were checked when they were read.
+    ///
+    /// Any other re-attach (a reader of named records, one over a view, or
+    /// one whose request failed) checks each kept bucket, decodes the live
+    /// root, repeats the requests, and decodes only the buckets whose records
     /// changed or that it reads for the first time, taking `kept`'s decoded
-    /// entries for the rest ([`Self::buckets_decoded`] counts the decodes).
-    /// That costs a decode of the live root and an attach of every record
-    /// the requests reach again, cloned from `kept`: a host that needs work
-    /// in proportion to what changed reads targeted records instead of a
-    /// whole root.
+    /// entries for the rest ([`Self::buckets_decoded`] counts the decodes):
+    /// it attaches every record the requests reach again, cloned from `kept`.
     ///
     /// A request that failed on the kept reader is repeated, so the re-attach
     /// fails where a reader loaded afresh with the same requests fails.
@@ -3646,42 +4135,198 @@ impl<'r> ResourceRootReader<'r, 'r> {
         let Some((live, live_now_shared)) = run_live_root(run) else {
             return Ok(None);
         };
-        let source = RunSource(run);
+        let same_copies = !kept.failed && kept.live_shared && live_now_shared;
+        let reader = if same_copies && Arc::ptr_eq(&kept.live, &live) {
+            Self::reattach_unchanged(run, live, kept)
+        } else if same_copies
+            && kept.requests.all
+            && kept.state.hot_terminal_records_attached()
+            && kept.state.live_records_attached()
+        {
+            let next = decode_live_root(&live)?;
+            // Bucket indexes name the same buckets only under the same
+            // counts, which a root keeps for its life.
+            if resource_hot_terminal_bucket_count(&next.limits)
+                == resource_hot_terminal_bucket_count(&kept.state.limits)
+                && resource_live_bucket_count(&next.limits)
+                    == resource_live_bucket_count(&kept.state.limits)
+            {
+                Self::reattach_whole(run, live, next, kept)?
+            } else {
+                Self::reattach_again(run, live, live_now_shared, kept)?
+            }
+        } else {
+            Self::reattach_again(run, live, live_now_shared, kept)?
+        };
+        #[cfg(feature = "verify-targeted-reads")]
+        reader.verify_reattach(run);
+        Ok(Some(reader))
+    }
+
+    /// The re-attach of a kept root whose live root the run still holds: by
+    /// the contract on [`Self::reattach`], every bucket too.
+    fn reattach_unchanged<H: CanwuRun + ?Sized>(
+        run: &'r H,
+        live: Arc<DomainRecord>,
+        kept: KeptResourceRoot,
+    ) -> Self {
+        let KeptResourceRoot {
+            live_state,
+            requests,
+            state,
+            attached,
+            live_attached,
+            hot,
+            live_buckets,
+            ..
+        } = kept;
+        let source = ReaderSource::Run(Box::new(RunSource(run)));
+        let mut work =
+            ResourceRootWork::resume(source, live.version, state, attached, live_attached);
+        work.inherited = hot;
+        work.live_inherited = live_buckets;
+        Self {
+            live,
+            live_shared: true,
+            work,
+            requests,
+            failed: false,
+            checked: 0,
+            live_state,
+        }
+    }
+
+    /// The re-attach of a kept whole root, `next` being the decoded live root
+    /// `live` of the run, with the same bucket counts as the kept root's.
+    fn reattach_whole<H: CanwuRun + ?Sized>(
+        run: &'r H,
+        live: Arc<DomainRecord>,
+        next: ResourceState,
+        kept: KeptResourceRoot,
+    ) -> Result<Self, CanwuError> {
         let KeptResourceRoot {
             live: kept_live,
-            live_shared,
-            failed,
+            live_state: kept_live_state,
+            requests,
+            mut state,
+            mut attached,
+            mut live_attached,
+            mut hot,
+            live_buckets: mut live_kept,
+            ..
+        } = kept;
+        let changed = changed_buckets(run, &hot, &live_kept)?;
+        // The kept live root decoded: kept by the re-attach that read it, or
+        // decoded here once.
+        let previous = match kept_live_state {
+            Some(previous) => previous,
+            None => decode_live_root(&kept_live)?,
+        };
+        let short = || invalid("a kept resource root lacks a record of a bucket it read");
+        // Take the records of the changed buckets out of the kept state,
+        // counting what they added to the previous live root's ledgers.
+        let mut removed_bytes = 0_u64;
+        let mut removed_live = ResourceLiveLedgerV1::default();
+        let mut removed_demands = Vec::new();
+        for bucket in &changed.hot {
+            for key in hot.remove(bucket).map(|kept| kept.keys).unwrap_or_default() {
+                let entry = attached.remove(&key).ok_or_else(short)?;
+                removed_bytes = removed_bytes
+                    .checked_add(entry.size)
+                    .ok_or_else(|| invalid("resource hot terminal bytes overflow"))?;
+                state.take_attached_hot_terminal(&entry.entry);
+                if let ResourceTerminalRecordKeyV1::Demand(id) = key {
+                    removed_demands.push(id);
+                }
+            }
+        }
+        for bucket in &changed.live {
+            for key in live_kept
+                .remove(bucket)
+                .map(|kept| kept.keys)
+                .unwrap_or_default()
+            {
+                let entry = live_attached.remove(&key).ok_or_else(short)?;
+                removed_live
+                    .count(&entry.entry.payload, entry.size, true)
+                    .map_err(resource_canwu_error)?;
+                state.take_attached_live(&key);
+            }
+        }
+        // A clone costs less than a decode, and spares the next re-attach one.
+        let live_state = next.clone();
+        let mut state = graft_live_root(state, &previous, next)?;
+        let differ = || invalid("resource bucket ledgers differ from the stored entries");
+        // A live participant whose id an unchanged bucket's hot terminal
+        // participant holds: a whole read never attaches that entry (the
+        // state holds the participant), so its ledger falls short and it
+        // fails; refuse it with the same error. The changed buckets' entries
+        // meet the same check as they attach. One lookup per live
+        // participant grant: work in the live root's size, as the graft's.
+        if state
+            .external_completion_participants
+            .grants
+            .keys()
+            .any(|id| {
+                attached.contains_key(&ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(
+                    id.clone(),
+                ))
+            })
+        {
+            return Err(differ());
+        }
+        // The new live root counts every stored entry; the unchanged buckets
+        // hold what the previous one counted less the changed buckets' old
+        // entries, so what is left to attach is the difference.
+        state.hot_terminal.bytes = state
+            .hot_terminal
+            .bytes
+            .checked_add(removed_bytes)
+            .and_then(|bytes| bytes.checked_sub(previous.hot_terminal.bytes))
+            .ok_or_else(differ)?;
+        state
+            .live
+            .merge(&removed_live, true)
+            .and_then(|()| state.live.merge(&previous.live, false))
+            .map_err(|_| differ())?;
+        let source = ReaderSource::Run(Box::new(RunSource(run)));
+        let mut work =
+            ResourceRootWork::resume(source, live.version, state, attached, live_attached);
+        work.inherited = hot;
+        work.live_inherited = live_kept;
+        work.attach_changed_buckets(&changed.hot, &changed.live, &removed_demands)?;
+        Ok(Self {
+            live,
+            live_shared: true,
+            work,
+            requests,
+            failed: false,
+            checked: changed.checked,
+            live_state: Some(live_state),
+        })
+    }
+
+    /// The re-attach that repeats `kept`'s requests on the run's live root,
+    /// taking the kept decodes of the buckets the run still holds.
+    fn reattach_again<H: CanwuRun + ?Sized>(
+        run: &'r H,
+        live: Arc<DomainRecord>,
+        live_now_shared: bool,
+        kept: KeptResourceRoot,
+    ) -> Result<Self, CanwuError> {
+        let source = RunSource(run);
+        let KeptResourceRoot {
             requests,
             state,
             mut attached,
             mut live_attached,
             mut hot,
             mut live_buckets,
+            ..
         } = kept;
-        let (hot_read, live_read) = (hot.len(), live_buckets.len());
+        let checked = hot.len() + live_buckets.len();
         hot.retain(|bucket, kept| kept.still_held(&source, *bucket));
         live_buckets.retain(|bucket, kept| kept.still_held(&source, *bucket));
-        let unchanged = !failed
-            && live_shared
-            && live_now_shared
-            && Arc::ptr_eq(&kept_live, &live)
-            && hot.len() == hot_read
-            && live_buckets.len() == live_read
-            && (!requests.all || stored_buckets_are_kept(&source, &hot, &live_buckets)?);
-        let source = ReaderSource::Run(Box::new(source));
-        if unchanged {
-            let mut work =
-                ResourceRootWork::resume(source, live.version, state, attached, live_attached);
-            work.inherited = hot;
-            work.live_inherited = live_buckets;
-            return Ok(Some(Self {
-                live,
-                live_shared: live_now_shared,
-                work,
-                requests,
-                failed: false,
-            }));
-        }
         // The kept decodes of attached records whose buckets are unchanged
         // serve the repeated requests.
         for (key, entry) in std::mem::take(&mut attached) {
@@ -3694,7 +4339,7 @@ impl<'r> ResourceRootReader<'r, 'r> {
                 bucket.decoded.insert(key, (entry.entry, entry.size));
             }
         }
-        let mut work = ResourceRootWork::new(source, &live)?;
+        let mut work = ResourceRootWork::new(ReaderSource::Run(Box::new(source)), &live)?;
         // Bucket indexes name the same buckets only under the same counts,
         // which a root keeps for its life; another root's are not reused.
         if work.bucket_count == resource_hot_terminal_bucket_count(&state.limits)
@@ -3709,9 +4354,32 @@ impl<'r> ResourceRootReader<'r, 'r> {
             work,
             requests: RootRequests::default(),
             failed: false,
+            checked,
+            live_state: None,
         };
         reader.replay(requests)?;
-        Ok(Some(reader))
+        Ok(reader)
+    }
+
+    /// With `verify-targeted-reads` (Canwu's own test runs): panics when a
+    /// reader loaded afresh with the same requests does not read what this
+    /// re-attached reader read: when it holds another state or live root,
+    /// and when it fails, since the re-attach succeeded and must fail where
+    /// a fresh read fails.
+    #[cfg(feature = "verify-targeted-reads")]
+    fn verify_reattach<H: CanwuRun + ?Sized>(&self, run: &'r H) {
+        let mut fresh = Self::load_run(run)
+            .expect("a re-attach succeeded where a fresh load of the root fails")
+            .expect("a re-attach read a resource root a fresh load does not find");
+        fresh
+            .replay(self.requests.clone())
+            .expect("a re-attach succeeded where a fresh read with its requests fails");
+        assert_eq!(
+            self.state(),
+            fresh.state(),
+            "a re-attached resource root differs from a fresh read with its requests"
+        );
+        assert_eq!(self.live_record(), fresh.live_record());
     }
 }
 
@@ -3727,33 +4395,94 @@ fn run_live_root<H: CanwuRun + ?Sized>(run: &H) -> Option<(Arc<DomainRecord>, bo
     }
 }
 
-/// Whether every bucket `source` stores is one of the kept `hot` and `live`
-/// buckets that hold a record: what a whole root's re-attach checks besides
-/// the kept buckets themselves, since a whole read reads every stored bucket.
-fn stored_buckets_are_kept<'s, S: HotTerminalSource<'s> + ?Sized>(
-    source: &S,
+/// The buckets of a whole root whose records are not the ones a kept root
+/// read, by index, and how many stored buckets were compared.
+struct ChangedBuckets {
+    hot: BTreeSet<u32>,
+    live: BTreeSet<u32>,
+    checked: usize,
+}
+
+impl ChangedBuckets {
+    fn mark(&mut self, live: bool, bucket: u32) {
+        if live {
+            self.live.insert(bucket);
+        } else {
+            self.hot.insert(bucket);
+        }
+    }
+}
+
+/// Finds the changed buckets of a kept whole root in one ordered pass over
+/// the buckets `run` stores: each stored record is compared with the kept
+/// records by address, with no lookup by reference and no decode, and only
+/// a record that is not a kept one has its identity parsed. A bucket the run
+/// stores that was not kept, a kept bucket the run no longer stores, and a
+/// kept bucket whose source kept no shared copy count as changed.
+///
+/// A match by address is a match of content: a kept root holds each record
+/// it compares, so no other allocation can take its address, and the run
+/// never changes the content of an allocation anyone keeps
+/// ([`CanwuRun::domain_record_shared`]).
+fn changed_buckets<H: CanwuRun + ?Sized>(
+    run: &H,
     hot: &BTreeMap<u32, KeptBucket<ResourceTerminalRecordKeyV1>>,
     live: &BTreeMap<u32, KeptBucket<ResourceLiveRecordKeyV1>>,
-) -> Result<bool, CanwuError> {
-    fn stored<K: BucketKey>(kept: Option<&KeptBucket<K>>) -> bool {
-        kept.is_some_and(|kept| matches!(kept.record, KeptRecord::Shared(_)))
+) -> Result<ChangedBuckets, CanwuError> {
+    let mut changed = ChangedBuckets {
+        hot: BTreeSet::new(),
+        live: BTreeSet::new(),
+        checked: 0,
+    };
+    let mut kept_at = BTreeMap::new();
+    let kept = hot
+        .iter()
+        .map(|(bucket, kept)| (false, *bucket, &kept.record))
+        .chain(
+            live.iter()
+                .map(|(bucket, kept)| (true, *bucket, &kept.record)),
+        );
+    for (is_live, bucket, record) in kept {
+        match record {
+            KeptRecord::Shared(record) => {
+                kept_at.insert(Arc::as_ptr(record).addr(), (is_live, bucket));
+            }
+            KeptRecord::Unshared => changed.mark(is_live, bucket),
+            KeptRecord::Absent => {}
+        }
     }
-    let (stored_hot, stored_live) = stored_bucket_indexes(source)?;
-    Ok(stored_hot.iter().all(|bucket| stored(hot.get(bucket)))
-        && stored_live.iter().all(|bucket| stored(live.get(bucket))))
+    let kind = canwu_api::DomainRecordKind::for_type::<ResourceBucketRecord>();
+    for record in run.domain_records_of_kind(&kind) {
+        changed.checked += 1;
+        if kept_at.remove(&std::ptr::from_ref(record).addr()).is_none() {
+            let (is_live, bucket) = bucket_index(&record.reference)?;
+            changed.mark(is_live, bucket);
+        }
+    }
+    for (is_live, bucket) in kept_at.into_values() {
+        changed.mark(is_live, bucket);
+    }
+    Ok(changed)
 }
 
 /// What a [`ResourceRootReader`] read, kept by a host between steps without
 /// borrowing the run: the state it read, the records it decoded, what it was
 /// asked to attach, and the run's own copy of each record it read.
 /// [`ResourceRootReader::reattach`] turns it into a reader of the run's
-/// current root that reads again only what changed.
+/// current root that reads again only what changed. A kept whole root keeps
+/// its state as one value, so its re-attach after a step moves that state
+/// onto the new live root and attaches only the records of the buckets the
+/// step changed.
 ///
 /// It is host memory, never saved: it holds no state of the run that the run
 /// does not hold itself, and a restore or a new run makes every record new.
+/// A root kept from a whole re-attach also holds its live root decoded, so the
+/// next changed-root re-attach decodes only the run's new live root.
 #[derive(Clone, Debug)]
 pub struct KeptResourceRoot {
     live: Arc<DomainRecord>,
+    /// `live` decoded, without bucketed records, when the reader had it.
+    live_state: Option<ResourceState>,
     /// Whether `live` is the run's own copy (a reader over a run).
     live_shared: bool,
     /// Whether a request of the kept reader failed.

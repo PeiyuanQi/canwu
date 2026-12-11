@@ -939,9 +939,11 @@ fn gap_g05_resource_access_grant() {
     assert_cap(&canwu, "main", 20, 60);
     release(&mut canwu, &early_lease.acquisition);
 
-    // Once the grant window closes, even the grantee's own lease cannot
-    // debit what the grant reserved: an activated lease does not expire, so a
-    // debit certified inside the window but settled after it is rejected.
+    // Since 0.31.0 a demand expires at its `expires_at` whether or not an
+    // allocation pass runs, and the resource plugin wakes itself there
+    // (G-122); a host that steps with raw boundaries settles one at each
+    // wake. A granted demand's window lies inside its grant's, so every
+    // demand drawn on the grant has ended before the grant closes.
     let after = start() + SimDuration::days(6);
     let certified = start() + SimDuration::minutes(5);
     let expired_key = key("test:transfer:expired");
@@ -961,13 +963,6 @@ fn gap_g05_resource_access_grant() {
         certified,
         expired_lease,
     );
-    let outcome = settled(&mut canwu, 18, GRANTEE, after, request);
-    assert_rejected_outcome(
-        &outcome,
-        "invalid_authority",
-        "not current at the debit time",
-    );
-    assert_cap(&canwu, "main", 20, 60);
 
     // Cancelling the forage demand returns its reservation to the cap.
     let forage_demand = ResourceDemandId::new("test:demand:forage").expect("demand");
@@ -976,7 +971,7 @@ fn gap_g05_resource_access_grant() {
         &mut canwu,
         19,
         GRANTEE,
-        after,
+        certified,
         ResourceOperationRequestV1::CancelDemand(ResourceCancelDemandRequestV1 {
             operation_key: key("test:cancel:forage"),
             demand: forage_demand,
@@ -986,8 +981,34 @@ fn gap_g05_resource_access_grant() {
     assert_eq!(cancelled.status, ResourceOperationStatus::Applied);
     assert_cap(&canwu, "main", 10, 60);
 
+    // At the demand window's close the requisition demand expires and
+    // returns its remaining reservation; the debit stays charged.
+    let demand_window_close = start() + SimDuration::days(2);
+    settle(&mut canwu, demand_window_close);
+    assert_eq!(
+        state(&canwu).demands[&ResourceDemandId::new("test:demand:requisition").expect("id")]
+            .status,
+        DemandStatus::Expired
+    );
+    assert_cap(&canwu, "main", 0, 60);
+
+    // Once the grant window closes, even the grantee's own lease cannot debit
+    // what the grant reserved: an activated lease does not expire, but the
+    // leg it locked ended with its demand inside the grant window, so a debit
+    // certified inside the window and settled after it is refused as stale.
+    let outcome = settled(&mut canwu, 18, GRANTEE, after, request);
+    assert_eq!(outcome.status, ResourceOperationStatus::Rejected);
+    assert_eq!(outcome.rejection_code.as_deref(), Some("version_conflict"));
+    assert!(
+        !state(&canwu)
+            .transfers
+            .contains_key(&ResourceTransferId::new("test:transfer:expired").expect("id"))
+    );
+    assert_cap(&canwu, "main", 0, 60);
+
     // An allocation pass that names an in-window time but settles after the
-    // window reserves nothing under the grant.
+    // window reserves nothing under the grant: a demand submitted after its
+    // window expires in the boundary that settles it.
     let gleaning = demand("gleaning", GRANTEE, granted("main", &["west"]), 5, 5, 1);
     let outcome = settled(&mut canwu, 33, GRANTEE, after, submit(gleaning));
     assert_eq!(outcome.status, ResourceOperationStatus::Applied);
@@ -1007,34 +1028,8 @@ fn gap_g05_resource_access_grant() {
     settle(&mut canwu, after);
     let gleaning =
         &state(&canwu).demands[&ResourceDemandId::new("test:demand:gleaning").expect("id")];
-    assert_eq!(gleaning.status, DemandStatus::RejectedMinimum);
-    assert_eq!(
-        gleaning.rejection_reason.as_deref(),
-        Some("access_grant_unavailable")
-    );
-    assert_cap(&canwu, "main", 10, 60);
-
-    // A host allocation pass after the demand window expires the requisition
-    // demand and returns its remaining reservation; the debit stays charged.
-    let expected_state_revision = state(&canwu).state_revision;
-    enqueue_resource_allocation(
-        &mut canwu,
-        after,
-        &holder(GRANTEE),
-        &ResourceAllocationRequestV1 {
-            operation_key: key("test:allocate:expiry"),
-            expected_state_revision,
-            at: after,
-            candidate_limit: 8,
-        },
-    )
-    .expect("expiry allocation ingress");
-    settle(&mut canwu, after);
-    assert_eq!(
-        state(&canwu).demands[&ResourceDemandId::new("test:demand:requisition").expect("id")]
-            .status,
-        DemandStatus::Expired
-    );
+    assert_eq!(gleaning.status, DemandStatus::Expired);
+    assert_eq!(gleaning.fulfilled, 0);
     assert_cap(&canwu, "main", 0, 60);
 
     // The grantee, not the grantor custodian, controls the granted transfer.

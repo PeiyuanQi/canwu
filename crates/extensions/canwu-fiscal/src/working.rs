@@ -8,20 +8,20 @@
 //! directory, the index pages).
 
 use crate::model::{
-    CompiledFiscalCatalog, FISCAL_REPORT_QUEUE_CYCLES, FISCAL_REPORT_QUEUE_PARTS,
-    FiscalActionTarget, FiscalMechanism, FiscalOffice, FiscalOfficeObserver, FiscalOutcomeRing,
-    FiscalReportQueueEntry, FiscalReportSchedule, FiscalSettledBucket, FiscalState,
-    MAX_FISCAL_REPORT_CYCLE_SLOTS, fiscal_office_key, invalid, office_binding_ids,
-    validate_settled_bucket,
+    CompiledFiscalCatalog, FISCAL_INDEX_PAGE_SCOPES, FISCAL_REPORT_QUEUE_CYCLES,
+    FISCAL_REPORT_QUEUE_PARTS, FiscalActionTarget, FiscalMechanism, FiscalOffice,
+    FiscalOfficeObserver, FiscalOutcomeRing, FiscalReportQueueEntry, FiscalReportSchedule,
+    FiscalSettledBucket, FiscalState, MAX_FISCAL_REPORT_CYCLE_SLOTS, fiscal_office_key, invalid,
+    office_binding_ids, validate_settled_bucket,
 };
 use crate::records::{
     FiscalArchiveRecord, FiscalDirectoryBucket, FiscalDirectoryRecord, FiscalIndexOwner,
-    FiscalIndexRecord, FiscalJurisdictionRecord, FiscalLedgerRecord, FiscalObserverRecord,
-    FiscalOfficeRecord, FiscalReportQueuePage, FiscalRootRecord, FiscalSettledRecord,
-    archive_draft, directory_bucket, directory_draft, directory_reference,
+    FiscalIndexPage, FiscalIndexRecord, FiscalJurisdictionRecord, FiscalLedgerRecord,
+    FiscalObserverRecord, FiscalOfficeRecord, FiscalReportQueuePage, FiscalRootRecord,
+    FiscalSettledRecord, archive_draft, directory_bucket, directory_draft, directory_reference,
     fiscal_archive_reference, fiscal_jurisdiction_reference, fiscal_ledger_reference,
     fiscal_observer_reference, fiscal_report_schedule_reference, fiscal_root_reference,
-    index_reference, jurisdiction_draft, ledger_draft, observer_draft, office_draft,
+    index_draft, index_reference, jurisdiction_draft, ledger_draft, observer_draft, office_draft,
     office_reference, queue_draft, queue_reference, report_queue_page, root_draft, schedule_draft,
     settled_bucket_ids, settled_bucket_of, settled_draft, settled_reference,
 };
@@ -130,6 +130,15 @@ pub(crate) struct Touch {
     pub(crate) archive: bool,
 }
 
+/// The pages of one scope index after an installed scope joins it, planned
+/// by [`Working::plan_index_scope`] before anything changes and stored by
+/// [`Working::store_index_plan`] once the install is taken back.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexPlan {
+    owner: FiscalIndexOwner,
+    pages: Vec<(u32, Vec<String>)>,
+}
+
 /// The records a boundary or a command has loaded, as they stand now.
 pub(crate) struct Working<'a, S: RecordSource + ?Sized> {
     source: &'a S,
@@ -159,8 +168,11 @@ pub(crate) struct Working<'a, S: RecordSource + ?Sized> {
     /// as it stands now.
     schedule_loaded: Option<FiscalReportSchedule>,
     /// Index pages read, by owner and page number: each is decoded once per
-    /// working set, and found again without naming its record.
+    /// working set, and found again without naming its record. A page an
+    /// install rewrote holds its new scopes.
     index: BTreeMap<FiscalIndexOwner, BTreeMap<u32, Option<Vec<String>>>>,
+    /// Index pages an install rewrote or added, to be written.
+    index_changed: BTreeSet<(FiscalIndexOwner, u32)>,
 }
 
 impl<'a, S: RecordSource + ?Sized> Working<'a, S> {
@@ -196,6 +208,7 @@ impl<'a, S: RecordSource + ?Sized> Working<'a, S> {
             queue_loaded: BTreeMap::new(),
             schedule_loaded: None,
             index: BTreeMap::new(),
+            index_changed: BTreeSet::new(),
         }))
     }
 
@@ -468,6 +481,8 @@ impl<'a, S: RecordSource + ?Sized> Working<'a, S> {
                     if decoded.owner != *owner || decoded.page != page {
                         return Err(invalid("a fiscal index page names another owner"));
                     }
+                    self.versions
+                        .insert(record.reference.clone(), record.version);
                     Some(decoded.scopes)
                 }
                 None => None,
@@ -482,6 +497,68 @@ impl<'a, S: RecordSource + ?Sized> Working<'a, S> {
             .get(owner)
             .and_then(|pages| pages.get(&page))
             .and_then(Option::as_ref))
+    }
+
+    /// The pages one index has once `scope` joins it at its place in ID
+    /// order, which for an office's index is its rank: every page from that
+    /// place on, a page the index did not have yet included, as
+    /// [`crate::FiscalState::into_records`] would partition the index. It
+    /// only reads (a page read is cached, as any read is); an unreadable
+    /// page, or an index that already lists the scope, is an error before
+    /// anything changed. [`Self::store_index_plan`] stores the plan.
+    pub(crate) fn plan_index_scope(
+        &mut self,
+        owner: &FiscalIndexOwner,
+        scope: &str,
+    ) -> Result<IndexPlan, CanwuError> {
+        let mut scopes = self.index_scopes(owner)?;
+        let place = scopes.partition_point(|listed| listed.as_str() < scope);
+        if scopes.get(place).is_some_and(|listed| listed == scope) {
+            return Err(invalid("a fiscal index already lists the scope"));
+        }
+        scopes.insert(place, scope.to_owned());
+        let (first, _) = FiscalIndexOwner::locate(u32::try_from(place).unwrap_or(u32::MAX));
+        let pages = (0_u32..)
+            .zip(scopes.chunks(FISCAL_INDEX_PAGE_SCOPES))
+            .filter(|(page, _)| *page >= first)
+            .map(|(page, chunk)| (page, chunk.to_vec()))
+            .collect();
+        Ok(IndexPlan {
+            owner: owner.clone(),
+            pages,
+        })
+    }
+
+    /// Stores the pages [`Self::plan_index_scope`] planned and marks them
+    /// to be written. It cannot fail.
+    pub(crate) fn store_index_plan(&mut self, plan: IndexPlan) {
+        let IndexPlan { owner, pages } = plan;
+        let cached = self.index.entry(owner.clone()).or_default();
+        for (page, scopes) in pages {
+            cached.insert(page, Some(scopes));
+            self.index_changed.insert((owner.clone(), page));
+        }
+    }
+
+    /// The drafts of the index pages an install rewrote or added.
+    fn index_drafts(&self) -> Result<Vec<DomainRecordDraft>, CanwuError> {
+        self.index_changed
+            .iter()
+            .map(|(owner, page)| {
+                let scopes = self
+                    .index
+                    .get(owner)
+                    .and_then(|pages| pages.get(page))
+                    .cloned()
+                    .flatten()
+                    .ok_or_else(|| invalid("a changed fiscal index page is not loaded"))?;
+                index_draft(&FiscalIndexPage {
+                    owner: owner.clone(),
+                    page: *page,
+                    scopes,
+                })
+            })
+            .collect()
     }
 
     /// Reads every page of one index that the scopes ranked `ranks` are on,
@@ -805,6 +882,7 @@ impl<'a, S: RecordSource + ?Sized> Working<'a, S> {
     /// is for is scheduled after the action.
     pub(crate) fn absorb(&mut self, touch: &Touch, copy: FiscalState) -> Result<(), CanwuError> {
         let FiscalState {
+            root,
             archive,
             offices,
             ledgers,
@@ -817,6 +895,11 @@ impl<'a, S: RecordSource + ?Sized> Working<'a, S> {
         if touch.archive && archive != self.state.archive {
             self.state.archive = archive;
             self.touch(fiscal_archive_reference().into_untyped());
+        }
+        // Only an install changes the root of a copy: its scope count.
+        if root != self.state.root {
+            self.state.root = root;
+            self.touch(fiscal_root_reference().into_untyped());
         }
         for (key, office) in offices {
             let Some(current) = self.state.offices.get_mut(&key) else {
@@ -1201,6 +1284,7 @@ impl<'a, S: RecordSource + ?Sized> Working<'a, S> {
             }
             drafts.push(draft);
         }
+        drafts.extend(self.index_drafts()?);
         for (page, entries) in &self.queue {
             if self.queue_loaded.get(page) == Some(entries) {
                 continue;

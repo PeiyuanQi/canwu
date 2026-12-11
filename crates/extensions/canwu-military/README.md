@@ -74,9 +74,26 @@ store, or report text; it is not a universal combat model.
   the host to take. The closed assault's summary reads as a storm's would,
   so read the siege's `end_cause`. `OrderCrossing`
   sends waves against an
-  interceptor (threshold or a keyed draw on `crossing-interception`) into a
+  interceptor (threshold, a keyed draw on `crossing-interception`, or since
+  0.31.0 a running sum) into a
   bridgehead, against the far-bank defenders the order or a later
-  `ReviseCrossing { defenders }` names. The plugin writes no occupation: a
+  `ReviseCrossing { defenders }` names. Under `InterceptMode::RunningSum`
+  there is no draw: the crossing record keeps `intercept_sum_bp`, which
+  starts at 5,000 (`INTERCEPT_SUM_START_BP`); each judged wave adds its
+  score, clamped to 0..=10,000, and the wave is intercepted when the sum
+  passes a multiple of 10,000. A wave is judged when an eligible interceptor
+  is present and a fight is possible; any other wave leaves the sum. A
+  crossing may carry its own wave size, `wave_men`, on the order or a later
+  `ReviseCrossing { wave_men }`: `None` is the rulebook's figure, and zero
+  passes the slot, as a closed river does. `ReviseCrossing
+  { intercept_sum_bp }` sets the sum, from 5,000 to `MAX_INTERCEPT_SUM_BP`,
+  so a host can carry it across a cancel and re-order. Only a trusted issuer
+  (the host) sets `wave_men` or `intercept_sum_bp`; from anyone else the
+  command is a recorded `InvalidAuthority` rejection. With the rulebook flag
+  `CrossingRulesV1.wave_awaits_host` on (off by default), a crossing whose
+  `wave_men` is unset passes its slots like a closed river until the host
+  sets it. The engine keeps no memory per ferry, so the host revises each new
+  crossing where a cut or a sum stands. The plugin writes no occupation: a
   fallen site is `site_fell` in the summary.
 - **Reports and the signal.** Phase 13 publishes `engagement_report`
   (superseded per side) and `engagement_outcome` (kept) knowledge to the
@@ -93,5 +110,6 @@ step the plugin cannot take holds its engagement
 (`canwu.military.engagement_held.v1`) until the host revises or abandons it.
 The design is `docs/proposals/military-engagements.md`, extended in 0.21.0 by
 `docs/proposals/military-engagement-revisions.md` and in 0.24.0 by the notes
-at its head (engagement groups, surrender, order confusion by the day).
-Payloads carry `SCHEMA_VERSION` 3.
+at its head (engagement groups, surrender, order confusion by the day), and
+in 0.31.0 by `docs/proposals/crossing-running-sum-and-wave-capacity.md`.
+Payloads carry `SCHEMA_VERSION` 4.

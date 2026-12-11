@@ -265,20 +265,38 @@ fn read_resources(simulation: &Canwu) -> ResourceState {
         .1
 }
 fn settle(simulation: &mut Canwu) {
+    settle_at(simulation, SimTime::EPOCH);
+}
+fn settle_at(simulation: &mut Canwu, at: SimTime) {
     simulation
-        .settle_boundary(BoundaryRequest::at(SimTime::EPOCH))
+        .settle_boundary(BoundaryRequest::at(at))
         .expect("canonical boundary");
 }
-fn completion(simulation: &mut Canwu, operation: &ResourceCompletionOperationV1) {
-    enqueue_resource_completion_operation(simulation, SimTime::EPOCH, operation)
-        .expect("lease ingress");
-    settle(simulation);
+fn completion_at(simulation: &mut Canwu, at: SimTime, operation: &ResourceCompletionOperationV1) {
+    enqueue_resource_completion_operation(simulation, at, operation).expect("lease ingress");
+    settle_at(simulation, at);
 }
 fn resource_plugin() -> ResourcePlugin {
     ResourcePlugin::new([DomainRecordKind::for_type::<ConsumerRecord>()])
 }
 
 fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVersionRef) {
+    prepared_expiring(
+        fault,
+        SimTime::EPOCH + SimDuration::days(10),
+        SimTime::EPOCH,
+    )
+}
+
+/// [`prepared`], with the demand expiring at `expires_at` and the provider's
+/// allocation, authorization, lease, and consumption packet all at
+/// `setup_at`: a completion lease is certified for its canonical boundary's
+/// time, and a consumption redeems it only at that time.
+fn prepared_expiring(
+    fault: &str,
+    expires_at: SimTime,
+    setup_at: SimTime,
+) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVersionRef) {
     let mut initial = fixture(100, 0);
     // Genesis supplies opening inventory and a due demand, not authorization or a lease.
     initial.state.limits.max_operation_outcomes = 32;
@@ -297,7 +315,7 @@ fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVers
             partial_fulfillment: PartialFulfillmentPolicy::RejectPartial,
             alternative_group: None,
             due_at: SimTime::EPOCH,
-            expires_at: SimTime::EPOCH + SimDuration::days(10),
+            expires_at,
             priority: 10,
             tie_break: ResourceTieBreakKey::new("fixture:tie").expect("id"),
             admitted_sequence: 0,
@@ -341,20 +359,20 @@ fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVers
     let before = read_resources(&simulation);
     enqueue_resource_allocation(
         &mut simulation,
-        SimTime::EPOCH,
+        setup_at,
         &holder(1),
         &ResourceAllocationRequestV1 {
             operation_key: ResourceOperationKey::new("fixture:allocate").expect("id"),
             expected_state_revision: before.state_revision,
-            at: SimTime::EPOCH,
+            at: setup_at,
             candidate_limit: 32,
         },
     )
     .expect("allocation ingress");
-    settle(&mut simulation);
+    settle_at(&mut simulation, setup_at);
     simulation
         .settle_boundary(BoundaryRequest {
-            at: SimTime::EPOCH,
+            at: setup_at,
             cadences: vec![SystemCadence::Daily],
         })
         .expect("provider publishes authorization");
@@ -380,14 +398,15 @@ fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVers
         Vec::new(),
     )
     .expect("envelope");
-    completion(
+    completion_at(
         &mut simulation,
+        setup_at,
         &ResourceCompletionOperationV1::Acquire(RequestCompletionLeaseV1 {
             id: acquisition.clone(),
             operation_key: operation_key.clone(),
             holder: holder(1),
             operation_namespace: "test.resource".to_owned(),
-            eligibility_time: SimTime::EPOCH,
+            eligibility_time: setup_at,
             eligibility_envelope: envelope.clone(),
             recipe: CompletionCapacityRecipeV1 {
                 receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
@@ -427,8 +446,9 @@ fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVers
         ),
     ] {
         let state = read_resources(&simulation);
-        completion(
+        completion_at(
             &mut simulation,
+            setup_at,
             &ResourceCompletionOperationV1::Grant(GrantCompletionCapacityV1 {
                 grant_id: grant,
                 acquisition: acquisition.clone(),
@@ -447,7 +467,7 @@ fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVers
     for grant in [&resource_grant, &provider_grant] {
         enqueue_resource_completion_operation(
             &mut simulation,
-            SimTime::EPOCH,
+            setup_at,
             &ResourceCompletionOperationV1::Prepare(PrepareCompletionCapacityV1 {
                 acquisition: acquisition.clone(),
                 expected_acquisition_revision,
@@ -460,17 +480,18 @@ fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVers
         .expect("prepare participant ingress");
         expected_acquisition_revision = expected_acquisition_revision.next().expect("revision");
     }
-    settle(&mut simulation);
+    settle_at(&mut simulation, setup_at);
     let state = read_resources(&simulation);
-    completion(
+    completion_at(
         &mut simulation,
+        setup_at,
         &ResourceCompletionOperationV1::Activate(ActivateCompletionLeaseV1 {
             acquisition: acquisition.clone(),
             expected_acquisition_revision: state.completion_leases.acquisitions[&acquisition]
                 .revision,
             grant: resource_grant.clone(),
             expected_grant_revision: state.completion_leases.grants[&resource_grant].revision,
-            at: SimTime::EPOCH,
+            at: setup_at,
             current_boundary: 0,
             eligibility_envelope_digest: envelope.digest,
         }),
@@ -491,7 +512,7 @@ fn prepared(fault: &str) -> (Canwu, ResourceAdapterOperationV1, DomainRecordVers
             allocation: (&leg).into(),
             expected_account_revision: state.accounts[&leg.account].revision,
             consumer_evidence: source,
-            at: SimTime::EPOCH,
+            at: setup_at,
             completion_certificate: certificate,
         }),
     };
@@ -654,4 +675,106 @@ fn malformed_authorizations_and_forged_packets_roll_back_without_spending_lease(
             "{fault} spent resources or lease capacity"
         );
     }
+}
+
+/// Sends the provider's consumption for minute 60, against the demand
+/// expiring at `expires_at`, as the only packet of the boundary at minute 60,
+/// and returns the root after that boundary and the consumption's operation
+/// key.
+///
+/// A completion lease is certified for its own boundary's time and a
+/// consumption redeems it only at that time, so while the demand is live at
+/// minute 60 the provider takes its lease there. A demand that expires at
+/// minute 60 has expired before any packet of a boundary at minute 60
+/// settles, so no lease can lock it at that time: the provider's packet
+/// carries the lease it took at the epoch.
+fn consume_at_minute_60(expires_at: SimTime) -> (ResourceState, ResourceOperationKey) {
+    let at = SimTime::EPOCH + SimDuration::minutes(60);
+    let setup_at = if expires_at > at { at } else { SimTime::EPOCH };
+    let (mut simulation, mut packet, _) = prepared_expiring("valid", expires_at, setup_at);
+    let ResourceOperationRequestV1::Consume(request) = &mut packet.request else {
+        panic!("the prepared packet is a consumption");
+    };
+    request.at = at;
+    let operation_key = request.operation_key.clone();
+    // The setup's lease activation can leave its completion expiry tick
+    // pending at the setup's time, and a boundary cannot step past earlier
+    // canonical ingress: settle what is due before minute 60 first, at its
+    // own time.
+    for _ in 0..4 {
+        let Some(due) = simulation
+            .pending_ingress()
+            .map(|ingress| ingress.due_at)
+            .filter(|due| *due < at)
+            .min()
+        else {
+            break;
+        };
+        simulation
+            .settle_boundary(BoundaryRequest::at(due))
+            .expect("the setup's pending work settles");
+    }
+    assert!(
+        simulation
+            .pending_ingress()
+            .all(|ingress| ingress.due_at >= at),
+        "nothing is left due before minute 60"
+    );
+    let before = read_resources(&simulation);
+    let demand = ResourceDemandId::new("fixture:demand").expect("id");
+    let account = ResourceAccountId::new("test:account:source").expect("id");
+    assert!(matches!(
+        before.demands[&demand].status,
+        DemandStatus::Open | DemandStatus::PartiallyFulfilled
+    ));
+    assert_eq!(
+        before
+            .account_quantities(&account)
+            .expect("account")
+            .reserved,
+        10
+    );
+    enqueue_resource_adapter_operation(&mut simulation, at, &packet).expect("consumer ingress");
+    simulation
+        .settle_boundary(BoundaryRequest::at(at))
+        .expect("a consumption never fails its boundary");
+    let after = read_resources(&simulation);
+    after.validate().expect("conservation and lease invariants");
+    (after, operation_key)
+}
+
+/// G-122, CM Design's test (c): a consumption the provider sends for the
+/// demand's expiry instant settles in the boundary at that instant, after
+/// the demand has expired there: it debits nothing and fills nothing, and
+/// the demand reads `Expired` with its reservation released. No allocation
+/// pass and no wake is admitted; the consumption's own packet starts the
+/// boundary, and the lifecycle expires the demand before settling it. The
+/// control: the same consumption, under a lease the provider takes at
+/// minute 60, against a demand that expires a minute later applies.
+#[test]
+fn a_consumption_at_the_demand_expiry_instant_finds_the_demand_expired() {
+    let demand = ResourceDemandId::new("fixture:demand").expect("id");
+    let account = ResourceAccountId::new("test:account:source").expect("id");
+
+    let (after, _) = consume_at_minute_60(SimTime::EPOCH + SimDuration::minutes(61));
+    assert_eq!(after.demands[&demand].fulfilled, 10);
+    assert_ne!(after.demands[&demand].status, DemandStatus::Expired);
+    assert_eq!(after.consumptions.len(), 1);
+    assert_eq!(after.conservation.admitted_consumption, 10);
+    assert_eq!(after.accounts[&account].balance, 90);
+
+    let (after, operation_key) = consume_at_minute_60(SimTime::EPOCH + SimDuration::minutes(60));
+    assert_eq!(after.demands[&demand].status, DemandStatus::Expired);
+    assert_eq!(after.demands[&demand].fulfilled, 0);
+    assert!(after.consumptions.is_empty());
+    assert_eq!(after.conservation.admitted_consumption, 0);
+    assert_eq!(after.accounts[&account].balance, 100);
+    let quantities = after.account_quantities(&account).expect("account");
+    assert_eq!((quantities.reserved, quantities.available), (0, 100));
+    assert!(
+        after
+            .outcomes
+            .get(&operation_key)
+            .is_none_or(|outcome| outcome.status != ResourceOperationStatus::Applied)
+    );
 }

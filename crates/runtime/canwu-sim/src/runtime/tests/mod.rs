@@ -2648,6 +2648,7 @@ fn run_keyed_fixture(operations: &[&str]) -> (BTreeMap<String, u64>, u64, Simula
 }
 
 mod core;
+mod decision_command_tamper;
 mod ingress;
 mod keyed_draw_index;
 mod knowledge;
@@ -2657,3 +2658,4 @@ mod load_and_budget_guards;
 mod persistence_contracts;
 mod plugins;
 mod random_decisions;
+mod record_changes;

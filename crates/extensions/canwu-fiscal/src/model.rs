@@ -22,8 +22,12 @@ pub const FISCAL_CONTENT_SCHEMA_VERSION: u32 = 1;
 /// pages. Version 7 moves a settled execution request and its receipts out of
 /// their book into a settled bucket (`canwu.fiscal:settled`, see
 /// [`FiscalSettledBucket`]), and gives a book the per-assessment figures of
-/// what moved out ([`FiscalCycleBook::settled`]).
-pub const FISCAL_RUNTIME_SCHEMA_VERSION: u32 = 7;
+/// what moved out ([`FiscalCycleBook::settled`]). Version 8 counts the scope
+/// bindings in the root ([`FiscalRoot::scope_count`]), so that a scope
+/// installed at runtime ([`FiscalAction::InstallScope`]) is held to
+/// [`MAX_FISCAL_SCOPE_BINDINGS`], and rewrites the scope index pages, which
+/// were create-only, when a scope joins them.
+pub const FISCAL_RUNTIME_SCHEMA_VERSION: u32 = 8;
 /// Settled buckets each scope has: a settled execution request and its
 /// receipts are kept in the bucket of its scope that the digest of its
 /// request ID names (see [`FiscalSettledBucket`]). Fixed for a run.
@@ -219,8 +223,10 @@ pub const FISCAL_REPORT_QUEUE_PARTS: usize = 64;
 /// request that names only an ID finds its office with one read.
 pub const FISCAL_DIRECTORY_BUCKETS: usize = 4_096;
 /// Scope IDs one index page lists: an office's scopes in rank order, or a
-/// region's scopes in ID order. Index pages are written with the scenario
-/// and never change.
+/// region's scopes in ID order. Index pages are written with the scenario;
+/// a scope installed at runtime ([`FiscalAction::InstallScope`]) rewrites
+/// the pages of both its indexes from its place on, and adds a page when
+/// the last one is full.
 pub const FISCAL_INDEX_PAGE_SCOPES: usize = 1_024;
 pub const MAX_FISCAL_EVIDENCE_KINDS: usize = 32;
 pub const MAX_FISCAL_EVIDENCE_PER_RECORD: usize = 32;
@@ -850,6 +856,65 @@ pub enum FiscalAction {
         audit_binding_id: String,
         decision: FiscalAppointmentDecision,
     },
+    /// Installs a scope binding in a running campaign, with an empty ledger
+    /// at revision 1, exactly as [`FiscalState::add_scope`] adds one to an
+    /// authored state: the scope joins its office's scopes in ID order (the
+    /// scopes after it move down one rank), its region's jurisdiction (made
+    /// when the region had no scope), both scope indexes, the root's scope
+    /// count, and the rows of every observer that sees its institution, each
+    /// of which is owed its report again where its rows moved. The target is
+    /// the office of `binding.institution`.
+    ///
+    /// The issuer acts under an authority binding of `binding.institution`,
+    /// as its principal or acting actor, as for the other scope actions; a
+    /// binding of another institution is refused at admission. The binding
+    /// must pass what a ledger of an authored state must (a canonical ID, a
+    /// catalog region, a bounded institution reference), and its ID must be
+    /// free: an ID already bound, at genesis or by an earlier install, is
+    /// rejected with [`FISCAL_SCOPE_ALREADY_BOUND`], since a scope binding is
+    /// never replaced or removed at runtime. Its cost is the ledgers of its
+    /// office ranked after it, the observers of its office and the offices
+    /// they see after it, and the index pages from its place on; a host that
+    /// gives an installed scope an ID that sorts after its office's scopes
+    /// rewrites no other ledger.
+    ///
+    /// Limits, each a rejection recorded on the office's ring:
+    /// - a run that holds [`MAX_FISCAL_SCOPE_BINDINGS`] scope bindings
+    ///   refuses it with [`FISCAL_SCOPE_BINDINGS_EXHAUSTED`];
+    /// - an install whose new ledger and re-ranked ledgers would pass
+    ///   [`MAX_FISCAL_LEDGER_WRITES_PER_BOUNDARY`] in its boundary is refused
+    ///   with [`FISCAL_BOUNDARY_ACTION_LIMIT`], counted from the office's
+    ///   index before any of those ledgers is loaded;
+    /// - an observer of the office whose rows would pass
+    ///   [`MAX_FISCAL_OBSERVER_ROWS`] refuses it, as does a re-ranked ledger
+    ///   that no longer fits its byte budget with its ring reserve
+    ///   ([`FISCAL_RECORD_BUDGET_EXHAUSTED`]);
+    /// - nothing it would change is kept when it is refused: not its ledger,
+    ///   its index pages, a new jurisdiction, nor an observer's rows.
+    ///
+    /// Settlement checks in this order, and records the first reason that
+    /// applies: a stale revision; the ledger-write limit (for an ID not yet
+    /// bound); the issuer's authority; the per-boundary and per-record
+    /// action limits ([`FISCAL_BOUNDARY_ACTION_LIMIT`],
+    /// [`FISCAL_RECORD_ACTION_LIMIT`]); an ID already bound; the binding's
+    /// institution; the scope cap; then the new and changed records'
+    /// validity, byte budgets and row cap. An install past the ledger-write
+    /// limit whose issuer also lost his authority therefore shows the limit.
+    ///
+    /// The reports it moves are republished within the fiscal publication
+    /// budget ([`FiscalReportBudget`]); what does not fit waits in the report
+    /// queue for later boundaries, as any report does.
+    ///
+    /// An action on the installed scope is admitted only once the install has
+    /// settled: admission reads the records as they stood at the start of
+    /// its boundary, and the scope's ledger exists only after the boundary
+    /// that settles the install. Sent in the same boundary as the install,
+    /// as a separate command, such an action is refused at admission with
+    /// "fiscal action scope is unavailable" and the install still settles;
+    /// carried in the same batch as the install, it refuses the whole batch,
+    /// the install included. Send it after the install's `Applied` outcome,
+    /// against the new ledger's revision 1.
+    InstallScope { binding: FiscalScopeBinding },
 }
 
 /// What an appointer decides about one audit binding.
@@ -1456,6 +1521,16 @@ pub const FISCAL_RECORD_BUDGET_EXHAUSTED: &str =
 /// payment form) past [`MAX_FISCAL_PARTITION_KEYS`].
 pub const FISCAL_PARTITION_KEYS_EXHAUSTED: &str =
     "fiscal assessment would use more partition keys than an institution's cycle may";
+
+/// Stable rejection message used for a [`FiscalAction::InstallScope`] whose
+/// scope binding ID is already bound: a scope binding is never replaced at
+/// runtime, and an ID once bound is never bound again.
+pub const FISCAL_SCOPE_ALREADY_BOUND: &str = "fiscal scope binding identity is already bound";
+
+/// Stable rejection message used for a [`FiscalAction::InstallScope`] in a
+/// run that holds [`MAX_FISCAL_SCOPE_BINDINGS`] scope bindings.
+pub const FISCAL_SCOPE_BINDINGS_EXHAUSTED: &str =
+    "fiscal state holds as many scope bindings as it may";
 
 /// Reason that ends the summary of a `canwu.fiscal.ingress_rejected.v1`
 /// event for an execution receipt or a historical-context change whose
@@ -3251,6 +3326,35 @@ pub struct FiscalObserverRows {
     pub mechanisms: Vec<FiscalMechanism>,
 }
 
+/// Lays an observer's rows out again after the office `office` changed to
+/// `scopes` scopes of `mechanisms`, as [`FiscalState::recompute_derived`]
+/// lays them out: that office's block takes the new count (and, at
+/// [`FiscalReportGranularity::Institution`], the mechanisms), and every
+/// block's first row follows the spans before it. Returns whether any block
+/// changed.
+pub(crate) fn relayout_observer_rows(
+    rows: &mut [FiscalObserverRows],
+    granularity: FiscalReportGranularity,
+    office: &str,
+    scopes: u32,
+    mechanisms: &BTreeSet<FiscalMechanism>,
+) -> bool {
+    let before = rows.to_vec();
+    let mut first_row = 0_u32;
+    for block in rows.iter_mut() {
+        if block.office == office {
+            block.scopes = scopes;
+            block.mechanisms = match granularity {
+                FiscalReportGranularity::Scope => Vec::new(),
+                FiscalReportGranularity::Institution => mechanisms.iter().copied().collect(),
+            };
+        }
+        block.first_row = first_row;
+        first_row = first_row.saturating_add(block.span(granularity));
+    }
+    rows != before.as_slice()
+}
+
 impl FiscalObserverRows {
     /// How many rows the institution takes at `granularity`.
     #[must_use]
@@ -3483,6 +3587,18 @@ pub struct FiscalRoot {
     /// hundred bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_cursor: Option<String>,
+    /// How many scope bindings the state has: one ledger each; derived. An
+    /// install ([`FiscalAction::InstallScope`]) reads it to hold the state
+    /// to [`MAX_FISCAL_SCOPE_BINDINGS`] without counting the ledgers.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub scope_count: u32,
+    /// The archive horizon's minimum age (G-138): how long an archived record
+    /// stays in the window before a horizon commit
+    /// ([`crate::prepare_fiscal_archive_horizon`]) may let a sweep delete it.
+    /// Set by the host in the initial root record and fixed after; `None`,
+    /// the default, keeps no horizon and adds no key to the root's encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_horizon_min_age: Option<SimDuration>,
 }
 
 /// Where the report queue's work is: each report-queue page's earliest due
@@ -4083,6 +4199,8 @@ impl FiscalState {
                 earliest_due: None,
                 parked: false,
                 parked_cursor: None,
+                scope_count: 0,
+                archive_horizon_min_age: None,
             },
             archive: crate::FiscalArchiveHeadV1::default(),
             offices: BTreeMap::new(),
@@ -4103,6 +4221,8 @@ impl FiscalState {
 
     /// Adds a scope binding with an empty ledger, or replaces the binding of
     /// an existing one, making its office and jurisdiction when it has none.
+    /// This authors a state; a running campaign installs a scope with
+    /// [`FiscalAction::InstallScope`], which never replaces one.
     pub fn add_scope(&mut self, binding: FiscalScopeBinding) {
         self.office_mut(&binding.institution);
         self.jurisdictions
@@ -4812,6 +4932,15 @@ impl FiscalState {
     pub fn validate(&self, catalog: &CompiledFiscalCatalog) -> Result<(), CanwuError> {
         validate_root(&self.root, catalog)?;
         self.archive.validate()?;
+        // Only applied commits are stamped, and only while the root keeps a
+        // horizon (G-138).
+        if self.root.archive_horizon_min_age.is_none()
+            && (self.archive.horizon.is_some() || !self.archive.commit_stamps.is_empty())
+        {
+            return Err(invalid(
+                "the fiscal archive head carries horizon dating the fiscal root does not keep",
+            ));
+        }
         if self.ledgers.len() > MAX_FISCAL_SCOPE_BINDINGS
             || self.observers.len() > MAX_FISCAL_OBSERVERS
         {
@@ -5186,6 +5315,9 @@ impl FiscalState {
         {
             return Err(unequal("root earliest due time or parked flag"));
         }
+        if self.root.scope_count != derived.root.scope_count {
+            return Err(unequal("root scope count"));
+        }
         Ok(())
     }
 
@@ -5242,6 +5374,7 @@ impl FiscalState {
             ledger.rank = *rank;
             *rank += 1;
         }
+        self.root.scope_count = u32::try_from(self.ledgers.len()).unwrap_or(u32::MAX);
         for (key, office) in &mut self.offices {
             office.scope_count = ranks.get(key).copied().unwrap_or_default();
             office.mechanisms.clear();
@@ -5464,6 +5597,14 @@ pub(crate) fn validate_root(
     }
     if let Some(cursor) = &root.parked_cursor {
         validate_identifier(cursor, "observer binding")?;
+    }
+    if root
+        .archive_horizon_min_age
+        .is_some_and(|age| age.as_minutes() <= 0)
+    {
+        return Err(invalid(
+            "the fiscal archive horizon's minimum age must be positive",
+        ));
     }
     Ok(())
 }

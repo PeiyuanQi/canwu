@@ -33,6 +33,10 @@ use serde::{Deserialize, Serialize};
 /// A resend of a request whose outcome is already recorded, in the root or
 /// in the archive, also settles nothing. It leaves no event: the outcome under
 /// its key is its own.
+///
+/// Demands the expiry sweep leaves open past their instant are not packets
+/// and never appear in this event: see
+/// [`RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT`].
 pub const RESOURCE_INGRESS_SKIPPED_EVENT: &str = "canwu.resource.ingress_skipped.v1";
 
 /// Why a resource packet settled nothing.
@@ -203,6 +207,73 @@ impl ResourceIngressSkipV1 {
             self.operation_key
                 .as_ref()
                 .map_or("", ResourceOperationKey::as_str),
+        )
+    }
+}
+
+/// Event the resource plugin emits in each boundary whose demand expiry sweep
+/// leaves demands open past their instant for want of room: one event per
+/// such boundary, naming no packet and no entity.
+///
+/// Its summary has the form
+/// `resource demand expiry deferred at minute {at}: {due} due ({reason}) [budget {budget}] {detail}`,
+/// where `reason` is a [`ResourceIngressSkipReasonV1`] capacity code
+/// (`archive_backlog`, `reserved_capacity`, or `root_limit`).
+/// [`ResourceDemandExpiryDeferredV1::from_event`] reads it back. Nothing is
+/// asked of the host but room: the boundary of the resource write that frees
+/// room (an archive commit, a lease completion or release, a settlement)
+/// sweeps the demands again, and no timed wake is queued for them. Until
+/// then they read open past `expires_at`.
+pub const RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT: &str = "canwu.resource.demand_expiry_deferred.v1";
+
+/// Demands a boundary's expiry sweep left open past their instant, as its
+/// [`RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT`] names them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResourceDemandExpiryDeferredV1 {
+    /// The boundary's time.
+    pub at: SimTime,
+    /// How many demands are still due at `at` after the boundary.
+    pub due: u64,
+    /// Why the sweep left them: a capacity reason
+    /// ([`ResourceIngressSkipReasonV1::is_capacity`]).
+    pub reason: ResourceIngressSkipReasonV1,
+    /// The most expiries one sweep takes (`max_allocation_candidates`).
+    pub budget: u64,
+}
+
+impl ResourceDemandExpiryDeferredV1 {
+    /// Reads a deferral back from its event, or returns `None` for any other
+    /// event.
+    #[must_use]
+    pub fn from_event(event: &SimEvent) -> Option<Self> {
+        if event.kind.plugin_identity()
+            != Some((PLUGIN_NAME, RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT))
+        {
+            return None;
+        }
+        let rest = event
+            .summary
+            .strip_prefix("resource demand expiry deferred at minute ")?;
+        let (at, rest) = rest.split_once(": ")?;
+        let (due, rest) = rest.split_once(" due (")?;
+        let (code, rest) = rest.split_once(") [budget ")?;
+        let (budget, _detail) = rest.split_once(']')?;
+        Some(Self {
+            at: SimTime::from_minutes(at.parse().ok()?),
+            due: due.parse().ok()?,
+            reason: ResourceIngressSkipReasonV1::from_code(code)?,
+            budget: budget.parse().ok()?,
+        })
+    }
+
+    /// The event summary of this deferral, with a human-readable `detail`.
+    pub(crate) fn summary(&self, detail: &str) -> String {
+        format!(
+            "resource demand expiry deferred at minute {}: {} due ({}) [budget {}] {detail}",
+            self.at.as_minutes(),
+            self.due,
+            self.reason.code(),
+            self.budget,
         )
     }
 }

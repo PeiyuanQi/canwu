@@ -1131,7 +1131,7 @@ fn time_lookups(
     let mut lookups = 0_usize;
     while lookups < keys.len() || started.elapsed().as_millis() < 300 {
         let found = archived_production_terminal_record(state, store, &keys[lookups % keys.len()])?;
-        if found.is_some() != expect_hit {
+        if found.as_found().is_some() != expect_hit {
             return Err("a lookup answered the wrong way".into());
         }
         lookups += 1;

@@ -508,6 +508,22 @@ pub trait DecisionArchiveProvider {
     }
 }
 
+/// The absent decision archive: it serves no blob and no bucket page. A run
+/// that has archived no decisions reads nothing from its provider, so a host
+/// without a decision archive passes `&()`, for example to
+/// `archive_reachability_manifest`. Once the run has archived decisions, a
+/// read of an archived record, or of any key in a bucket that is not
+/// resident (after a paged-checkpoint restore), fails closed as unavailable
+/// history; a resident bucket answers a key it does not hold locally.
+impl DecisionArchiveProvider for () {
+    fn load_decision_archive(
+        &self,
+        _locator: &str,
+    ) -> Result<Option<DecisionArchiveBlob>, DecisionError> {
+        Ok(None)
+    }
+}
+
 pub trait DecisionArchiveStore: DecisionArchiveProvider {
     fn store_decision_archive(
         &self,
@@ -1206,7 +1222,10 @@ impl DecisionState {
     }
 
     /// Returns the current hot/archive location without conflating an
-    /// unavailable archive page with an absent record.
+    /// unavailable archive page with an absent record. A resident locator
+    /// bucket is the whole committed page, so a key it does not hold is
+    /// `Absent`; only a bucket the state holds by page ID alone is
+    /// `Unresolved`.
     #[must_use]
     pub fn decision_locator(&self, key: &DecisionHistoryKey) -> DecisionHistoryLocation {
         let hot = match key {
@@ -1222,6 +1241,7 @@ impl DecisionState {
             }
         } else if let Ok(page) = decision_history_page_key(key)
             && self.archive_bucket_page_ids.contains_key(&page)
+            && !self.archive_receipt_buckets.contains_key(&page)
         {
             DecisionHistoryLocation::Unresolved {
                 bucket: page.bucket,
@@ -1289,6 +1309,11 @@ impl DecisionState {
             return Ok(Some(receipt));
         }
         let bucket = decision_history_page_key(key)?;
+        // A resident bucket is the whole committed page: a key it does not
+        // hold was never archived, and no provider page is needed to say so.
+        if self.archive_receipt_buckets.contains_key(&bucket) {
+            return Ok(None);
+        }
         let Some(page_id) = self.archive_bucket_page_ids.get(&bucket) else {
             return Ok(None);
         };

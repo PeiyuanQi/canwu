@@ -840,6 +840,7 @@ fn domain_record_snapshot_cannot_delete_the_bound_seat_institution() {
         require_idempotency_keys: true,
         evaluation_limits: crate::EvaluationLimitsV1::DEFAULT,
         request_outcome_retention: crate::DEFAULT_REQUEST_OUTCOME_RETENTION,
+        record_change_window: 0,
     };
     let mut forged = simulation.snapshot();
     let run_manifest = manifest_for_configuration(&initial_scenario, &configuration);

@@ -124,7 +124,7 @@ fn one_archive_commit_carries_several_pages_and_every_record_resolves() {
         match archived_production_terminal_record(&archived, &archive, &execution_key(id))
             .expect("authenticated lookup")
         {
-            Some(ProductionArchivedRecordV1::Execution(record)) => {
+            canwu_api::ArchivedRecordV1::Found(ProductionArchivedRecordV1::Execution(record)) => {
                 assert_eq!(&record.execution_record.id, id);
                 assert_eq!(record.lifecycle, WorkOrderLifecycle::Settled);
             }
@@ -135,7 +135,7 @@ fn one_archive_commit_carries_several_pages_and_every_record_resolves() {
     assert_eq!(
         archived_production_terminal_record(&archived, &archive, &execution_key(&never))
             .expect("a miss reads authenticated pages only"),
-        None
+        canwu_api::ArchivedRecordV1::Absent
     );
     restore_and_replay(&plugin, &canwu, &archive);
 
@@ -194,7 +194,7 @@ fn a_chain_of_commits_keeps_one_receipt_and_resolves_every_archived_record() {
     match archived_production_terminal_record(&archived, &archive, &execution_key(&first))
         .expect("authenticated lookup")
     {
-        Some(ProductionArchivedRecordV1::Execution(record)) => {
+        canwu_api::ArchivedRecordV1::Found(ProductionArchivedRecordV1::Execution(record)) => {
             assert_eq!(record.execution_record.id, first);
         }
         other => panic!("the first execution did not resolve: {other:?}"),
@@ -212,7 +212,9 @@ fn a_chain_of_commits_keeps_one_receipt_and_resolves_every_archived_record() {
         )
         .expect("authenticated lookup")
         {
-            Some(ProductionArchivedRecordV1::ArchiveMaintenanceReceipt(found)) => {
+            canwu_api::ArchivedRecordV1::Found(
+                ProductionArchivedRecordV1::ArchiveMaintenanceReceipt(found),
+            ) => {
                 assert_eq!(found.id, receipt);
                 assert_eq!(
                     found.disposition,
@@ -509,7 +511,7 @@ fn an_execution_archives_its_lease_outcome_and_an_unmatched_rejection_leaves_lat
     let first = commit_everything(&mut canwu, &archive);
     settle(&mut canwu);
     let archived = production_state(&canwu);
-    let Some(ProductionArchivedRecordV1::Execution(record)) =
+    let canwu_api::ArchivedRecordV1::Found(ProductionArchivedRecordV1::Execution(record)) =
         archived_production_terminal_record(&archived, &archive, &execution_key(&execution.id))
             .expect("execution lookup")
     else {

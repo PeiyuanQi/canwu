@@ -258,6 +258,7 @@ Each boundary system registers a `BoundarySystemContract` that declares:
 
 - its name, phase, and cadence;
 - the `StateKey` values it reads and writes;
+- since 0.31.0, the record kinds whose changes it reads (`record_change_reads`) and the record kinds it creates (`creates`), both empty by default and described in the two sections below;
 - the reservation pools it offers and requests, and the allocations it reads (`reservation_reads`);
 - the random streams it owns;
 - the event types it emits (`emits`), the knowledge schemas it may publish (`knowledge_writes`), and the other plugins it may send ingress to (`plugin_ingress_targets`);
@@ -268,6 +269,44 @@ Kernel-owned keys follow the same rule. Transition directives need `StateKey::co
 Reading the [publication budget](/en/architecture/knowledge-information/#the-publication-budget) needs no declaration either. A boundary has one budget of knowledge bodies, holder entries, and payload bytes, spent by every publishing system in dispatch order (phase 4 before phase 13, then registry order within a phase). A system that publishes reads what is left with `SimulationView::knowledge_publication_budget()` before it proposes, because a proposal past the budget fails the boundary.
 
 The kernel rejects undeclared reads, writes, reservation reads, and random draws. Plugin registration, snapshot restore, and exact replay all require the same plugin name, version, and semantic hash.
+
+### Read which records changed since a boundary
+
+Since 0.31.0 a boundary system that waits on another plugin's [domain records](/en/reference/terminology/) can ask which records of a kind changed since a boundary, so it need not read them all again at every boundary. It takes two settings:
+
+- Your application sets `RunConfiguration::record_change_window` with `with_record_change_window`. The value counts boundaries, from 0 (the default, which keeps nothing) to `MAX_RECORD_CHANGE_WINDOW` (4,096), and it is fixed for the run.
+- The boundary system lists the record kinds in `BoundarySystemContract::record_change_reads`. Each listed kind also needs its state key in `reads`; without it, registration fails with `InvalidPluginRegistration`.
+
+The run then keeps, for every listed kind, the changes that its latest settled boundaries committed, for as many boundaries as the setting says. Kinds that no system lists cost nothing. Two reads on `SimulationView` answer from what the run keeps:
+
+- `domain_record_changes_of_kind(kind, since, after, limit)` returns one `DomainRecordChangePage`: every change of `kind` that a boundary after `since` committed, in boundary order and then in position order. Each entry gives the boundary, the record, the version the change made, and the change as `Created`, `Updated`, or `Retired`; a deletion also reads `Retired`. A record that two boundaries changed appears twice. `limit` is 1 to 10,000. To read on, pass the page's `next` as `after`. On the last page `next` is `None`, and the page's `through` is the `since` for your next read.
+- `domain_record_kinds_changed(since)` returns `DomainRecordKindsChanged`: the kinds with a change after `since`, in kind order. It leaves out every kind the reader could not page.
+
+These rules apply:
+
+- A boundary system reads the changes only of the kinds it lists itself, so a system that decides what to read again from `domain_record_kinds_changed` lists every kind it waits on. A plugin command or an event system may read any kind that some boundary system lists, if it declares that kind's state-key read. Any other read fails with `UndeclaredStateRead`.
+- A boundary system sees settled boundaries only. The changes of its own boundary are listed from the next boundary on.
+- A `since` older than the boundaries the run keeps fails with `RecordChangeWindowExceeded`, never with a partial page. Handle it by reading the whole kind again: a boundary system that passes the error on fails its boundary. A `since` later than the latest settled boundary fails with `ValueOutOfRange`.
+- What the run keeps is derived from the committed boundaries. A seal and an evidence release leave it in place, a fork shares it, a snapshot restore rebuilds it, and a [continuation checkpoint](/en/developer/persistence/#continuation-checkpoints) (format 5) carries it and checks it on restore.
+- `record_change_reads` is part of the plugin descriptor. A plugin build that adds or removes a kind there no longer loads saves written by the previous build (`PluginManifestMismatch`), as with any contract change.
+- Memory and continuation checkpoint size grow with the setting times the listed changes per boundary: about 280 bytes of memory and 164 bytes of checkpoint JSON per change, or about 14 MB and 8.4 MB at 1,024 boundaries with 50 such changes in each.
+- `Canwu` and `CompactedCanwu` have no read of this kind. A host reads boundary records or a plugin's view.
+
+The contract is in the [domain record change index proposal](https://github.com/PeiyuanQi/canwu/blob/main/docs/proposals/domain-record-change-index.md).
+
+### Let a record kind drop its tombstones
+
+Deleting a domain record leaves a [tombstone](/en/reference/terminology/), which stops the record's ID from being used again. A kind whose records are created and deleted all through a run therefore keeps one tombstone for every record it ever held. Since 0.31.0 a record schema can declare `identity_reuse: DomainRecordIdentityReuse::Watermarked` so that these tombstones leave the store. The default, `Refused`, behaves as before, and only `DomainRecordClass::Record` kinds can opt in.
+
+For a kind that opts in:
+
+- **IDs only go up.** The kernel compares a new ID with the greatest ID the store holds for the kind, live or deleted, in the byte order of the ID string. A create at or below that ID fails with `DomainRecordIdentityBelowWatermark`. So mint the IDs from one counter that only grows, in a form whose byte order is its numeric order, for example a fixed width with leading zeros (`format!("{n:020}")`). An ID the counter skipped is refused once a greater one exists.
+- **Tombstones leave in the commit.** When a boundary or an [owner-authorized maintenance operation](/en/architecture/model-ownership/#one-ownership-rule) commits record changes, the kernel removes every record of the kind that the commit deleted, except the kind's greatest ID. It also removes the tombstone of the earlier greatest ID once a greater ID is created. So the kind keeps at most one tombstone. A removed record reads as absent, and the boundary record still shows its `Deleted` change. Nothing new is saved, and a sealed, released, forked, restored, or replayed run sees the same store.
+- **Check before you create.** `SimulationView::domain_record_watermark(kind)` returns that greatest ID; it needs a declared read of the kind. Check an ID your application chose against it and record your own refusal, because a create at or below it fails the whole boundary, as a duplicate create does.
+- **Declare the creating system.** The boundary system that creates the kind lists the kind's state key in `BoundarySystemContract::creates`, which accepts only keys that are also in `writes`. A create from a system that does not list it fails the boundary with `UndeclaredStateWrite`. Use one creating system: a boundary commits record writes in write stages (maintenance, ordinary, transition, aggregation, perspective, deferred), and registration refuses, with `InvalidPluginRegistration`, a kind whose creating systems sit in two of those stages. Creates from two settlement phases are refused even when every system writes with `NextBoundary`. Updates, retirements, and deletions may come from a system in any stage.
+- **Your plugin's identity changes.** `identity_reuse` and `creates` are part of the plugin descriptor, and each is left out at its default. A plugin that opts a kind in should move its own semantic hash. No Canwu plugin opts in.
+
+`Canwu` and `CompactedCanwu` have no read of that greatest ID; the last item of `domain_records_of_kind` carries it. The contract is in the [deleted-record watermarks proposal](https://github.com/PeiyuanQi/canwu/blob/main/docs/proposals/deleted-record-watermarks.md).
 
 ## Continue reading
 

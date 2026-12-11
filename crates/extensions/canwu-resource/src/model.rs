@@ -53,7 +53,8 @@ pub struct ResourceLimitsV1 {
     /// certifies must leave the slots admitted leases reserve. The resource
     /// plugin skips a packet whose result does not fit, with an event, and
     /// records nothing; the same request settles when sent again once an
-    /// archive commit or a released lease has made room. At most
+    /// archive commit, a released lease, or a batch member settling has made
+    /// room. At most
     /// [`Self::MAX_ARCHIVE_CANDIDATES`]. It also fixes the number of hot
     /// terminal buckets ([`crate::resource_hot_terminal_bucket_count`]).
     /// A larger budget costs ordinary boundaries nothing; size it from the

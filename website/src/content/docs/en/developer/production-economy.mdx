@@ -129,6 +129,16 @@ A completion lease's targets say what its operation may touch, not which operati
 
   The operation the lease was issued for can still settle under its own key. Settlement checks again: another plugin's lease that appeared since admission is skipped with `failed_settlement_checks` and takes no key; a lease whose binding changed, a disposition whose escrow differs from its binding, and an adapter redemption the binding does not admit are recorded `invalid_authority` rejections, which take their key.
 
+### Several operations under one lease
+
+Since 0.31.0 a single-step lease can bind a batch of up to 6 operations of one holder (`MAX_COMPLETION_BATCH_MEMBERS`), so a holder with several operations at one instant needs one lease, not one a minute for each. Put the members in `EligibilityEnvelopeV1::operation_batch` with `bound_to_batch`; each `CompletionBatchMemberV1` names its operation key, its binding, and its own targets.
+
+- **Where it applies.** Only the single-step lease, with the resource plugin as its only participant. The four-step `Acquire` path refuses a batch. Members may be `Credit`, `ExternalOutflow`, `Loss`, `BeginTransfer`, and `CompleteTransfer`; `Consume`, `ConsumeBatch`, and `BeginExchange` are not batch members.
+- **Members settle alone.** Each member settles once, at the lease's instant, under its own key, with its own outcome and receipt. A refused member is a recorded rejection on its own, and the rest settle. Members settle in the order their operations are admitted, so send them in the order you want.
+- **Targets.** The lease must lock exactly the union of its members' targets, and each operation's targets must equal its member's. A member names an account or transfer revision as the lease found it; the engine follows the record as earlier members left it.
+- **Reserved records.** The lease reserves 2 records for its closing `Release`, plus each member's: 2 for a `Credit` or `ExternalOutflow`, 3 for a `Loss`, 5 + L for a `BeginTransfer` (L is the intermediate links you declare, at most 13), and 5 + 2k for a `CompleteTransfer` (k is the demand's reservations you declare, read with `ResourceState::demand_closure_reservations`). The total is at most 64 (`MAX_BATCH_COMPLETION_RECEIPTS`). `batch_lease_can_fit(&members)` returns the sum; set `recipe.receipts` to exactly that, and check the units with `CompletionCapacityRecipeV1::batch_lease_units()`.
+- **Release it.** An activated lease never expires. A batch with refused or unsent members keeps its locks until you send `Release`, which ends the members not yet settled and at once frees the targets that only those members name. A corrected operation needs a new lease and a new operation key.
+
 ## Protected floors
 
 An account's protected floor is the `ProtectedFloorPolicyRevision` that its `protected_floor_policy` names. A revision is immutable and is one of two kinds:
@@ -227,7 +237,7 @@ How a grant is used:
 3. **Allocate.** Allocation checks the grant before it divides scarce supply among demands. A revoked or out-of-window grant supplies nothing, and no allocation exceeds the remaining cap. Supply comes only from the listed accounts.
 4. **Debit.** The grantee debits the allocation, by consumption or by starting a transfer or exchange leg, under its own completion lease. A lease held by anyone else, including the grantor, cannot debit a granted allocation. The debit settles only in a boundary whose time equals the lease's certified time, and the grant window must contain that time.
 
-Accounting: `ResourceAccessGrantRecordV1` keeps `cap_quantity = remaining + reserved + debited`. Allocation moves quantity from remaining to reserved, and the debit moves it to debited, so each unit is charged once. A released or expired reservation returns its quantity to remaining. Expired reservations of a granted demand are released by the next allocation pass for the grantee, which the host queues with `enqueue_resource_allocation`.
+Accounting: `ResourceAccessGrantRecordV1` keeps `cap_quantity = remaining + reserved + debited`. Allocation moves quantity from remaining to reserved, and the debit moves it to debited, so each unit is charged once. A released or expired reservation returns its quantity to remaining. When a granted demand expires, at its `expires_at` instant whether or not an allocation pass runs, its active reservations are released and their quantity returns to remaining (once the archive room holds the demand's closure; until then it stays open).
 
 Transfers: a transfer started from a granted allocation records its `access_grant`, and the grantee then controls its cancellation, return, and loss. Local acceptance still belongs to the destination custodian.
 
@@ -377,6 +387,6 @@ Your plugin owns authorizing and retiring intents and any local consequences aft
 
 ## Versions and saves
 
-Pin exact versions of `canwu-api`, `canwu-resource`, `canwu-production`, and the plugin semantic hashes from one release line. Loading restores the saved Canwu snapshot and revalidates extension records against the plugins you pass. Since 0.26.0 the resource state format is 8, the hot terminal bucket format is 2, and the live bucket format is 3; a continuation checkpoint or seal taken while a completion lease is in progress loads. See [save compatibility](/en/developer/persistence/#version-and-save-compatibility).
+Pin exact versions of `canwu-api`, `canwu-resource`, `canwu-production`, and the plugin semantic hashes from one release line. Loading restores the saved Canwu snapshot and revalidates extension records against the plugins you pass. Since 0.31.0 the resource state format is 9, the hot terminal bucket format is 2, and the live bucket format is 3; a continuation checkpoint or seal taken while a completion lease is in progress loads. See [save compatibility](/en/developer/persistence/#version-and-save-compatibility).
 
 Continue with the [grain, production, and military supply case](/en/tutorials/cases/production-economy/) and the [mechanism decision](/en/proposals/production-economy-mechanism/).

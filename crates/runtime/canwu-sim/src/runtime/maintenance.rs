@@ -407,17 +407,20 @@ impl Simulation {
     pub(super) fn apply_owner_authorized_maintenance(
         &mut self,
         commit: &VerifiedOwnerAuthorizedMaintenanceCommit,
-    ) -> Result<Vec<super::DomainRecordChange>, CanwuError> {
-        let (next, changes) = self.apply_owner_authorized_commit_to_root(commit)?;
-        self.state.current.domain_records = next;
+    ) -> Result<MaintenanceRecordChanges, CanwuError> {
+        let applied = self.apply_owner_authorized_commit_to_root(commit)?;
+        self.state.current.domain_records = applied.records;
         self.invalidate_commitments(super::CommitmentDomains::DOMAIN_RECORDS);
-        Ok(changes)
+        Ok(MaintenanceRecordChanges {
+            changes: applied.changes,
+            released: applied.released,
+        })
     }
 
     fn apply_owner_authorized_commit_to_root(
         &self,
         commit: &VerifiedOwnerAuthorizedMaintenanceCommit,
-    ) -> Result<(PersistentDomainRecordStore, Vec<DomainRecordChange>), CanwuError> {
+    ) -> Result<records::AppliedRecordBundle, CanwuError> {
         apply_verified_owner_authorized_commit(
             commit,
             &self.state.current.domain_records,
@@ -434,7 +437,7 @@ pub(super) fn apply_verified_owner_authorized_commit(
     plugins: &PluginRegistry,
     now: SimTime,
     core_exists: &dyn Fn(&EntityRef) -> bool,
-) -> Result<(PersistentDomainRecordStore, Vec<DomainRecordChange>), CanwuError> {
+) -> Result<records::AppliedRecordBundle, CanwuError> {
     validate_verified_commit_authorization(commit, current, plugins)?;
     let source_domain_root = canonical_hash(
         "canwu.owner-authorized.source-domain-root.v1",
@@ -468,7 +471,15 @@ pub(super) fn apply_verified_owner_authorized_commit(
         core_exists,
         mutations,
     )
-    .map(|applied| (applied.records, applied.changes))
+}
+
+/// The record changes a maintenance commit applied, and the markers of
+/// watermarked kinds it dropped from the store, which the boundary removes
+/// from the current-version index after it indexes the changes.
+#[derive(Debug, Default)]
+pub(super) struct MaintenanceRecordChanges {
+    pub(super) changes: Vec<DomainRecordChange>,
+    pub(super) released: Vec<std::sync::Arc<super::DomainRecord>>,
 }
 
 fn validate_verified_commit_authorization(

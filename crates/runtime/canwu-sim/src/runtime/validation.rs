@@ -583,7 +583,7 @@ pub(super) fn validate_continuation_state(
     .map_err(|error| {
         invalid_snapshot_error(format!("invalid generic knowledge ledger: {error}"))
     })?;
-    validate_decision_state(snapshot)?;
+    let _ = validate_decision_state(snapshot)?;
     validate_snapshot_components_and_schema(snapshot, plugins)?;
     validate_random_stream_states(snapshot, plugins)?;
     let mut previous: Option<&ScheduleKey> = None;
@@ -687,7 +687,7 @@ pub(super) fn validate_snapshot(
         );
     }
     let max_ingress_id = validate_ingress_records(snapshot, plugins, &domain_history)?;
-    let seat_history = validate_decision_state(snapshot)?;
+    let (seat_history, decision_command_refusals) = validate_decision_state(snapshot)?;
     seat_history.check_persisted(snapshot)?;
     let boundaries_before_attempt =
         boundaries_before_attempts(snapshot.command_attempts.len(), &snapshot.boundaries)?;
@@ -774,6 +774,27 @@ pub(super) fn validate_snapshot(
                     return invalid_snapshot(
                         "rejected command attempt disagrees with deterministic ingress validation",
                     );
+                }
+                // A refused decision's command carries its decision's
+                // refusal exactly when its own ingress checks passed
+                // (G-121). The preflight sees persons created later in the
+                // run as existing, so it cannot tell that a check on such a
+                // person failed at admission; the one error that can then
+                // hide is the authority check's `InvalidAuthority`.
+                if let Some(refusal) = attempt
+                    .request_id
+                    .and_then(|request| decision_command_refusals.get(&request))
+                {
+                    let carries_refusal = error.message.starts_with(refusal_prefix(refusal));
+                    if (carries_refusal && refusal != error)
+                        || (!carries_refusal
+                            && preflight_error.is_none()
+                            && error.code != ErrorCode::InvalidAuthority)
+                    {
+                        return invalid_snapshot(
+                            "refused decision command attempt disagrees with its decision's refusal",
+                        );
+                    }
                 }
             }
         }
@@ -1590,12 +1611,26 @@ fn validate_snapshot_domain_records(
     Ok(records)
 }
 
+/// The command errors that refused decisions' nested commands carry when the
+/// commands' own ingress checks pass, by command request ID (G-121).
+type DecisionCommandRefusals = BTreeMap<canwu_core::CommandRequestId, CanwuError>;
+
+/// The prefix every refusal in [`DecisionCommandRefusals`] starts with:
+/// `decision request <id> was refused before its command: `.
+fn refusal_prefix(refusal: &CanwuError) -> &str {
+    let message = refusal.message.as_str();
+    message
+        .find(": ")
+        .map_or(message, |index| &message[..index + 2])
+}
+
 /// Rebuilds the decision state and, with it, the seat binding in force from
-/// a full snapshot's boundaries; a checkpoint snapshot without history keeps
+/// a full snapshot's boundaries, and returns the refusals of refused
+/// decisions' nested commands; a checkpoint snapshot without history keeps
 /// its authenticated state and returns an underived seat history.
 fn validate_decision_state(
     snapshot: &SimulationSnapshot,
-) -> Result<super::seat::SeatHistory, CanwuError> {
+) -> Result<(super::seat::SeatHistory, DecisionCommandRefusals), CanwuError> {
     snapshot.decisions.validate().map_err(|error| {
         invalid_snapshot_error(format!("snapshot decision state is invalid: {error}"))
     })?;
@@ -1662,7 +1697,10 @@ fn validate_decision_state(
         // decision roots and counters are authenticated by the checkpoint
         // commitment, while paged checkpoints may keep only the archive
         // directory rather than hydrating historical receipt buckets.
-        return Ok(super::seat::SeatHistory::new(snapshot, false));
+        return Ok((
+            super::seat::SeatHistory::new(snapshot, false),
+            DecisionCommandRefusals::new(),
+        ));
     }
     let expected_next_trace_id = snapshot
         .decisions
@@ -1693,6 +1731,7 @@ fn validate_decision_state(
         .filter_map(|attempt| attempt.request_id.map(|request| (request, attempt)))
         .collect();
     let mut reconstructed = DecisionState::default();
+    let mut refusals = DecisionCommandRefusals::new();
     let mut next_trace_id = 1_u64;
     let mut current_revision = 0_u64;
     let mut reconstructed_archive_commits = 0_u64;
@@ -1701,6 +1740,7 @@ fn validate_decision_state(
     let mut seat_history = super::seat::SeatHistory::new(snapshot, true);
     for (boundary_index, boundary) in snapshot.boundaries.iter().enumerate() {
         let mut maintenance_change_index = 0_usize;
+        let boundary_start_revision = current_revision;
         // As settlement does, before the boundary admits anything.
         reconstructed.begin_admission_batch();
         reconstruct_seat_rebindings(
@@ -1788,8 +1828,9 @@ fn validate_decision_state(
                 snapshot,
                 &persons,
                 request,
-                boundary.at,
+                (boundary, boundary_start_revision),
                 &command_attempts_by_request,
+                &mut refusals,
                 &mut reconstructed,
                 &mut next_trace_id,
                 &mut current_revision,
@@ -1861,7 +1902,7 @@ fn validate_decision_state(
             rejected_archive_commits,
         ));
     }
-    Ok(seat_history)
+    Ok((seat_history, refusals))
 }
 
 /// Re-decides, at the start of `boundary` and in admission order, every seat
@@ -2112,12 +2153,14 @@ fn reconstruct_decision_ingress(
     snapshot: &SimulationSnapshot,
     persons: &super::persons::PersonReplayCut,
     request: &super::DecisionIngressRequest,
-    at: super::SimTime,
+    (boundary, boundary_start_revision): (&super::BoundaryRecord, u64),
     command_attempts_by_request: &BTreeMap<canwu_core::CommandRequestId, &CommandAttemptRecord>,
+    refusals: &mut DecisionCommandRefusals,
     reconstructed: &mut DecisionState,
     next_trace_id: &mut u64,
     current_revision: &mut u64,
 ) -> Result<(), CanwuError> {
+    let at = boundary.at;
     let request_commitment = canonical_hash(DECISION_REQUEST_COMMITMENT_DOMAIN, request)?;
     let base_attempt = |outcome| DecisionAttemptRecord {
         request_id: request.request_id,
@@ -2128,11 +2171,23 @@ fn reconstruct_decision_ingress(
         outcome,
     };
     let expected_attempt = if request.expected_revision != *current_revision {
+        let cause = (boundary_start_revision..*current_revision)
+            .contains(&request.expected_revision)
+            .then(|| {
+                usize::try_from(request.expected_revision - boundary_start_revision)
+                    .ok()
+                    .and_then(|index| boundary.admitted_attempts.get(index))
+                    .map(|attempt| attempt.get())
+            })
+            .flatten();
         base_attempt(DecisionAttemptOutcome::Rejected {
             code: DecisionAttemptErrorCode::SimulationRevisionConflict,
-            message: format!(
-                "decision request {} expected revision {}, current revision is {}",
-                request.request_id, request.expected_revision, current_revision
+            message: super::decision::decision_revision_message(
+                request.request_id,
+                request.expected_revision,
+                *current_revision,
+                boundary_start_revision,
+                cause,
             ),
         })
     } else if let Some(message) = snapshot_decision_entity_error(
@@ -2254,10 +2309,33 @@ fn reconstruct_decision_ingress(
             }
         }
     };
-    if matches!(
-        expected_attempt.outcome,
-        DecisionAttemptOutcome::Rejected { .. }
-    ) {
+    if let DecisionAttemptOutcome::Rejected { code, message } = &expected_attempt.outcome {
+        // A refused decision with a nested command takes one revision: its
+        // command is recorded as a rejected attempt. The engine omits it only
+        // for a nested request ID already used (`CommandRequestConflict`),
+        // which validation never derives, so it is required (G-121).
+        if let Some(command) = &request.command
+            && *code != DecisionAttemptErrorCode::CommandRequestConflict
+        {
+            let attempt_matches = command_attempts_by_request
+                .get(&command.request_id)
+                .is_some_and(|attempt| {
+                    refused_decision_command_attempt(attempt, command, at)
+                        && attempt.revision_before == *current_revision
+                });
+            if !attempt_matches {
+                return invalid_snapshot(
+                    "refused decision command lacks its rejected command attempt",
+                );
+            }
+            refusals.insert(
+                command.request_id,
+                super::decision::decision_command_refusal(request.request_id, *code, message),
+            );
+            *current_revision = current_revision.checked_add(1).ok_or_else(|| {
+                invalid_snapshot_error("authoritative revision range is exhausted")
+            })?;
+        }
         reconstructed
             .append_attempt(expected_attempt)
             .map_err(|error| {
@@ -2267,6 +2345,20 @@ fn reconstruct_decision_ingress(
             })?;
     }
     Ok(())
+}
+
+/// Whether `attempt` is the rejected attempt a refused decision records for
+/// its nested `command` at `at` (G-121).
+fn refused_decision_command_attempt(
+    attempt: &CommandAttemptRecord,
+    command: &super::CommandRequest,
+    at: super::SimTime,
+) -> bool {
+    attempt.at == at
+        && matches!(attempt.outcome, CommandAttemptOutcome::Rejected { .. })
+        && attempt.envelope == command.envelope
+        && attempt.expected_revision == Some(command.expected_revision)
+        && attempt.ingress == CommandIngress::LiveRequest
 }
 
 fn snapshot_decision_entity_error(
@@ -2789,44 +2881,66 @@ fn validate_ingress_records(
                 }
             } else {
                 match &record.payload {
-                    IngressPayload::Decision { request } => {
-                        if let Some(request) = &request.command {
-                            let decision_request_id = match &record.payload {
-                                IngressPayload::Decision { request } => request.request_id,
-                                _ => unreachable!(),
-                            };
-                            let accepted_command = decision_attempts_by_request
-                                .get(&decision_request_id)
-                                .is_some_and(|attempt| {
-                                    matches!(
-                                        attempt.outcome,
-                                        DecisionAttemptOutcome::Accepted {
-                                            command_request_id: Some(command_request_id),
+                    IngressPayload::Decision { request: decision } => {
+                        if let Some(request) = &decision.command {
+                            // The command journal, which a decision archive
+                            // never touches, says whether the decision's
+                            // nested command was recorded here: accepted
+                            // decisions and refused ones (G-121) both record
+                            // it. The decision's attempt, when resident, is
+                            // only a cross-check (R10).
+                            let resident = decision_attempts_by_request
+                                .get(&decision.request_id)
+                                .map(|attempt| &attempt.outcome);
+                            let recorded =
+                                attempts_by_request
+                                    .get(&request.request_id)
+                                    .filter(|attempt| {
+                                        attempt.at == boundary.at
+                                            && attempt.envelope == request.envelope
+                                            && attempt.expected_revision
+                                                == Some(request.expected_revision)
+                                            && attempt.ingress == CommandIngress::LiveRequest
+                                    });
+                            match (recorded, resident) {
+                                (Some(attempt), resident) => {
+                                    let consistent = match resident {
+                                        None => true,
+                                        Some(DecisionAttemptOutcome::Accepted {
+                                            command_request_id,
                                             ..
-                                        } if command_request_id == request.request_id
-                                    )
-                                });
-                            if !accepted_command {
-                                continue;
-                            }
-                            let Some(attempt) = attempts_by_request.get(&request.request_id) else {
-                                return invalid_snapshot(
-                                    "admitted decision command is missing its deterministic attempt outcome",
-                                );
-                            };
-                            if attempt.at != boundary.at
-                                || attempt.envelope != request.envelope
-                                || attempt.expected_revision != Some(request.expected_revision)
-                                || attempt.ingress != CommandIngress::LiveRequest
-                            {
-                                return invalid_snapshot(
-                                    "decision command, attempt outcome, and boundary admission disagree",
-                                );
-                            }
-                            expected_attempts.push(attempt.id);
-                            if let CommandAttemptOutcome::Accepted { command_id } = attempt.outcome
-                            {
-                                expected_commands.push(command_id);
+                                        }) => *command_request_id == Some(request.request_id),
+                                        Some(DecisionAttemptOutcome::Rejected { .. }) => {
+                                            matches!(
+                                                attempt.outcome,
+                                                CommandAttemptOutcome::Rejected { .. }
+                                            )
+                                        }
+                                    };
+                                    if !consistent {
+                                        return invalid_snapshot(
+                                            "decision command, attempt outcome, and boundary admission disagree",
+                                        );
+                                    }
+                                    expected_attempts.push(attempt.id);
+                                    if let CommandAttemptOutcome::Accepted { command_id } =
+                                        attempt.outcome
+                                    {
+                                        expected_commands.push(command_id);
+                                    }
+                                }
+                                (None, Some(DecisionAttemptOutcome::Accepted { .. })) => {
+                                    return invalid_snapshot(
+                                        "admitted decision command is missing its deterministic attempt outcome",
+                                    );
+                                }
+                                // Refused with the nested request ID already
+                                // used, or the decision's attempt archived:
+                                // the decision chronology, which rebuilds
+                                // every attempt archived or not, requires the
+                                // command attempt of every decision it
+                                // derives as accepted or as refused.
+                                (None, Some(DecisionAttemptOutcome::Rejected { .. }) | None) => {}
                             }
                         }
                     }
@@ -3238,14 +3352,24 @@ fn validate_boundary_records(
     // The generic ledger rebuilt from boundary evidence, boundary by
     // boundary, with each schema's retention applied as settlement applied
     // it. Relations resolve against it, and at the end it must equal the
-    // persisted ledger.
-    let mut knowledge_ledger = HolderLedgers::new();
+    // persisted ledger. The runtime keeps it, so it starts without an
+    // arrival index: the first arrivals read builds one from the entries
+    // then held, rather than this replay filing every entry ever written.
+    let mut knowledge_ledger = HolderLedgers::new_unindexed();
     let mut next_knowledge_id = 1_u64;
     let mut domain_record_values = final_domain_records.clone();
     for boundary in snapshot.boundaries.iter().rev() {
         for change in boundary.record_changes.iter().rev() {
             let reference = &change.current.reference;
-            if domain_record_values.get(reference) != Some(change.current.as_ref()) {
+            let held = domain_record_values.get(reference);
+            // A watermarked kind's marker can leave the store at its own
+            // commit or a later one without a change of its own. The
+            // forward replay below applies the same bundles and must reach
+            // the persisted records, which proves every drop.
+            let dropped_marker = held.is_none()
+                && change.current.is_deleted()
+                && records::kind_is_watermarked(&plugins.record_schemas, &reference.kind);
+            if held != Some(change.current.as_ref()) && !dropped_marker {
                 return invalid_snapshot(
                     "boundary domain-record history does not match its persisted successor",
                 );
@@ -3259,6 +3383,17 @@ fn validate_boundary_records(
     }
     let empty_initial_records = BTreeMap::new();
     let expected_initial_records = initial_domain_records.unwrap_or(&empty_initial_records);
+    // An initial-scenario marker of a watermarked kind leaves when a later
+    // create passes it, with no change of its own; the forward replay
+    // proves the drop as above.
+    for record in expected_initial_records.values() {
+        if record.is_deleted()
+            && records::kind_is_watermarked(&plugins.record_schemas, &record.reference.kind)
+            && !domain_record_values.contains_key(&record.reference)
+        {
+            domain_record_values.insert(record.reference.clone(), record.clone());
+        }
+    }
     if &domain_record_values != expected_initial_records {
         return invalid_snapshot(
             "boundary domain-record history does not match the manifest-bound initial scenario",
@@ -4024,6 +4159,11 @@ fn validate_boundary_record_changes(
                     .record_schemas
                     .get(&reference.kind)
                     .is_none_or(|(owner, _)| owner != &change.plugin)
+                // A watermarked kind's create comes only from a system that
+                // declares it, as live settlement requires (G-137).
+                || (change.operation == records::DomainRecordOperation::Created
+                    && records::kind_is_watermarked(&plugins.record_schemas, &reference.kind)
+                    && !contract.creates.contains(&state))
             {
                 return invalid_snapshot(
                     "boundary domain-record change is unauthorized, duplicated, or noncanonical",
@@ -4151,7 +4291,11 @@ fn expected_owner_authorized_record_changes(
         )?;
         match terminal.disposition {
             super::MaintenanceDisposition::Applied => {
-                let (next, changes) = maintenance::apply_verified_owner_authorized_commit(
+                let records::AppliedRecordBundle {
+                    records: next,
+                    changes,
+                    ..
+                } = maintenance::apply_verified_owner_authorized_commit(
                     commit,
                     current,
                     plugins,

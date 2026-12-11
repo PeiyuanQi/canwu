@@ -428,6 +428,7 @@ pub fn synthetic_rulebook_v1() -> CombatRulebookV1 {
                 threshold_bp: 5_000,
                 mode: InterceptMode::Threshold,
             },
+            wave_awaits_host: false,
         },
         limits: CombatLimitsV1 {
             forces: 4_096,

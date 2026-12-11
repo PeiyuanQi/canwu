@@ -46,7 +46,7 @@ resource simulation:
 
 ```toml
 [dependencies]
-canwu-resource = { version = "=0.30.0", optional = true }
+canwu-resource = { version = "=0.31.0", optional = true }
 
 [features]
 resource = ["dep:canwu-resource"]
@@ -432,8 +432,20 @@ application cannot know when it queues a packet, so
 An expiry another plugin schedules that names another boundary than the one
 settling it is skipped with `failed_settlement_checks` and expires nothing.
 
-An acquisition persisted in `ResourceState` reserves
-`MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE` terminal slots. Admission includes all
+An acquisition persisted in `ResourceState` reserves terminal slots: a lease
+of one operation reserves `MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE` (16); a batch
+lease (`EligibilityEnvelopeV1::operation_batch`) reserves its members' terminal
+records (each member's by kind, plus its declared closure reservations and
+intermediate links) plus 2 for a closing `Release`, at most
+`MAX_BATCH_COMPLETION_RECEIPTS` (64), as `batch_lease_can_fit` computes.
+That is what a batch lease reserves when it is taken. As its members settle,
+it reserves only what is left to write: the full share of each member still
+to be redeemed, the share of a member whose cart is on the road less the
+start's outcome, nothing for a member that settled or was released, and the
+2 for the `Release` until the lease ends. So a day's lease whose credits and
+starts settled holds only its carts' remaining records while they travel,
+and the rest of the room is free for other work and the demand expiry sweep.
+Admission includes all
 active reservations in archive backpressure, while grant/prepare/activate and
 already-certified debit or terminal settlement consume those reserved slots.
 Consequently a full hot archive skips the next lifecycle before player cost
@@ -960,6 +972,14 @@ the run. The reasons (`ResourceIngressSkipReasonV1`):
   `MAINTENANCE_STATE_BYTE_RESERVE` (64 KiB, or a quarter of a smaller cap)
   for the root's maintenance writes.
 
+Demands the expiry sweep leaves open past their instant for want of room are
+not packets and never appear in a skip event. Each boundary that leaves them
+due emits one `RESOURCE_DEMAND_EXPIRY_DEFERRED_EVENT`
+(`canwu.resource.demand_expiry_deferred.v1`) with its time, the number still
+due, the shortage, and the sweep budget, naming no packet;
+`ResourceDemandExpiryDeferredV1::from_event` reads it back. Nothing is to be
+sent again: the boundary of the write that frees room expires them.
+
 Work another plugin scheduled is never handed to the host application. A
 production output batch, or a completion step a plugin scheduled that can
 settle later as the same step (`Prepare`, `Abort`, `Release`, and the
@@ -1323,11 +1343,14 @@ records `access_grant`, and its grantee (not the source custodian) controls its
 cancellation, return, and loss; local acceptance still belongs to the
 destination custodian.
 
-Demand expiry stays lazy, as for every demand: reservations of a granted
-demand past its `expires_at` (and so past the grant window) are released, and
-returned to the cap, by the next allocation pass for the grantee, which the host
-runs with `enqueue_resource_allocation`. Revocation cannot withdraw unused cap
-after the first reservation, so size the cap and window to the delegation.
+A granted demand expires at its `expires_at` instant (and so at the end of the
+grant window) whether or not an allocation pass runs: the lifecycle sweeps it in
+the boundary at that instant, releasing its reservations and returning them to
+the cap, once the archive room holds its closure; until then it stays open and
+the boundary of the resource write that frees room expires it. An allocation
+pass still expires the demands it finds past their instant. Revocation cannot
+withdraw unused cap after the first reservation, so size the cap and window to
+the delegation.
 Validation also requires every grant's debited quantity to cover the hot
 transfers and consumptions debited under it, and a grant-backed transfer to
 name exactly the grant its (hot) demand drew on.

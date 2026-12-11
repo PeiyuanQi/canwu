@@ -16,6 +16,7 @@ use crate::ids::{
     force_reference, registry_reference, rulebook_reference, siege_reference,
 };
 use crate::plugin::{CombatRegistryV1, MILITARY_APPLY_INGRESS, MILITARY_STEP_INGRESS};
+use crate::resolver::{INTERCEPT_SUM_START_BP, MAX_INTERCEPT_SUM_BP};
 use crate::rulebook::{
     CombatRulebookV1, EngagementKind, MAX_COMPONENT_MEN, MAX_INPUT_BP, MAX_VALUE, bounded,
 };
@@ -195,6 +196,25 @@ pub struct OrderCrossingV1 {
     pub inputs: [ConditionInputV1; 2],
     pub environment: EnvironmentInputV1,
     pub interceptor: Option<InterceptorInputV1>,
+    /// The crossing's own wave capacity in men (since 0.31.0), read in place
+    /// of the rulebook's `crossing.wave_men`; `None` (or the field left out)
+    /// reads the rulebook's. Zero is accepted and sends no wave: each slot
+    /// passes as on a closed river.
+    ///
+    /// The capacity is a fact of the world the host computes (the crosser's
+    /// hulls' lift less any cut the far bank makes), so only a trusted issuer
+    /// may set it: an order from any other issuer that carries it is a
+    /// recorded `InvalidAuthority` rejection.
+    ///
+    /// The engine keeps no memory per ferry. A crossing an actor orders,
+    /// including one ordered after a `CancelCrossing`, reads the rulebook's
+    /// figure and starts its running sum at 5,000. A host that keeps a cut or
+    /// a running sum at a ferry has a duty on every new crossing there:
+    /// revise its `wave_men` (and its `intercept_sum_bp`) before its first
+    /// wave, or order it itself, or turn on the rulebook's
+    /// `crossing.wave_awaits_host`, under which the crossing sends no wave
+    /// until the host sets its capacity.
+    pub wave_men: Option<u64>,
 }
 
 /// Every command of the engagement engine (action `military_command_v1`).
@@ -321,6 +341,27 @@ pub enum MilitaryCommandV1 {
         /// crossing force, within the side limit. A fight in progress keeps
         /// its sides.
         defenders: Option<Vec<ForceId>>,
+        /// Sets the crossing's wave capacity (since 0.31.0); the next wave
+        /// carries it. Only a trusted issuer (the host, which computes the
+        /// crosser's lift less any cut) may set it: a revision from any other
+        /// issuer that carries it is a recorded `InvalidAuthority` rejection,
+        /// and the capacity the host set stands. Zero sends no wave until a
+        /// later revision raises it. To return to the rulebook's figure, set
+        /// that figure (one rulebook per run). A cut holds on this crossing
+        /// only: see [`OrderCrossingV1::wave_men`] for the host's duty on a
+        /// new crossing at the same ferry.
+        wave_men: Option<u64>,
+        /// Sets the crossing's running interception sum (since 0.31.0), so a
+        /// host can carry a sum across a cancel and re-order at the same
+        /// ferry. Only a trusted issuer may set it: a revision from any other
+        /// issuer that carries it is a recorded `InvalidAuthority`
+        /// rejection. A value below `INTERCEPT_SUM_START_BP` (5,000 itself is
+        /// accepted) or above `MAX_INTERCEPT_SUM_BP` is refused at admission
+        /// (`ValueOutOfRange`). Only the sum modulo 10^4 decides which wave is
+        /// caught, so a host that keeps its sum modulo 10^4 sends a phase
+        /// below 5,000 as phase + 10,000. Outside `RunningSum` the value is
+        /// kept but not read.
+        intercept_sum_bp: Option<u64>,
     },
     CancelCrossing {
         crossing: CrossingId,
@@ -623,15 +664,35 @@ fn range_checks(command: &MilitaryCommandV1) -> Result<(), CanwuError> {
         }
         MilitaryCommandV1::OrderCrossing(order) => {
             inputs(&order.inputs, &order.environment)?;
+            if let Some(men) = order.wave_men {
+                bounded(men, MAX_COMPONENT_MEN, "wave_men")?;
+            }
             order
                 .interceptor
                 .as_ref()
                 .map_or(Ok(()), InterceptorInputV1::check_ranges)
         }
         MilitaryCommandV1::ReviseCrossing {
-            interceptor: Some(InterceptorRevisionV1::Set(input)),
+            interceptor,
+            wave_men,
+            intercept_sum_bp,
             ..
-        } => input.check_ranges(),
+        } => {
+            if let Some(men) = wave_men {
+                bounded(*men, MAX_COMPONENT_MEN, "wave_men")?;
+            }
+            if intercept_sum_bp
+                .is_some_and(|sum| !(INTERCEPT_SUM_START_BP..=MAX_INTERCEPT_SUM_BP).contains(&sum))
+            {
+                return Err(over(format!(
+                    "intercept_sum_bp is outside {INTERCEPT_SUM_START_BP}..={MAX_INTERCEPT_SUM_BP}"
+                )));
+            }
+            match interceptor {
+                Some(InterceptorRevisionV1::Set(input)) => input.check_ranges(),
+                _ => Ok(()),
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -1103,6 +1164,8 @@ pub(crate) fn apply(
             interceptor,
             night,
             defenders,
+            wave_men,
+            intercept_sum_bp,
         } => {
             let rulebook = require_rulebook(run)?;
             let mut state = open_crossing(run, crossing)?;
@@ -1162,6 +1225,23 @@ pub(crate) fn apply(
                     return Err(authority("the issuer does not control the crossing force"));
                 }
                 state.night = *night;
+            }
+            if let Some(men) = wave_men {
+                // The lift is the host's fact of the world: no actor sets it.
+                if !trusted(&rulebook, issuer) {
+                    return Err(authority(
+                        "only a trusted issuer sets a crossing's wave_men",
+                    ));
+                }
+                state.wave_men = Some(*men);
+            }
+            if let Some(sum) = intercept_sum_bp {
+                if !trusted(&rulebook, issuer) {
+                    return Err(authority(
+                        "only a trusted issuer sets a crossing's intercept_sum_bp",
+                    ));
+                }
+                state.intercept_sum_bp = *sum;
             }
             state.host_revision += 1;
             run.put(&crossing_reference(crossing), &state)
@@ -2353,6 +2433,11 @@ fn order_crossing(
     if !controls(&rulebook, issuer, &force) {
         return Err(authority("the issuer does not control the crossing force"));
     }
+    if order.wave_men.is_some() && !trusted(&rulebook, issuer) {
+        return Err(authority(
+            "only a trusted issuer sets a crossing's wave_men",
+        ));
+    }
     check_defenders(run, &rulebook, &order.force, &order.to, &order.defenders)?;
     if let Some(interceptor) = &order.interceptor {
         if interceptor.force == order.force {
@@ -2377,6 +2462,8 @@ fn order_crossing(
         ],
         environment: Some((order.environment.clone(), at)),
         interceptor: order.interceptor.clone(),
+        wave_men: order.wave_men,
+        intercept_sum_bp: INTERCEPT_SUM_START_BP,
         waves_sent: 0,
         landed: 0,
         bridgehead_secure: false,

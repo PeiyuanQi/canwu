@@ -32,7 +32,7 @@ use super::{HolderPublication, KnowledgeSupersession};
 use canwu_core::collections::PersistentOrdMap;
 use canwu_knowledge::{
     HolderEntry, KnowledgeBodyDigest, KnowledgeRecordBody, KnowledgeRetention,
-    StagedKnowledgeEntries,
+    StagedKnowledgeArrivals, StagedKnowledgeEntries,
 };
 use std::sync::Arc;
 
@@ -128,7 +128,14 @@ impl Simulation {
         let seat_rebindings = self.apply_seat_rebindings(&admitted_ingress)?;
         let mut maintenance_changes = Vec::new();
         let mut maintenance_record_changes = Vec::new();
+        let mut maintenance_released_markers = Vec::new();
         let mut calendar_marks = Vec::new();
+        // Where this boundary's admission starts: a decision whose revision
+        // its earlier steps took or did not reach names the cause.
+        let admission_start = super::decision::AdmissionStart {
+            revision: self.revision(),
+            first_attempt: self.state.counters.next_command_attempt_id,
+        };
         for ingress_id in &admitted_ingress {
             let record = self
                 .state
@@ -172,12 +179,13 @@ impl Simulation {
                     ));
                 }
                 IngressPayload::Decision { request } => {
-                    self.apply_decision_request(*request)?;
+                    self.apply_decision_request(*request, admission_start)?;
                 }
                 IngressPayload::Maintenance { request } => {
                     let (change, record_changes) = self.apply_maintenance_request(*request)?;
                     maintenance_changes.push(change);
-                    maintenance_record_changes.extend(record_changes);
+                    maintenance_record_changes.extend(record_changes.changes);
+                    maintenance_released_markers.extend(record_changes.released);
                 }
             }
         }
@@ -312,6 +320,10 @@ impl Simulation {
             &admitted_ingress,
         )?;
 
+        // This copy shares its knowledge `Arc` with the live state, so an
+        // arrival index a reader builds through it during phases 1 to 7 is
+        // built in the live ledgers too, and commit and later boundaries
+        // reuse it: the index is built at most once. Keep the share.
         let boundary_snapshot = self.state.current.clone();
         let boundary_time = self.state.scheduler.now;
         let systems = self.plugins.boundary_systems.clone();
@@ -340,6 +352,7 @@ impl Simulation {
         let mut prepared_ordinary_records = None;
         let mut prepared_transition_records = None;
         let mut visible_knowledge_overlay = StagedKnowledgeEntries::new();
+        let mut visible_knowledge_arrivals = StagedKnowledgeArrivals::new();
         let mut pending_knowledge_changes = Vec::new();
         let mut pending_knowledge_digests = Vec::new();
         let mut knowledge_correlations = BTreeSet::new();
@@ -396,6 +409,7 @@ impl Simulation {
                 .push(records::RecordChangeEncodings::of(&change)?);
             evidence.record_changes.push(change);
         }
+        release_domain_record_markers(&mut self.state, &maintenance_released_markers);
         for phase in BoundaryPhase::ALL {
             // Profiled time between and around the systems of a phase is
             // staging; each system's dispatch, commits, and knowledge work
@@ -489,6 +503,8 @@ impl Simulation {
                     },
                     state_owners: &state_owners,
                     record_schemas: &record_schemas,
+                    record_change_kinds: &self.plugins.record_change_kinds,
+                    allowed_change_reads: Some(&registered.contract.record_change_reads),
                     reader: Some(&reader),
                     allowed_reads: Some(&registered.contract.reads),
                     allowed_ingress: Some(&admitted_ingress_index),
@@ -502,6 +518,7 @@ impl Simulation {
                     boundary_id: Some(boundary_id),
                     proposal_evidence: Some(&proposal_evidence),
                     knowledge_overlay: Some(&visible_knowledge_overlay),
+                    knowledge_arrivals_overlay: Some(&visible_knowledge_arrivals),
                     knowledge_schemas: &self.plugins.knowledge_schemas,
                     knowledge_budget: knowledge_budget.remaining_for(&registered.plugin),
                     allocations: Some(&allocations),
@@ -691,6 +708,7 @@ impl Simulation {
                         knowledge_directives,
                         &mut KnowledgeStage {
                             visible: &mut visible_knowledge_overlay,
+                            visible_arrivals: &mut visible_knowledge_arrivals,
                             pending: &mut pending_knowledge_changes,
                             digests: &mut pending_knowledge_digests,
                             correlations: &mut knowledge_correlations,
@@ -805,6 +823,7 @@ impl Simulation {
                             knowledge_directives,
                             &mut KnowledgeStage {
                                 visible: &mut visible_knowledge_overlay,
+                                visible_arrivals: &mut visible_knowledge_arrivals,
                                 pending: &mut pending_knowledge_changes,
                                 digests: &mut pending_knowledge_digests,
                                 correlations: &mut knowledge_correlations,
@@ -923,12 +942,9 @@ impl Simulation {
             .evidence
             .boundary_head_hash()
             .map_or_else(|| GENESIS_BOUNDARY_HASH.to_owned(), str::to_owned);
-        let previous_maintenance_root = self
-            .state
-            .evidence
-            .boundaries
-            .last()
-            .and_then(|boundary| boundary.maintenance_terminal_root.as_deref());
+        // Chains from the last boundary, retained or archived: a seal or a
+        // release drops the retained boundaries but not their root.
+        let previous_maintenance_root = self.state.evidence.maintenance_head_root();
         let maintenance_terminal_root =
             if previous_maintenance_root.is_some() || !maintenance_changes.is_empty() {
                 Some(canonical_hash(
@@ -998,6 +1014,13 @@ impl Simulation {
         self.boundary_profiler
             .enter(super::BoundaryEnginePhase::Journal);
         let boundary_hash = record.hash.clone();
+        let record_change_window = self.state.metadata.run_configuration.record_change_window();
+        self.state.scheduler.record_changes.record_boundary(
+            record.id,
+            &record.record_changes,
+            record_change_window,
+            &self.plugins.record_change_kinds,
+        );
         self.state.evidence.boundaries.push(record);
         super::boundary_window::record_settled_boundary(
             &mut self.state.scheduler,
@@ -1217,6 +1240,7 @@ impl Simulation {
                     (index, first_index + offset),
                 );
             }
+            release_domain_record_markers(&mut self.state, &applied.released);
             self.invalidate_commitments(CommitmentDomains::DOMAIN_RECORDS);
             self.state.current.domain_records = applied.records;
             record_changes.extend(applied.changes);
@@ -1865,6 +1889,11 @@ impl Simulation {
                             contradicts,
                         };
                         if visibility == StateVisibility::SameBoundary {
+                            stage.visible_arrivals.add(
+                                &holder,
+                                &records[first + draft_index],
+                                &entry,
+                            );
                             stage.visible.entry(holder.clone()).or_default().insert(
                                 *id,
                                 (Arc::clone(&records[first + draft_index]), entry.clone()),
@@ -2135,6 +2164,44 @@ fn index_current_domain_record_version(
     );
 }
 
+/// Removes the markers a commit dropped from the store (a watermarked kind's
+/// deleted records, `DomainRecordIdentityReuse::Watermarked`) from the
+/// current-version index, after the commit's changes are indexed. As when a
+/// change replaces a version, a dropped version whose establishing boundary
+/// is sealed is pinned first, so it resolves as it does in an unsealed run
+/// until the next seal or release rebuilds the closure.
+pub(super) fn release_domain_record_markers(
+    state: &mut RuntimeState,
+    released: &[Arc<records::DomainRecord>],
+) {
+    for record in released {
+        let Some(current) = state
+            .metadata
+            .current_domain_record_versions
+            .get(&record.reference)
+            .cloned()
+        else {
+            continue;
+        };
+        if current.version.version == record.version
+            && let super::DomainRecordVersionSource::BoundaryChange {
+                boundary: sealed, ..
+            } = current.version.established_by
+            && sealed.get() <= state.evidence.archived.boundary_count
+        {
+            state
+                .evidence
+                .pinned
+                .record_versions
+                .insert(current.version.clone(), Arc::clone(record));
+        }
+        state
+            .metadata
+            .current_domain_record_versions
+            .remove(&record.reference);
+    }
+}
+
 struct PendingReservationOffer {
     plugin: String,
     system: String,
@@ -2166,6 +2233,8 @@ struct StagedBoundaryDirective {
 /// The boundary-wide state the knowledge stage of each phase extends.
 struct KnowledgeStage<'a> {
     visible: &'a mut StagedKnowledgeEntries,
+    /// The entries of `visible`, filed for an arrivals read.
+    visible_arrivals: &'a mut StagedKnowledgeArrivals,
     pending: &'a mut Vec<BoundaryKnowledgeChange>,
     /// Aligned with `pending`: each change's body digests.
     digests: &'a mut Vec<Vec<KnowledgeBodyDigest>>,
@@ -2538,6 +2607,21 @@ fn validate_boundary_proposal(
                         format!(
                             "boundary system {plugin}.{} produced an undeclared record mutation",
                             contract.name
+                        ),
+                    ));
+                }
+                // A watermarked kind's creates come only from the systems
+                // that declare them, so registration can keep them in one
+                // write stage (G-137).
+                if matches!(mutation, records::DomainRecordMutation::Create { .. })
+                    && !contract.creates.contains(&state_key)
+                    && records::kind_is_watermarked(&plugins.record_schemas, &target.kind)
+                {
+                    return Err(CanwuError::new(
+                        ErrorCode::UndeclaredStateWrite,
+                        format!(
+                            "boundary system {plugin}.{} created a watermarked {} record without declaring its creates",
+                            contract.name, target.kind
                         ),
                     ));
                 }

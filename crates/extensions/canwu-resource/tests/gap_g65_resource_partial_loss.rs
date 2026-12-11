@@ -1404,13 +1404,16 @@ fn a_demand_that_ends_while_its_transfer_is_in_flight_keeps_its_status_and_count
         let leg = run.start(&name, request, at);
 
         // The demand ends while the transfer is in flight: its requester
-        // cancels it, or a pass at its expiry expires it.
+        // cancels it before its instant, or it expires at its instant. Since
+        // 0.31.0 the demand expires there without a pass, in the boundary of
+        // the wake the plugin schedules at that instant, before any operation
+        // of that boundary (G-122).
         let at = minute(2);
         if ending == DemandStatus::Cancelled {
             let revision = state(&run.canwu).demands[&leg.demand].revision;
             run.applied(
                 SOURCE,
-                at,
+                minute(1),
                 ResourceOperationRequestV1::CancelDemand(ResourceCancelDemandRequestV1 {
                     operation_key: key(&format!("fixture:cancel:{name}")),
                     demand: leg.demand.clone(),
@@ -1418,7 +1421,7 @@ fn a_demand_that_ends_while_its_transfer_is_in_flight_keeps_its_status_and_count
                 }),
             );
         } else {
-            run.allocate(&format!("{name}:expiry"), at);
+            settle(&mut run.canwu, at);
         }
         assert_eq!(state(&run.canwu).demands[&leg.demand].status, ending);
         // An archive commit leaves the ended demand and its leg in the root

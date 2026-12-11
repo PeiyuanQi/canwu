@@ -257,6 +257,14 @@ fn a_derived_field_out_of_step_is_refused() {
         region.payload["adoption_counts"][RULE]["live"] = serde_json::json!(live + 1);
     });
     assert!(message.contains("derive"), "{message}");
+
+    // A root that counts one scope binding more than the state has ledgers,
+    // which would cap runtime installs short of the scope limit.
+    let message = refusal(|records| {
+        let ledgers = of_kind(records, "ledger").len();
+        record(records, "root", "primary").payload["scope_count"] = serde_json::json!(ledgers + 1);
+    });
+    assert!(message.contains("root scope count"), "{message}");
 }
 
 #[test]

@@ -581,6 +581,32 @@ pub fn intercept_bp(
     i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
 }
 
+/// The first value of a crossing's running interception sum
+/// ([`crate::CrossingStateV1::intercept_sum_bp`]): half a step, so the count
+/// of intercepted waves rounds to the nearest.
+pub const INTERCEPT_SUM_START_BP: u64 = 5_000;
+
+/// The highest running interception sum a host may set
+/// (`ReviseCrossing { intercept_sum_bp }`): the start plus 10^4 for each of
+/// the most waves a crossing can send (`u32::MAX`), about 4.3 × 10^13, which
+/// is also the most a crossing reaches on its own. Waves sent after a host
+/// value add at most as much again, so a crossing record holds at most twice
+/// this (which record validation allows), far below `u64::MAX`: the sum's
+/// addition cannot saturate.
+pub const MAX_INTERCEPT_SUM_BP: u64 = INTERCEPT_SUM_START_BP + 10_000 * 4_294_967_295;
+
+/// One judged wave under [`crate::InterceptMode::RunningSum`]: adds `score`,
+/// clamped to `0..=10_000`, to `sum_bp`, and returns the new sum and whether
+/// the wave is intercepted, which is when the sum passes a multiple of 10^4
+/// (`(sum + score) / 10^4 > sum / 10^4`). It draws nothing, so a wave at
+/// 10,000 is always intercepted and a wave at 0 or below never is.
+#[must_use]
+pub fn intercept_running_sum(sum_bp: u64, score: i64) -> (u64, bool) {
+    let added = u64::try_from(score.clamp(0, 10_000)).unwrap_or(0);
+    let next = sum_bp.saturating_add(added);
+    (next, next / 10_000 > sum_bp / 10_000)
+}
+
 /// One side as the forecast reads it.
 #[derive(Clone, Debug)]
 pub struct ForecastSideV1<'a> {

@@ -603,6 +603,15 @@ a boundary opened (its admission batch) is persisted decision state, committed
 in the decision root and reconstructed from admitted ingress on load, so every
 run answers alike.
 
+Since 0.31.0 a host on `canwu-api` archives closed tickets, attempts, and
+traces itself. `prepare_decision_archive`, `commit_decision_archive`, and
+`load_decision_history` are on `Canwu` and `CompactedCanwu`. The commit is
+canonical maintenance ingress: the next boundary applies it or records it
+`RejectedStale`, and one archive commit applies per boundary.
+`load_decision_history` returns hot records too, so one call serves before
+and after an archive. See the
+[decision archive API proposal](proposals/decision-archive-api.md).
+
 Decision state is authoritative persisted state. Snapshots retain controller
 bindings, tickets, deadlines, versions, admission attempts, traces, and the
 latest boundary's admission batch; loading
@@ -648,20 +657,37 @@ records) and copies no journal; the first append on either side while both
 still hold the shared journals copies them instead, so a save fork that is
 still alive at the original's next boundary moves that copy (about 53 ms at
 65,536 records) onto the original's boundary, where the fork paid it before,
-and a sealed run's tail keeps it small. Four rules keep that safe. A save-only fork never loads from the provider (`checkpoint_journal_json`,
+and a sealed run's tail keeps it small. Four rules keep that safe. A save-only
+fork never loads from the provider (`checkpoint_journal_json`,
 `continuation_checkpoint`, and `seal_evidence` read only the run's own state
 and evidence; a fork that is also advanced, restored, or validated loads at
 the same time as the original). A provider gives every run one answer per
-`(namespace, object_id)`, whatever the order or concurrency of the calls,
-and blocks while it is busy rather than returning `None` or an error, which
-a boundary would take for a missing object. The host keeps what a live fork
+`(namespace, object_id)`, whatever the order or concurrency of the calls, and
+blocks while it is busy rather than returning `None` or an error, which a
+boundary would take for a missing object. The host keeps what a live fork
 reads: deleting the lookup pages an archive commit superseded gives up every
 earlier point of the run that reads them, a fork whose head precedes the
 commit included, and the same holds for any package archive object a fork's
-state still names. And a fork's seal is the fork's: it leaves the original's
-evidence and seal history alone, and the segments it returns belong to the
-fork's save. Host-side archive writes stay with the thread that drives the
-run they belong to. See [a `Send` runtime](proposals/send-runtime.md).
+state still names. Since 0.31.0 a host that sweeps plugin archives builds the
+durable save's reachability manifest and each plugin's floor when the save is
+written. At sweep time it releases every live fork, or merges each live fork's
+manifest in and its floor into `lowest`. It merges the durable save's and the
+live run's manifests and holds archive writes. It clears stuck handles and
+writes the store floor (the lowest of the runs' floors, merged into the kept
+floor), then deletes, in the namespaces of the registered archive plugins and
+in no other, what `archive_sweep_keep_set` does not keep. Decision blobs,
+decision bucket pages, state pages, and evidence segments are outside the
+sweep, even in the same store (the helper's rustdoc, step 4). After a sweep
+only the latest save lineage restores. The restore checks
+(`check_production_archive_restore`, `check_fiscal_archive_restore`) refuse a
+save outside it whose base, head, head index, or pending handle directory
+left, with `ArchiveBehindHorizon`. A forged but consistent root can date its
+pre-activation chain as old on its first day (see the [archive horizon
+proposal](proposals/archive-horizon.md)). And a fork's seal is the fork's: it
+leaves the original's evidence and seal history alone, and the segments it
+returns belong to the fork's save. Host-side archive writes stay with the
+thread that drives the run they belong to. See [a `Send`
+runtime](proposals/send-runtime.md).
 
 ## Simulation domain extensions / 模拟领域扩展
 
@@ -1115,9 +1141,39 @@ writes the same records whatever the number of accounts, a lease admission
 writes the live root and its partition's bucket whatever the number of
 authorities, creating an
 account writes its bucket and its custodian's index, and a pooled demand's
-allocation pass attaches every account. A boundary with nothing for the
-resource plugin reads nothing of the root, and one that would write over a
-hot terminal or live record it did not attach fails with `invalid_boundary`.
+allocation pass attaches every account. Since 0.31.0 a demand expires at
+its `expires_at` instant whether or not an allocation pass runs: every
+boundary the lifecycle runs in sweeps the demands due by its time, before
+its operations and again after them, attaching only each due demand's
+closure (its reservations, legs, and the accounts and access grant they
+name, never every account), so an amendment, cancellation, consumption,
+transfer start, or batch item on the demand or its legs at or after the
+instant finds the demand `Expired`, with its fulfilled quantity kept and its
+reservations released; a completion lease certified on such a leg keeps its
+reserved slots until the host releases it. The sweep first chooses the
+due demands, sizing each from the live root against the free archive room
+without attaching anything: in expiry order it takes those that fit and
+those whose closure an open transfer holds, and passes over the rest, so a
+large closure never holds back a smaller one. It then attaches the chosen
+closures, copies the root once, and expires them, keeping half of them
+again from that copy while the byte cap is passed. A demand left due for
+want of room gets no timed retry: it reads `Open` past its instant until
+the boundary of the resource write that frees room (an archive commit, a
+lease completion or release, a settlement), which sweeps it, and each
+boundary whose sweep leaves it due emits one
+`canwu.resource.demand_expiry_deferred.v1` event, which names no packet.
+The plugin keeps one
+`resource_demand_expiry_wake_v1` packet pending at the earliest expiry
+instant after each boundary and withdraws the ones a settlement superseded;
+the host queues the first one for the demands of the opening scenario with
+`enqueue_resource_demand_expiry_wake`, which queues nothing on a loaded run
+that already settles them. A host that steps boundaries itself
+must visit those instants: a wake off its own boundary lattice is one more
+boundary, in which every event-driven system runs and boundary-counted
+deadlines advance. A boundary with nothing for the resource plugin reads
+only the expiry index of the live root's encoded value (one key per
+distinct expiry instant), and one that would write over a hot terminal or
+live record it did not attach fails with `invalid_boundary`.
 Another plugin reads the root with `resource_root_in_view` or
 `ResourceRootReader`, naming the hot terminal records it needs and the live
 records with `attach_live` or `attach_custodian_accounts`, or
@@ -1179,7 +1235,10 @@ nothing and is never saved) and `ResourceRootReader::reattach` repeats its
 requests on the run's current root, decoding only the buckets whose records
 the run no longer shares with it (`domain_record_shared`, compared by
 allocation, never by version), and nothing when nothing changed; a request
-that failed is repeated, so a re-attach fails where a fresh read fails. A
+that failed is repeated, so a re-attach fails where a fresh read fails.
+Since 0.31.0 a re-attach on an unchanged live root checks no bucket, and a
+re-attach of a whole root on a changed live root decodes and attaches only
+the changed buckets. A
 finished lease (released or expired, its reserved report published or given
 up)
 leaves the root at once; its receipts stay hot terminal records until an
@@ -1219,7 +1278,11 @@ or malformed object is an error, never a miss. Within one boundary the
 resource plugin settles archive commits and retention acknowledgements before
 its other packets, and an archive commit never fails for capacity. A restore,
 an exact replay, or a fork reads the lookup index of each archive head it
-passes, so the archive store keeps those pages. The index functions take key
+passes, so the archive store keeps those pages, except under a production or
+fiscal archive horizon (since 0.31.0), where a sweep keeps the lookup index of
+the newest head of the latest save lineage only; an earlier head's restore
+point leaves with it (the restore checks refuse such a save with
+`ArchiveBehindHorizon`). The index functions take key
 digests and are public, so the production archive, the fiscal archive, and
 the reference package archive keep an index in the same format under their
 own namespaces. See the
@@ -1285,7 +1348,13 @@ lease's eligibility envelope may bind the one operation it authorizes
 (`CompletionOperationBindingV1`: kind and quantity), which every redemption
 checks; a tracked command never redeems a lease whose expected participants
 or grants name another plugin, and a tracked external-inflow `Credit` requires
-a bound lease.
+a bound lease. Instead, a single-step lease of one holder may bind a batch of
+up to six operations (`operation_batch`): each member settles once under its
+own key, names exactly its own targets, and is refused alone, and the lease
+reserves at most the terminal records its members and its release write, up
+to 64; a tracked command, an external-inflow `Credit` included, may redeem
+such a lease under a member's key (see
+`docs/proposals/resource-multi-operation-lease.md`).
 
 A protected floor is an immutable `ProtectedFloorPolicyRevision` of one of two
 kinds. An authored revision has an identity its author chose; the scenario
@@ -1550,7 +1619,13 @@ records any other commit as stale, keeps the applied handle of a duplicate,
 and settles a repeated acknowledgement as a no-op; archive commits settle
 before the plugin's other packets. Restore validation resolves each compacted
 resource input through the resource archive's lookup index and audits that
-archive once whenever it has a head.
+archive once whenever it has a head. Since 0.31.0, with
+`archive_horizon_min_age`, a horizon commit moves the archive's base to the
+newest commit stamped before `now − min_age`. Its lookup index covers the
+base onward, and walks and audits stop at the base. Once a horizon has
+applied, every lookup miss answers `BehindHorizon`, a key never archived
+included; `Absent` is given only before any horizon. Fiscal follows the same
+rule. See the [archive horizon proposal](proposals/archive-horizon.md).
 
 No production packet fails a boundary by not decoding, and no completion step
 or continuation witness by being refused: each emits
@@ -1638,9 +1713,18 @@ is a fact in the summary, never an occupation. Since 0.24.0
 against shared enemy forces, whose losses and cohesion are counted once;
 `SurrenderSiege` ends a siege with its defenders released, not dispersed;
 and the order-confusion cost is a rulebook figure per day of fighting that
-the plugin prorates by step length. See the
-[military engagements proposal](proposals/military-engagements.md) and its
-0.21.0 [revisions](proposals/military-engagement-revisions.md).
+the plugin prorates by step length. Since 0.31.0 a crossing's interceptor
+may also catch waves by a running sum (`InterceptMode::RunningSum`), with no
+draw: the crossing record keeps `intercept_sum_bp`, each judged wave adds
+its score, and a wave is intercepted when the sum passes a multiple of
+10,000. The host, as a trusted issuer, may set a crossing's own wave size
+(`wave_men`, on `OrderCrossing` or `ReviseCrossing`) and its sum
+(`intercept_sum_bp`, on `ReviseCrossing`), and under the rulebook flag
+`wave_awaits_host` a new crossing lands nothing until the host sets its
+`wave_men`. See the
+[military engagements proposal](proposals/military-engagements.md), its
+0.21.0 [revisions](proposals/military-engagement-revisions.md), and the
+[crossing running sum and wave capacity proposal](proposals/crossing-running-sum-and-wave-capacity.md).
 
 `canwu-economy-reference` composes these packages with routing and transport in
 a runnable synthetic grain loop. It also provides detached, holder-bound local
@@ -1728,7 +1812,15 @@ moves there with its receipts while its book stays hot, and the book keeps the
 figures of what moved out, until the archive merges them back), jurisdiction
 records, observer records, the binding directory, scope index pages, report queue pages, and the report
 schedule (`FiscalRecordKind`). `FiscalState` remains the model a host authors and
-reads; `into_records` partitions it and `load_fiscal_state` assembles it. A
+reads; `into_records` partitions it and `load_fiscal_state` assembles it.
+Since 0.31.0 `FiscalAction::InstallScope` installs a scope in a running
+campaign under the office of its binding's institution, as
+`FiscalState::add_scope` does on an authored state: an empty ledger at
+revision 1, ranked in ID order, with the office and jurisdiction counts,
+both scope indexes, and the observers' rows updated. Scope index pages are
+therefore no longer create-only. An ID already bound is a recorded
+rejection, and an action on the new scope is sent in the boundary after the
+install. A
 fiscal command is a `FiscalActionBatch` of up to `MAX_FISCAL_BATCH_ENTRIES`
 (4,096) entries under one authority binding. Every action has a target
 (`FiscalActionTarget`: a ledger, an office, a jurisdiction, or an observer),
@@ -2198,7 +2290,19 @@ current entry, by schema in `(learned_at, local)` order. A page seeks past
 its `learned_after` and its cursor in the index of each schema it names
 (every schema when it names none), merges them forward, and stops at one
 match more than its limit or past `learned_at_or_before`; it reads the
-entries it returns plus those its subject filter skips. Relation integrity
+entries it returns plus those its subject filter skips. Since 0.31.0 a
+boundary system that declares the `canwu.core.knowledge` read can also ask,
+across every holder, which entries of named schemas were learned after a
+cut: `SimulationView::knowledge_arrivals(schemas, learned_after, after,
+limit)` returns pages of `KnowledgeArrival` (holder, record, holder-local
+ID, schema, and learned time), in holder order and then each holder's page
+order. It returns IDs only, never a payload, and its pages equal the union
+of one full-history page per holder at the same cut. The index behind the
+read is derived and is not saved: a fresh run maintains it on every change,
+and a loaded run builds it on its first arrivals read. It is an omniscient
+read for boundary systems, not an actor-facing one (see the
+[knowledge arrivals read proposal](proposals/knowledge-arrivals-read.md)).
+Relation integrity
 is checked when an entry is admitted: the ledger keeps the set of relation
 targets it does not hold, which admission keeps empty, and a page reads that
 set instead of every entry. The read cut's `holder_projection_root` keeps
@@ -2589,7 +2693,14 @@ signature and compiles a borrowed index per call. **Edge conditions**
 that is `Closed` or `Adjusted` in duration, resource cost, and risk) apply
 by departure instant through `plan_route_with_conditions` without rebuilding
 the network, and a plan records the set's digest in
-`RoutePlan.edge_conditions_digest`. A route may start part-way along its
+`RoutePlan.edge_conditions_digest`. Since 0.31.0
+`RoutingIndex::plan_route_with_bound` plans the same request with the
+caller's lower bound on the time left from each node: under a consistent
+bound it returns the plan, digest, and refusal of
+`plan_route_with_conditions`, and it falls back to the unbounded search when
+it detects a violation of the bound. `RoutingIndex::reach` lists, in one
+search, every node reached within a horizon, with the arrival the plan to
+that node gives. A route may start part-way along its
 first connection: `RoutingRequest::start` names a connection that leaves the
 origin and a `start_bp` in basis points from that connection's `from` node.
 The planner gives that leg `ceil(full × (10,000 − start_bp) / 10,000)`
@@ -2662,8 +2773,16 @@ one past the retired version, that keeps the record's reference, owner, and
 class under the `Deleted` lifecycle, so an identity cannot be silently
 reused, but not its payload, which becomes JSON
 `null`, or its references; the deleted payload stays in the retired version,
-which resolves while evidence keeps it. A `CreateOnly` kind never updates a
-payload: its owning plugin may still retire a record at its one version, with
+which resolves while evidence keeps it. A kind that declares
+`DomainRecordIdentityReuse::Watermarked` (G-137) mints its identities in
+increasing order and refuses a create at or below its greatest identity, so
+it keeps only the tombstone of that greatest identity: the commit that
+deletes a lesser record, or creates past a deleted greatest one, drops the
+other tombstones from the store. Its creates stay in one write stage: a
+boundary system that creates it lists the kind in its contract's
+`creates`, and registration refuses creating systems in two write stages;
+updates, retirements and deletes may come from any stage. A `CreateOnly`
+kind never updates a payload: its owning plugin may still retire a record at its one version, with
 no successor, and delete it afterwards, so a host can carry out its own
 retention rule, which Canwu does not judge. A retirement makes a new current
 version, so readers that need the current version stop resolving the cited
@@ -2681,6 +2800,19 @@ check does. Scenarios that contain initial domain records must use a plugin-awar
 constructor such as `new_with_plugins`; ordinary constructors reject them
 instead of returning a half-configured runtime that could emit an unloadable
 snapshot.
+
+Since 0.31.0 a run can keep a per-kind index of the record changes of its
+latest settled boundaries. The host sets
+`RunConfiguration::record_change_window` (in boundaries; 0, the default, is
+off; at most 4,096), and a boundary system lists the kinds it wants in
+`BoundarySystemContract::record_change_reads`.
+`SimulationView::domain_record_changes_of_kind` pages the changes of one
+kind since a boundary, and `SimulationView::domain_record_kinds_changed`
+lists the kinds that changed. A `since` older than the window fails closed
+with `RecordChangeWindowExceeded`, and the reader reads the kind in full.
+The index is derived: it is rebuilt on snapshot restore and carried by the
+continuation checkpoint (format 5). See the
+[domain record change index proposal](proposals/domain-record-change-index.md).
 
 Domain packages can bind those stable identities to compile-time marker types
 with `DomainRecordType` and `TypedDomainRecordRef<T>`. A sealed associated class
@@ -3245,7 +3377,14 @@ host names its calendars and computes their periods. Decision hosts use
 `enqueue_decision` for
 controller/ticket/option lifecycle changes, or `drive_decision` to evaluate a
 bound policy and enqueue an authoritative resolution, and `rebind_seat` to
-move the run's seat to another person. Accepted and expected-rejected command attempts are
+move the run's seat to another person. Since 0.31.0 a decision due at the
+current instant may name a revision ahead of the current one, so a host can
+queue several issuers' decisions with nested commands for one instant, each
+naming the revision it will be admitted at. Admission still requires the
+exact revision, and a refused decision that carries a nested command records
+that command as a rejected command attempt, which takes one revision (see the
+[fiscal rounds across issuers proposal](proposals/fiscal-rounds-across-issuers.md)).
+Accepted and expected-rejected command attempts are
 persisted, hashed, admitted at a boundary, restored by save/load, and regenerated
 by exact replay. Exact retries return the original outcome without new
 mutation while the attempt is inside the run's request outcome retention

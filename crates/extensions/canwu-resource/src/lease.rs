@@ -8,6 +8,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 
 pub const MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE: u16 = 16;
+/// The most terminal records a batch completion lease reserves
+/// ([`EligibilityEnvelopeV1::operation_batch`]). A batch lease reserves
+/// at most what its members and a closing `Release` write
+/// ([`batch_lease_can_fit`]), within this cap, and once members settle
+/// only what its unsettled members and its `Release` may still write; a
+/// lease of one operation reserves [`MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE`]
+/// until it ends. A larger reservation also costs more completion units,
+/// 1,024 a record ([`CompletionCapacityRecipeV1::batch_lease_units`]), and
+/// needs a root whose `max_archive_candidates` is at least the reservation
+/// plus 2.
+pub const MAX_BATCH_COMPLETION_RECEIPTS: u16 = 64;
 pub const MAX_COMPLETION_MUTATIONS_PER_LIFECYCLE: u16 = 32;
 pub const MAX_COMPLETION_REPORTS_PER_HOLDER: u16 = 8;
 pub const MAX_COMPLETION_BYTES_PER_LIFECYCLE: u32 = 256 * 1024;
@@ -138,9 +149,32 @@ pub struct CompletionCapacityRecipeV1 {
 }
 
 impl CompletionCapacityRecipeV1 {
+    /// Refuses a recipe over a lifecycle maximum, with at most
+    /// [`MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE`] receipts.
+    ///
+    /// # Errors
+    ///
+    /// [`ResourceError::LimitExceeded`] for a recipe over a maximum.
     pub fn validate(&self) -> Result<(), ResourceError> {
+        self.validate_up_to(MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE)
+    }
+
+    /// [`Self::validate`] for the lease whose envelope is `envelope`: a batch
+    /// lease may reserve up to [`MAX_BATCH_COMPLETION_RECEIPTS`] receipts.
+    pub(crate) fn validate_for(
+        &self,
+        envelope: &EligibilityEnvelopeV1,
+    ) -> Result<(), ResourceError> {
+        if envelope.operation_batch.is_empty() {
+            self.validate()
+        } else {
+            self.validate_up_to(MAX_BATCH_COMPLETION_RECEIPTS)
+        }
+    }
+
+    fn validate_up_to(&self, max_receipts: u16) -> Result<(), ResourceError> {
         if self.receipts == 0
-            || self.receipts > MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE
+            || self.receipts > max_receipts
             || self.mutations == 0
             || self.mutations > MAX_COMPLETION_MUTATIONS_PER_LIFECYCLE
             || self.reports_per_holder > MAX_COMPLETION_REPORTS_PER_HOLDER
@@ -157,6 +191,30 @@ impl CompletionCapacityRecipeV1 {
     /// Fixed canonical lease cost used by independent consumers.
     pub fn canonical_units(&self) -> Result<u64, ResourceError> {
         self.validate()?;
+        self.units()
+    }
+
+    /// The completion units a batch lease with this recipe costs, as its
+    /// activation charges them against its partition and the run budget:
+    /// [`Self::canonical_units`], with up to [`MAX_BATCH_COMPLETION_RECEIPTS`]
+    /// receipts.
+    ///
+    /// # Errors
+    ///
+    /// [`ResourceError::LimitExceeded`] for a recipe over a lifecycle maximum.
+    pub fn batch_lease_units(&self) -> Result<u64, ResourceError> {
+        self.validate_up_to(MAX_BATCH_COMPLETION_RECEIPTS)?;
+        self.units()
+    }
+
+    /// [`Self::canonical_units`] of the recipe of the lease whose envelope is
+    /// `envelope`, checked as [`Self::validate_for`] checks it.
+    pub(crate) fn units_for(&self, envelope: &EligibilityEnvelopeV1) -> Result<u64, ResourceError> {
+        self.validate_for(envelope)?;
+        self.units()
+    }
+
+    fn units(&self) -> Result<u64, ResourceError> {
         let report_count = u64::from(self.reports_per_holder)
             .checked_mul(u64::from(self.holders))
             .ok_or(ResourceError::Overflow)?;
@@ -251,9 +309,327 @@ impl CompletionOperationBindingV1 {
     }
 }
 
+/// The most operations one batch completion lease binds
+/// ([`EligibilityEnvelopeV1::operation_batch`]). The terminal records its
+/// members write bound a batch further ([`batch_lease_can_fit`]).
+pub const MAX_COMPLETION_BATCH_MEMBERS: usize = 6;
+
+/// The terminal records a batch completion lease reserves besides its
+/// members': the outcome and receipt of a closing `Release`, which is
+/// reserved work. Its single-step activation's outcome and receipt are not
+/// reserved: the activation is ordinary work, measured when the lease is
+/// taken beside every reservation, the new lease's own included.
+pub const COMPLETION_BATCH_LEASE_RECORDS: usize = 2;
+
+/// The terminal records a batch member of `kind` writes when it settles,
+/// apart from those its declared counts add ([`CompletionBatchMemberV1::terminal_records`]);
+/// its lease reserves them for it. Each member writes its outcome and
+/// completion receipt, plus
+///
+/// - for a `Loss`, the loss record (3);
+/// - for a `BeginTransfer`, the advances its transfer makes while the lease
+///   holds it, which are reserved work: its dispatch, its arrival, and one
+///   recall (a cancellation, or a return from `ArrivalPending`, which a
+///   transfer makes at most once) (5). The receipt of a start is written
+///   when the transfer ends. Each intermediate link adds 1
+///   ([`CompletionBatchMemberV1::intermediate_links`]);
+/// - for a `CompleteTransfer`, of any disposition, the transfer's terminal
+///   record, a fulfillment, a loss, or an outflow record, and its demand's
+///   closure record (5). The closure also writes the allocation leg and the
+///   reservation of each of the demand's reservations: 2 each
+///   ([`CompletionBatchMemberV1::closure_reservations`]).
+///
+/// A `Credit` or an `ExternalOutflow` writes 2. `None` for a kind a batch
+/// does not bind.
+#[must_use]
+pub const fn completion_batch_member_records(kind: crate::ResourceOperationKind) -> Option<usize> {
+    match kind {
+        crate::ResourceOperationKind::Credit | crate::ResourceOperationKind::ExternalOutflow => {
+            Some(2)
+        }
+        crate::ResourceOperationKind::Loss => Some(3),
+        crate::ResourceOperationKind::BeginTransfer
+        | crate::ResourceOperationKind::CompleteTransfer => Some(5),
+        _ => None,
+    }
+}
+
+/// The most intermediate links a `BeginTransfer` member declares
+/// ([`CompletionBatchMemberV1::intermediate_links`]): a transfer records at
+/// most its dispatch and thirteen intermediate links in transit
+/// ([`crate::MAX_RESOURCE_TRANSFER_LINKS`]).
+pub const MAX_BATCH_MEMBER_INTERMEDIATE_LINKS: u16 = 13;
+
+/// Why a batch completion lease cannot be taken ([`batch_lease_can_fit`]).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionBatchBudgetReasonV1 {
+    /// The batch binds no operation.
+    Empty,
+    /// The batch binds more than [`MAX_COMPLETION_BATCH_MEMBERS`] operations.
+    TooManyMembers { members: usize },
+    /// A member is of a kind a batch does not bind.
+    UnbatchableKind { kind: crate::ResourceOperationKind },
+    /// Its members' terminal records, with
+    /// [`COMPLETION_BATCH_LEASE_RECORDS`], exceed the
+    /// [`MAX_BATCH_COMPLETION_RECEIPTS`] a batch lease may reserve.
+    TerminalRecords { needed: usize, cap: usize },
+}
+
+impl core::fmt::Display for CompletionBatchBudgetReasonV1 {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Empty => write!(
+                formatter,
+                "a batch completion lease binds at least one operation"
+            ),
+            Self::TooManyMembers { members } => write!(
+                formatter,
+                "a batch completion lease binds at most {MAX_COMPLETION_BATCH_MEMBERS} operations, not {members}"
+            ),
+            Self::UnbatchableKind { kind } => write!(
+                formatter,
+                "a batch completion lease binds only credits, external outflows, losses, transfer starts, and terminal transfer dispositions, not {kind:?}"
+            ),
+            Self::TerminalRecords { needed, cap } => write!(
+                formatter,
+                "a batch completion lease needs {needed} terminal records for its members and its release, over the {cap} a batch lease may reserve"
+            ),
+        }
+    }
+}
+
+/// The terminal records a batch completion lease binding `members` reserves,
+/// which its recipe's `receipts` must equal: each member's
+/// ([`CompletionBatchMemberV1::terminal_records`]) plus
+/// [`COMPLETION_BATCH_LEASE_RECORDS`], within
+/// [`MAX_BATCH_COMPLETION_RECEIPTS`]. Its single-step activation checks the
+/// members' count, kinds, and terminal records exactly so. A pure function
+/// of the members, so a host plans how to split a day's operations into
+/// leases before it sends any; the closure reservations a
+/// `CompleteTransfer` member declares are read from the root
+/// ([`crate::ResourceState::demand_closure_reservations`]). The other
+/// refusals of a batch (keys, quantities, targets, declared counts) are
+/// [`EligibilityEnvelopeV1::bound_to_batch`]'s.
+///
+/// It answers for the record budget only. The activation also refuses a
+/// lease whose completion units
+/// ([`CompletionCapacityRecipeV1::batch_lease_units`]: 1,024 a reserved
+/// record plus the recipe's other terms) pass its partition's guarantee or
+/// burst maximum, or what the run budget has left, and a root with fewer
+/// than the reservation plus 2 archive candidate slots never has room for
+/// it. A host sizes its partitions for the largest batch it sends.
+///
+/// # Errors
+///
+/// The first [`CompletionBatchBudgetReasonV1`] the members meet.
+pub fn batch_lease_can_fit(
+    members: &[CompletionBatchMemberV1],
+) -> Result<u16, CompletionBatchBudgetReasonV1> {
+    if members.is_empty() {
+        return Err(CompletionBatchBudgetReasonV1::Empty);
+    }
+    if members.len() > MAX_COMPLETION_BATCH_MEMBERS {
+        return Err(CompletionBatchBudgetReasonV1::TooManyMembers {
+            members: members.len(),
+        });
+    }
+    let mut needed = COMPLETION_BATCH_LEASE_RECORDS;
+    for member in members {
+        let records =
+            member
+                .terminal_records()
+                .ok_or(CompletionBatchBudgetReasonV1::UnbatchableKind {
+                    kind: member.binding.kind,
+                })?;
+        needed = needed.saturating_add(records);
+    }
+    let cap = usize::from(MAX_BATCH_COMPLETION_RECEIPTS);
+    if needed > cap {
+        return Err(CompletionBatchBudgetReasonV1::TerminalRecords { needed, cap });
+    }
+    Ok(u16::try_from(needed).expect("within the batch receipt cap"))
+}
+
+/// One operation of a batch completion lease: the operation key it settles
+/// under, what it is bound to ([`CompletionOperationBindingV1`]), and the
+/// exact targets it locks, as its lease found them.
+///
+/// A batch lease of one holder authorizes each of its members once, at the
+/// lease's eligibility time, each under its own operation key, with its own
+/// outcome and completion receipt. A member may be a `Credit`, an
+/// `ExternalOutflow`, a `Loss` (of account stock or of part of a transfer's
+/// escrow), a `BeginTransfer`, or a `CompleteTransfer`. Its operation must
+/// name exactly its `targets`, as a lease of one operation must name exactly
+/// the targets its grant locks; an account or a transfer may be named at the
+/// revision an earlier member left (see
+/// [`EligibilityEnvelopeV1::operation_batch`]).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CompletionBatchMemberV1 {
+    pub operation_key: ResourceOperationKey,
+    pub binding: CompletionOperationBindingV1,
+    /// The member's exact targets as the lease found them, sorted and
+    /// distinct: its account, allocation leg, demand, or transfer revisions
+    /// and its evidence. No two members of a batch name the same external
+    /// record, and together the members name exactly what the lease's grant
+    /// locks.
+    pub targets: Vec<CompletionLockedTargetV1>,
+    /// For a `CompleteTransfer`: the reservations of the transfer's demand
+    /// whose closure the member reserves room for, 2 records each, at least
+    /// as many as the demand holds when the lease is taken
+    /// ([`crate::ResourceState::demand_closure_reservations`]). A demand can
+    /// gain reservations while the lease holds (an allocation pass reserves
+    /// toward its remainder); a member whose demand would then close with
+    /// more is refused alone at settlement, as `limit_exceeded`, before
+    /// anything is written. The rejection is recorded under the member's key,
+    /// which is spent; a `Release` of the batch frees the targets only
+    /// released members name, so
+    /// the transfer is then ended under another lease. 0 for every other
+    /// kind, and omitted from the canonical encoding while 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub closure_reservations: u16,
+    /// For a `BeginTransfer`: the intermediate links (legs or handoffs after
+    /// its dispatch) its transfer may record while the lease holds it, 1
+    /// record each, at most [`MAX_BATCH_MEMBER_INTERMEDIATE_LINKS`]. An
+    /// intermediate advance past them is refused as `limit_exceeded` and
+    /// measured as ordinary work, so it takes no lease's reserved room. 0
+    /// for every other kind, and omitted from the canonical encoding while 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub intermediate_links: u16,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &u16) -> bool {
+    *value == 0
+}
+
+impl CompletionBatchMemberV1 {
+    /// The member that settles under `operation_key` bound to `binding`,
+    /// naming exactly `targets` (sorted and made distinct here), declaring
+    /// no closure reservations and no intermediate links.
+    #[must_use]
+    pub fn new(
+        operation_key: ResourceOperationKey,
+        binding: CompletionOperationBindingV1,
+        mut targets: Vec<CompletionLockedTargetV1>,
+    ) -> Self {
+        targets.sort();
+        targets.dedup();
+        Self {
+            operation_key,
+            binding,
+            targets,
+            closure_reservations: 0,
+            intermediate_links: 0,
+        }
+    }
+
+    /// This member, reserving the closure of `reservations` reservations of
+    /// its transfer's demand ([`Self::closure_reservations`]).
+    #[must_use]
+    pub const fn with_closure_reservations(mut self, reservations: u16) -> Self {
+        self.closure_reservations = reservations;
+        self
+    }
+
+    /// This member, reserving `links` intermediate links of the transfer it
+    /// starts ([`Self::intermediate_links`]).
+    #[must_use]
+    pub const fn with_intermediate_links(mut self, links: u16) -> Self {
+        self.intermediate_links = links;
+        self
+    }
+
+    /// The terminal records this member writes when it settles, which its
+    /// lease reserves for it: its kind's
+    /// ([`completion_batch_member_records`]), plus 2 for each closure
+    /// reservation and 1 for each intermediate link it declares. `None` for
+    /// a kind a batch does not bind.
+    #[must_use]
+    pub fn terminal_records(&self) -> Option<usize> {
+        completion_batch_member_records(self.binding.kind).map(|records| {
+            records
+                .saturating_add(usize::from(self.closure_reservations).saturating_mul(2))
+                .saturating_add(usize::from(self.intermediate_links))
+        })
+    }
+}
+
+/// Where a member of a batch completion lease stands once it is no longer
+/// waiting to be redeemed ([`CompletionLeaseBookV1::batch_members`]).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionBatchMemberStateV1 {
+    /// Its operation settled.
+    Settled,
+    /// Its `BeginTransfer` settled and the transfer it started is open: the
+    /// lease stays until the transfer's terminal disposition, which settles
+    /// the member.
+    TransferOpen,
+    /// A `Release` of the lease gave it up before it was redeemed.
+    Released,
+}
+
+/// The record a resource target names, without its revision: the key under
+/// which a batch lease follows it.
+fn target_record(target: &CompletionLockedTargetV1) -> Option<(u8, &str)> {
+    match target {
+        CompletionLockedTargetV1::Account { id, .. } => Some((0, id.as_str())),
+        CompletionLockedTargetV1::AllocationLeg { id, .. } => Some((1, id.as_str())),
+        CompletionLockedTargetV1::Demand { id, .. } => Some((2, id.as_str())),
+        CompletionLockedTargetV1::Transfer { id, .. } => Some((3, id.as_str())),
+        CompletionLockedTargetV1::ExternalRecord { .. } => None,
+    }
+}
+
+const fn target_revision(target: &CompletionLockedTargetV1) -> Option<ResourceRevision> {
+    match target {
+        CompletionLockedTargetV1::Account { revision, .. }
+        | CompletionLockedTargetV1::AllocationLeg { revision, .. }
+        | CompletionLockedTargetV1::Demand { revision, .. }
+        | CompletionLockedTargetV1::Transfer { revision, .. } => Some(*revision),
+        CompletionLockedTargetV1::ExternalRecord { .. } => None,
+    }
+}
+
+/// Whether a batch lease follows the record `target` names to the revisions
+/// its members produce: an account or a transfer.
+const fn is_followed_kind(target: &CompletionLockedTargetV1) -> bool {
+    matches!(
+        target,
+        CompletionLockedTargetV1::Account { .. } | CompletionLockedTargetV1::Transfer { .. }
+    )
+}
+
+/// Refuses a batch lease whose grant does not lock exactly what its members
+/// name together ([`CompletionBatchMemberV1::targets`]). `grant_targets` are
+/// the targets the single-step lease's grant is to lock. A lease without a
+/// batch passes.
+pub(crate) fn validate_batch_targets(
+    envelope: &EligibilityEnvelopeV1,
+    grant_targets: &[CompletionLockedTargetV1],
+) -> Result<(), ResourceError> {
+    if envelope.operation_batch.is_empty() {
+        return Ok(());
+    }
+    let named: BTreeSet<_> = envelope
+        .operation_batch
+        .iter()
+        .flat_map(|member| member.targets.iter())
+        .collect();
+    let locked: BTreeSet<_> = grant_targets.iter().collect();
+    if named != locked {
+        return Err(ResourceError::InvalidDefinition(
+            "a batch completion lease locks exactly the targets its members name".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The facts a completion lease was found eligible on. Its digest is stored
 /// with the acquisition and carried by the activation certificate, so it
-/// also binds the operation the lease authorizes ([`Self::operation_binding`]).
+/// also binds the operation the lease authorizes ([`Self::operation_binding`]),
+/// or the operations of a batch lease ([`Self::operation_batch`]).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct EligibilityEnvelopeV1 {
     pub digest: String,
@@ -267,6 +643,44 @@ pub struct EligibilityEnvelopeV1 {
     /// digests, as it did before bindings existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_binding: Option<CompletionOperationBindingV1>,
+    /// The operations a batch lease authorizes, stored in operation key
+    /// order, when its issuer binds a batch ([`Self::bound_to_batch`]): 1 to
+    /// [`MAX_COMPLETION_BATCH_MEMBERS`] members with distinct keys, whose
+    /// terminal records the lease reserves exactly, up to
+    /// [`MAX_BATCH_COMPLETION_RECEIPTS`] ([`batch_lease_can_fit`]), never
+    /// beside [`Self::operation_binding`]. Omitted from the canonical
+    /// encoding while empty, so an envelope without a batch encodes and
+    /// digests as before.
+    ///
+    /// A batch lease is a lease of one holder whose only participant is the
+    /// resource plugin. It authorizes each member once, at its eligibility
+    /// time, under the member's own operation key, for an operation that
+    /// names exactly the member's targets. A member's operation may name the
+    /// revision of an account or a transfer the lease locked, as the lease
+    /// found it, even after an earlier member of the batch has moved that
+    /// record on: it settles against the record as the batch left it.
+    ///
+    /// Members settle in the order their operations settle (the order the
+    /// plugin admits them, in a run its canonical ingress order), not in key
+    /// order. So when stock or capacity runs short, the member that settles
+    /// later is the one refused. An outcome keeps the digest of the request
+    /// as sent; the revision a member settled against is not recorded.
+    ///
+    /// While a member is still to be redeemed, the lease's lock on such a
+    /// record follows it to each revision its members produce, so another
+    /// lease, a rescope, or a capacity change cannot take it in between.
+    /// An operation that does not check lease locks (a protected floor
+    /// install, a transfer advance or cancellation) may still move it; a
+    /// later member naming it is then refused as stale. The lease completes
+    /// when every member has settled (a `BeginTransfer` member once its
+    /// transfer ends) or a `Release` gave it up. A member that was refused,
+    /// or never sent, can no longer settle after the eligibility instant;
+    /// the lease keeps its locks, the followed ones included, until the host
+    /// releases it. A `Release` gives up at once every target only released
+    /// members name; every other target the lease found stays locked until
+    /// the lease completes, when the last transfer its members started ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operation_batch: Vec<CompletionBatchMemberV1>,
 }
 
 impl EligibilityEnvelopeV1 {
@@ -285,6 +699,7 @@ impl EligibilityEnvelopeV1 {
             capability_bindings,
             route_evidence,
             operation_binding: None,
+            operation_batch: Vec::new(),
         };
         value.canonicalize();
         value.digest = value.computed_digest()?;
@@ -303,6 +718,51 @@ impl EligibilityEnvelopeV1 {
         Ok(self)
     }
 
+    /// This envelope bound to the batch of operations its lease authorizes
+    /// ([`Self::operation_batch`]), in operation key order, with its digest
+    /// recomputed.
+    ///
+    /// # Errors
+    ///
+    /// [`ResourceError::InvalidDefinition`] for an envelope that already binds
+    /// one operation, a key named twice, a key reserved for completion
+    /// operations or consumption batch items, a zero quantity, a kind a
+    /// batch does not bind, a member without targets, an external record
+    /// two members name, or closure reservations or intermediate links
+    /// declared by a member of another kind; [`ResourceError::LimitExceeded`]
+    /// for no member, more than [`MAX_COMPLETION_BATCH_MEMBERS`], or more
+    /// than [`MAX_BATCH_MEMBER_INTERMEDIATE_LINKS`] links. Whether the
+    /// members' terminal records fit, and the lease's recipe reserves exactly
+    /// them, is checked when it is taken ([`batch_lease_can_fit`]).
+    pub fn bound_to_batch(
+        mut self,
+        members: Vec<CompletionBatchMemberV1>,
+    ) -> Result<Self, ResourceError> {
+        if members.is_empty() {
+            return Err(ResourceError::LimitExceeded(
+                "a batch completion lease binds at least one operation".to_owned(),
+            ));
+        }
+        self.operation_batch = members;
+        self.canonicalize();
+        self.validate_batch()?;
+        self.digest = self.computed_digest()?;
+        Ok(self)
+    }
+
+    /// The member of this envelope's batch that settles under
+    /// `operation_key`.
+    #[must_use]
+    pub fn batch_member(
+        &self,
+        operation_key: &ResourceOperationKey,
+    ) -> Option<&CompletionBatchMemberV1> {
+        self.operation_batch
+            .binary_search_by(|member| member.operation_key.cmp(operation_key))
+            .ok()
+            .map(|index| &self.operation_batch[index])
+    }
+
     fn canonicalize(&mut self) {
         self.exact_evidence.sort();
         self.exact_evidence.dedup();
@@ -310,6 +770,89 @@ impl EligibilityEnvelopeV1 {
         self.capability_bindings.dedup();
         self.route_evidence.sort();
         self.route_evidence.dedup();
+        self.operation_batch
+            .sort_by(|left, right| left.operation_key.cmp(&right.operation_key));
+        for member in &mut self.operation_batch {
+            member.targets.sort();
+            member.targets.dedup();
+        }
+    }
+
+    /// Checks the shape of the batch this envelope binds, if any.
+    fn validate_batch(&self) -> Result<(), ResourceError> {
+        if self.operation_batch.is_empty() {
+            return Ok(());
+        }
+        if self.operation_binding.is_some() {
+            return Err(ResourceError::InvalidDefinition(
+                "an eligibility envelope binds one operation or a batch, not both".to_owned(),
+            ));
+        }
+        if self.operation_batch.len() > MAX_COMPLETION_BATCH_MEMBERS {
+            return Err(ResourceError::LimitExceeded(format!(
+                "a batch completion lease binds at most {MAX_COMPLETION_BATCH_MEMBERS} operations"
+            )));
+        }
+        if self
+            .operation_batch
+            .windows(2)
+            .any(|pair| pair[0].operation_key == pair[1].operation_key)
+        {
+            return Err(ResourceError::InvalidDefinition(
+                "a batch completion lease names an operation key twice".to_owned(),
+            ));
+        }
+        let mut evidence = BTreeSet::new();
+        for member in &self.operation_batch {
+            if let Some(kind) = (completion_batch_member_records(member.binding.kind).is_none())
+                .then_some(member.binding.kind)
+            {
+                return Err(ResourceError::InvalidDefinition(
+                    CompletionBatchBudgetReasonV1::UnbatchableKind { kind }.to_string(),
+                ));
+            }
+            if member.targets.is_empty() {
+                return Err(ResourceError::InvalidDefinition(
+                    "a batch completion lease member names its exact targets".to_owned(),
+                ));
+            }
+            if member
+                .targets
+                .iter()
+                .filter(|target| matches!(target, CompletionLockedTargetV1::ExternalRecord { .. }))
+                .any(|target| !evidence.insert(target))
+            {
+                return Err(ResourceError::InvalidDefinition(
+                    "two members of a batch completion lease name the same external record"
+                        .to_owned(),
+                ));
+            }
+            if member.binding.quantity == 0 {
+                return Err(ResourceError::InvalidDefinition(
+                    "a batch completion lease member moves a positive quantity".to_owned(),
+                ));
+            }
+            if (member.closure_reservations > 0
+                && member.binding.kind != crate::ResourceOperationKind::CompleteTransfer)
+                || (member.intermediate_links > 0
+                    && member.binding.kind != crate::ResourceOperationKind::BeginTransfer)
+            {
+                return Err(ResourceError::InvalidDefinition(
+                    "only a batch member ending a transfer declares closure reservations, and only one starting a transfer declares intermediate links".to_owned(),
+                ));
+            }
+            if member.intermediate_links > MAX_BATCH_MEMBER_INTERMEDIATE_LINKS {
+                return Err(ResourceError::LimitExceeded(format!(
+                    "a batch member's transfer records at most {MAX_BATCH_MEMBER_INTERMEDIATE_LINKS} intermediate links"
+                )));
+            }
+            if crate::runtime::is_reserved_operation_key(member.operation_key.as_str()) {
+                return Err(ResourceError::InvalidDefinition(
+                    "a batch completion lease member names a reserved operation key".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn computed_digest(&self) -> Result<String, ResourceError> {
@@ -324,13 +867,14 @@ impl EligibilityEnvelopeV1 {
         if canonical.exact_evidence != self.exact_evidence
             || canonical.capability_bindings != self.capability_bindings
             || canonical.route_evidence != self.route_evidence
+            || canonical.operation_batch != self.operation_batch
             || self.digest != self.computed_digest()?
         {
             return Err(ResourceError::InvalidDefinition(
                 "eligibility envelope is not canonical or has a forged digest".to_owned(),
             ));
         }
-        Ok(())
+        self.validate_batch()
     }
 }
 
@@ -680,8 +1224,8 @@ pub struct RequestCompletionLeaseV1 {
 /// Like every resource operation, its result must fit the budgets of the
 /// root, measured on the result. A refused request needs room for its
 /// outcome only; an applied one for its outcome, its receipt, and the
-/// [`MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE`] terminal records the lease
-/// reserves. A result that does not fit records nothing: the plugin skips
+/// terminal records the lease reserves: [`MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE`],
+/// or for a batch lease exactly what [`batch_lease_can_fit`] answers. A result that does not fit records nothing: the plugin skips
 /// the packet with a [`crate::RESOURCE_INGRESS_SKIPPED_EVENT`], and the same
 /// request settles when sent again once room returns.
 ///
@@ -830,6 +1374,16 @@ pub struct CompletionLeaseBookV1 {
     pub receipts: BTreeMap<u64, CompletionLeaseReceiptV1>,
     pub reserved_units: u64,
     pub next_sequence: u64,
+    /// For each batch lease the book holds
+    /// ([`EligibilityEnvelopeV1::operation_batch`]), its members that are no
+    /// longer waiting to be redeemed, by operation key. A member it does not
+    /// list is still to be redeemed. Omitted from the canonical encoding
+    /// while empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub batch_members: BTreeMap<
+        CompletionLeaseAcquisitionId,
+        BTreeMap<ResourceOperationKey, CompletionBatchMemberStateV1>,
+    >,
 }
 
 /// A resource-owned participant grant for a completion acquisition coordinated
@@ -1683,11 +2237,523 @@ impl Default for CompletionLeaseBookV1 {
             receipts: BTreeMap::new(),
             reserved_units: 0,
             next_sequence: 1,
+            batch_members: BTreeMap::new(),
         }
     }
 }
 
 impl CompletionLeaseBookV1 {
+    /// Whether the book holds `acquisition` and it binds a batch
+    /// ([`EligibilityEnvelopeV1::operation_batch`]).
+    #[must_use]
+    pub fn is_batch(&self, acquisition: &CompletionLeaseAcquisitionId) -> bool {
+        self.acquisitions
+            .get(acquisition)
+            .is_some_and(|value| !value.eligibility_envelope.operation_batch.is_empty())
+    }
+
+    /// Where the batch member of `acquisition` that settles under
+    /// `operation_key` stands: `None` while it is still to be redeemed, or
+    /// when the book holds no such member.
+    #[must_use]
+    pub fn batch_member_state(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionId,
+        operation_key: &ResourceOperationKey,
+    ) -> Option<CompletionBatchMemberStateV1> {
+        self.batch_members
+            .get(acquisition)
+            .and_then(|members| members.get(operation_key))
+            .copied()
+    }
+
+    /// The terminal records the batch lease `acquisition` still holds room
+    /// for: the declared records
+    /// ([`CompletionBatchMemberV1::terminal_records`]) of each member still
+    /// to be redeemed, those of each member whose transfer is open less the
+    /// start's outcome it wrote when it settled, nothing for a member that
+    /// settled or was released, and [`COMPLETION_BATCH_LEASE_RECORDS`] for a
+    /// closing `Release` until the lease ends. Before a member is redeemed
+    /// this is the recipe's `receipts` ([`batch_lease_can_fit`]); it falls as
+    /// members settle and never rises. `None` for a lease that binds no
+    /// batch, or a member of a kind a batch does not bind.
+    ///
+    /// It reads only `acquisitions` and `batch_members`, which the live root
+    /// holds whole, so a live root, a grafted root, and a restored whole root
+    /// count alike.
+    #[must_use]
+    pub(crate) fn batch_reserved_records(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionV1,
+    ) -> Option<usize> {
+        let members = &acquisition.eligibility_envelope.operation_batch;
+        if members.is_empty() {
+            return None;
+        }
+        let states = self.batch_members.get(&acquisition.id);
+        members
+            .iter()
+            .try_fold(COMPLETION_BATCH_LEASE_RECORDS, |total, member| {
+                let declared = member.terminal_records()?;
+                let held = match states.and_then(|states| states.get(&member.operation_key)) {
+                    None => declared,
+                    Some(CompletionBatchMemberStateV1::TransferOpen) => declared.saturating_sub(1),
+                    Some(
+                        CompletionBatchMemberStateV1::Settled
+                        | CompletionBatchMemberStateV1::Released,
+                    ) => 0,
+                };
+                Some(total.saturating_add(held))
+            })
+    }
+
+    /// Whether a member of the batch lease `acquisition` is still to be
+    /// redeemed.
+    fn batch_awaits_redemption(&self, acquisition: &CompletionLeaseAcquisitionId) -> bool {
+        let Some(value) = self.acquisitions.get(acquisition) else {
+            return false;
+        };
+        let ended = self.batch_members.get(acquisition).map_or(0, BTreeMap::len);
+        value.eligibility_envelope.operation_batch.len() > ended
+    }
+
+    /// The resource plugin's grant of `acquisition`.
+    fn resource_grant_of(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionId,
+    ) -> Result<CompletionCapacityGrantId, ResourceError> {
+        self.acquisitions
+            .get(acquisition)
+            .ok_or_else(|| {
+                ResourceError::NotFound("completion acquisition is unavailable".to_owned())
+            })?
+            .grants
+            .get(crate::PLUGIN_NAME)
+            .cloned()
+            .ok_or_else(|| {
+                ResourceError::NotFound(
+                    "completion acquisition has no authoritative resource grant".to_owned(),
+                )
+            })
+    }
+
+    /// Redeems the member of the batch lease `certificate` certifies that
+    /// settles under `operation_key`, for the operation `redeemed` (its kind,
+    /// disposition, and quantity), whose exact targets are `required_targets`.
+    /// Returns the lease's resource grant.
+    ///
+    /// The certificate must be the persisted one of an active lease, used at
+    /// its eligibility time; the member must exist, admit the operation, and
+    /// not have been redeemed or released; and every target the operation
+    /// names must be one the grant locks now: a target the lease found, or a
+    /// later revision it followed. The grant becomes `Consumed` with its
+    /// first member, and stays so until the lease completes.
+    pub(crate) fn redeem_batch_member(
+        &mut self,
+        certificate: &CompletionLeaseActivationCertificateV1,
+        at: SimTime,
+        operation_key: &ResourceOperationKey,
+        required_targets: &[CompletionLockedTargetV1],
+        redeemed: CompletionOperationBindingV1,
+    ) -> Result<CompletionCapacityGrantId, ResourceError> {
+        let mut detached = certificate.clone();
+        let recorded = std::mem::take(&mut detached.semantic_digest);
+        if recorded
+            != canonical_digest(
+                "canwu.resource.completion-activation-certificate.v1",
+                &detached,
+            )?
+        {
+            return Err(ResourceError::InvalidDefinition(
+                "completion activation certificate digest is invalid".to_owned(),
+            ));
+        }
+        if self.certificates.get(&certificate.acquisition) != Some(certificate)
+            || certificate.eligibility_time != at
+        {
+            return Err(ResourceError::VersionConflict(
+                "completion certificate is not the authoritative persisted same-time version"
+                    .to_owned(),
+            ));
+        }
+        let acquisition = self
+            .acquisitions
+            .get(&certificate.acquisition)
+            .ok_or_else(|| {
+                ResourceError::NotFound("completion acquisition is unavailable".to_owned())
+            })?;
+        if acquisition.state != CompletionLeaseAcquisitionStateV1::Activated
+            || acquisition.revision != certificate.acquisition_revision
+            || acquisition.eligibility_envelope.digest != certificate.eligibility_envelope_digest
+        {
+            return Err(ResourceError::VersionConflict(
+                "completion certificate no longer binds the authoritative acquisition".to_owned(),
+            ));
+        }
+        let member = acquisition
+            .eligibility_envelope
+            .batch_member(operation_key)
+            .ok_or_else(|| {
+                ResourceError::Authority(
+                    "the operation is not a member of its batch completion lease".to_owned(),
+                )
+            })?;
+        if !member
+            .binding
+            .admits(redeemed.kind, redeemed.disposition, Some(redeemed.quantity))
+        {
+            return Err(crate::runtime::lease_bound_elsewhere());
+        }
+        if self
+            .batch_member_state(&certificate.acquisition, operation_key)
+            .is_some()
+        {
+            return Err(ResourceError::IdempotencyConflict(
+                "the batch completion lease member was already redeemed or released".to_owned(),
+            ));
+        }
+        let grant_id = self.resource_grant_of(&certificate.acquisition)?;
+        let grant = self
+            .grants
+            .get(&grant_id)
+            .ok_or_else(|| ResourceError::NotFound("completion grant is unavailable".to_owned()))?;
+        if grant.acquisition != certificate.acquisition
+            || grant.operation_key != certificate.operation_key
+            || !certificate
+                .prepared_grants
+                .iter()
+                .any(|(prepared, _)| prepared == &grant_id)
+            || !matches!(
+                grant.state,
+                CompletionGrantStateV1::Prepared | CompletionGrantStateV1::Consumed
+            )
+        {
+            return Err(ResourceError::VersionConflict(
+                "completion certificate does not bind the exact prepared grant".to_owned(),
+            ));
+        }
+        if required_targets.is_empty()
+            || required_targets.iter().any(|target| {
+                !grant.target_versions.contains(target)
+                    || self.target_locks.get(target) != Some(&grant_id)
+            })
+        {
+            return Err(ResourceError::Authority(
+                "the batch completion lease does not lock every target of its member operation"
+                    .to_owned(),
+            ));
+        }
+        // The operation names exactly the member's targets, an account or a
+        // transfer perhaps at a revision the lease followed it to: mapped
+        // back to the revision the lease found, they are the member's.
+        let found = &certificate.locked_target_versions;
+        let named: BTreeSet<CompletionLockedTargetV1> = required_targets
+            .iter()
+            .map(|target| {
+                if is_followed_kind(target) {
+                    found
+                        .iter()
+                        .find(|candidate| target_record(candidate) == target_record(target))
+                        .cloned()
+                        .unwrap_or_else(|| target.clone())
+                } else {
+                    target.clone()
+                }
+            })
+            .collect();
+        if !named.iter().eq(member.targets.iter()) {
+            return Err(ResourceError::Authority(
+                "the operation does not name exactly the targets of its batch completion lease member"
+                    .to_owned(),
+            ));
+        }
+        let state = if redeemed.kind == crate::ResourceOperationKind::BeginTransfer {
+            CompletionBatchMemberStateV1::TransferOpen
+        } else {
+            CompletionBatchMemberStateV1::Settled
+        };
+        let grant = self
+            .grants
+            .get_mut(&grant_id)
+            .ok_or_else(|| ResourceError::NotFound("completion grant is unavailable".to_owned()))?;
+        if grant.state == CompletionGrantStateV1::Prepared {
+            grant.state = CompletionGrantStateV1::Consumed;
+            grant.revision = grant.revision.next()?;
+        }
+        self.batch_members
+            .entry(certificate.acquisition.clone())
+            .or_default()
+            .insert(operation_key.clone(), state);
+        Ok(grant_id)
+    }
+
+    /// Moves the locks of the active batch lease `acquisition` after one of
+    /// its members settled. `current` holds the revisions the member left of
+    /// the accounts and transfers it named.
+    ///
+    /// While a member is still to be redeemed, the grant also locks each of
+    /// those revisions it does not lock yet, so nothing outside the batch
+    /// changes the record before the next member. Once none is, the grant
+    /// gives up every revision it followed and keeps exactly the targets the
+    /// lease found, as a lease of one operation does.
+    pub(crate) fn follow_batch_targets(
+        &mut self,
+        acquisition: &CompletionLeaseAcquisitionId,
+        current: &[CompletionLockedTargetV1],
+    ) -> Result<(), ResourceError> {
+        if self
+            .acquisitions
+            .get(acquisition)
+            .is_none_or(|value| value.state != CompletionLeaseAcquisitionStateV1::Activated)
+        {
+            return Ok(());
+        }
+        let grant_id = self.resource_grant_of(acquisition)?;
+        let awaits = self.batch_awaits_redemption(acquisition);
+        let found: BTreeSet<CompletionLockedTargetV1> = self
+            .certificates
+            .get(acquisition)
+            .ok_or_else(|| {
+                ResourceError::InvalidDefinition(
+                    "an active batch completion lease lost its certificate".to_owned(),
+                )
+            })?
+            .locked_target_versions
+            .iter()
+            .cloned()
+            .collect();
+        let grant = self
+            .grants
+            .get_mut(&grant_id)
+            .ok_or_else(|| ResourceError::NotFound("completion grant is unavailable".to_owned()))?;
+        if awaits {
+            for target in current {
+                if target_record(target).is_none() || grant.target_versions.contains(target) {
+                    continue;
+                }
+                if self
+                    .target_locks
+                    .get(target)
+                    .is_some_and(|owner| owner != &grant_id)
+                {
+                    return Err(ResourceError::InvalidDefinition(
+                        "a revision a batch completion lease follows is locked by another grant"
+                            .to_owned(),
+                    ));
+                }
+                grant.target_versions.push(target.clone());
+                self.target_locks.insert(target.clone(), grant_id.clone());
+            }
+            grant.target_versions.sort();
+        } else {
+            let followed: Vec<_> = grant
+                .target_versions
+                .iter()
+                .filter(|target| !found.contains(*target))
+                .cloned()
+                .collect();
+            grant
+                .target_versions
+                .retain(|target| found.contains(target));
+            remove_owned_target_locks(&mut self.target_locks, &grant_id, &followed);
+        }
+        Ok(())
+    }
+
+    /// The latest revision the batch lease `acquisition` locks of the record
+    /// `found` names, when `found` is a target the lease found: the revision
+    /// an operation that names `found` settles against. `None` for any other
+    /// target or lease.
+    #[must_use]
+    pub(crate) fn batch_followed_revision(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionId,
+        found: &CompletionLockedTargetV1,
+    ) -> Option<ResourceRevision> {
+        let record = target_record(found)?;
+        if !self.is_batch(acquisition)
+            || !self
+                .certificates
+                .get(acquisition)
+                .is_some_and(|certificate| certificate.locked_target_versions.contains(found))
+        {
+            return None;
+        }
+        let grant = self
+            .grants
+            .get(&self.resource_grant_of(acquisition).ok()?)?;
+        grant
+            .target_versions
+            .iter()
+            .filter(|held| target_record(held) == Some(record))
+            .filter_map(target_revision)
+            .max()
+    }
+
+    /// Settles the `BeginTransfer` member of the batch lease `acquisition`
+    /// that settled under `operation_key`: its transfer has ended.
+    pub(crate) fn end_batch_transfer(
+        &mut self,
+        acquisition: &CompletionLeaseAcquisitionId,
+        operation_key: &ResourceOperationKey,
+    ) -> Result<(), ResourceError> {
+        let state = self
+            .batch_members
+            .get_mut(acquisition)
+            .and_then(|members| members.get_mut(operation_key))
+            .ok_or_else(|| {
+                ResourceError::InvalidDefinition(
+                    "a transfer started under a batch completion lease is not one of its members"
+                        .to_owned(),
+                )
+            })?;
+        if *state != CompletionBatchMemberStateV1::TransferOpen {
+            return Err(ResourceError::InvalidDefinition(
+                "a transfer started under a batch completion lease ended twice".to_owned(),
+            ));
+        }
+        *state = CompletionBatchMemberStateV1::Settled;
+        Ok(())
+    }
+
+    /// Completes the active batch lease `acquisition` once every member has
+    /// settled or was released: its grant completes, gives back its units and
+    /// every lock, and the lease is released. Returns whether it completed
+    /// now.
+    pub(crate) fn finish_batch_if_closed(
+        &mut self,
+        acquisition: &CompletionLeaseAcquisitionId,
+    ) -> Result<bool, ResourceError> {
+        let Some(value) = self.acquisitions.get(acquisition) else {
+            return Ok(false);
+        };
+        if value.state != CompletionLeaseAcquisitionStateV1::Activated {
+            return Ok(false);
+        }
+        let states = self.batch_members.get(acquisition);
+        let closed = value
+            .eligibility_envelope
+            .operation_batch
+            .iter()
+            .all(|member| {
+                states
+                    .and_then(|states| states.get(&member.operation_key))
+                    .is_some_and(|state| *state != CompletionBatchMemberStateV1::TransferOpen)
+            });
+        if !closed {
+            return Ok(false);
+        }
+        let grant_id = self.resource_grant_of(acquisition)?;
+        self.complete_grant(acquisition, &grant_id)?;
+        Ok(true)
+    }
+
+    /// A `Release` of the batch lease `request.acquisition` after some of its
+    /// members were redeemed: every member still to be redeemed is given up,
+    /// the grant keeps only the targets the lease found that a member not
+    /// given up names (the others are free at once), and the lease
+    /// completes unless a transfer one of its members started is still open,
+    /// in which case it completes when the last such transfer ends. Returns
+    /// whether it completed now. A batch lease none of whose members was
+    /// redeemed is released as any other ([`Self::release_capacity`]).
+    pub(crate) fn release_batch(
+        &mut self,
+        request: &ReleaseCompletionCapacityV1,
+    ) -> Result<bool, ResourceError> {
+        let acquisition = self.acquisitions.get(&request.acquisition).ok_or_else(|| {
+            ResourceError::NotFound("completion acquisition is unavailable".to_owned())
+        })?;
+        let grant = self
+            .grants
+            .get(&request.grant)
+            .ok_or_else(|| ResourceError::NotFound("completion grant is unavailable".to_owned()))?;
+        if acquisition.revision != request.expected_acquisition_revision
+            || grant.revision != request.expected_grant_revision
+            || grant.acquisition != request.acquisition
+        {
+            return Err(ResourceError::VersionConflict(
+                "completion release exact acquisition or grant differs".to_owned(),
+            ));
+        }
+        if grant.state != CompletionGrantStateV1::Consumed
+            || acquisition.state != CompletionLeaseAcquisitionStateV1::Activated
+        {
+            self.release_capacity(request)?;
+            return Ok(false);
+        }
+        let pending: Vec<_> = acquisition
+            .eligibility_envelope
+            .operation_batch
+            .iter()
+            .map(|member| member.operation_key.clone())
+            .filter(|key| self.batch_member_state(&request.acquisition, key).is_none())
+            .collect();
+        let states = self
+            .batch_members
+            .entry(request.acquisition.clone())
+            .or_default();
+        for key in pending {
+            states.insert(key, CompletionBatchMemberStateV1::Released);
+        }
+        self.follow_batch_targets(&request.acquisition, &[])?;
+        self.drop_released_targets(&request.acquisition)?;
+        self.finish_batch_if_closed(&request.acquisition)
+    }
+
+    /// The found targets of the batch lease `acquisition` that only released
+    /// members name, which no member can redeem any more.
+    fn released_only_targets(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionV1,
+    ) -> BTreeSet<CompletionLockedTargetV1> {
+        let states = self.batch_members.get(&acquisition.id);
+        let released = |member: &CompletionBatchMemberV1| {
+            states.and_then(|states| states.get(&member.operation_key))
+                == Some(&CompletionBatchMemberStateV1::Released)
+        };
+        let kept: BTreeSet<_> = acquisition
+            .eligibility_envelope
+            .operation_batch
+            .iter()
+            .filter(|member| !released(member))
+            .flat_map(|member| member.targets.iter())
+            .collect();
+        acquisition
+            .eligibility_envelope
+            .operation_batch
+            .iter()
+            .filter(|member| released(member))
+            .flat_map(|member| member.targets.iter())
+            .filter(|target| !kept.contains(target))
+            .cloned()
+            .collect()
+    }
+
+    /// Gives up the locks of the batch lease `acquisition` on the targets
+    /// only its released members name, so another lease may take them at
+    /// once, while a transfer a member started keeps the lease active.
+    fn drop_released_targets(
+        &mut self,
+        acquisition: &CompletionLeaseAcquisitionId,
+    ) -> Result<(), ResourceError> {
+        let Some(value) = self.acquisitions.get(acquisition) else {
+            return Ok(());
+        };
+        let dropped: Vec<_> = self.released_only_targets(value).into_iter().collect();
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let grant_id = self.resource_grant_of(acquisition)?;
+        let grant = self
+            .grants
+            .get_mut(&grant_id)
+            .ok_or_else(|| ResourceError::NotFound("completion grant is unavailable".to_owned()))?;
+        grant
+            .target_versions
+            .retain(|target| !dropped.contains(target));
+        remove_owned_target_locks(&mut self.target_locks, &grant_id, &dropped);
+        Ok(())
+    }
     /// Admits the acquisition `request` names under the partition of its
     /// holder and operation namespace in `budget`, which must hold every
     /// partition (a whole budget), and starts or advances that partition's
@@ -1722,7 +2788,7 @@ impl CompletionLeaseBookV1 {
     ) -> Result<CompletionLeaseAcquisitionV1, ResourceError> {
         budget.validate()?;
         request.eligibility_envelope.validate()?;
-        request.recipe.validate()?;
+        request.recipe.validate_for(&request.eligibility_envelope)?;
         if request.expected_participants.is_empty()
             || request.expected_participants.len() > MAX_GRANTS_PER_ACQUISITION
         {
@@ -1730,6 +2796,7 @@ impl CompletionLeaseBookV1 {
                 "completion lease participant count is invalid".to_owned(),
             ));
         }
+        validate_batch_lease(&request)?;
         let recipe_digest = request.recipe.digest()?;
         if let Some(existing) = self.acquisitions.get(&request.id) {
             if existing.operation_key == request.operation_key
@@ -1801,7 +2868,7 @@ impl CompletionLeaseBookV1 {
                 "completion lease pending-admission capacity is exhausted".to_owned(),
             ));
         }
-        let units = request.recipe.canonical_units()?;
+        let units = request.recipe.units_for(&request.eligibility_envelope)?;
         if request.policy_class == CompletionPolicyClassV1::Guaranteed
             && units > partition.guaranteed_units
         {
@@ -1931,7 +2998,9 @@ impl CompletionLeaseBookV1 {
             ));
         }
         let recipe_digest = acquisition.recipe.digest()?;
-        let units = acquisition.recipe.canonical_units()?;
+        let units = acquisition
+            .recipe
+            .units_for(&acquisition.eligibility_envelope)?;
         if let Some(existing) = self.grants.get(&request.grant_id) {
             if existing.acquisition == request.acquisition
                 && existing.owner_plugin == request.owner_plugin
@@ -2904,8 +3973,13 @@ impl CompletionLeaseBookV1 {
         }
         for (id, acquisition) in &self.acquisitions {
             acquisition.eligibility_envelope.validate()?;
-            acquisition.recipe.validate()?;
+            acquisition
+                .recipe
+                .validate_for(&acquisition.eligibility_envelope)?;
+            let batch = &acquisition.eligibility_envelope.operation_batch;
             if id != &acquisition.id
+                || (!batch.is_empty()
+                    && batch_lease_can_fit(batch) != Ok(acquisition.recipe.receipts))
                 || acquisition.recipe_digest != acquisition.recipe.digest()?
                 || acquisition.expected_participants.len() > MAX_GRANTS_PER_ACQUISITION
                 || acquisition
@@ -3006,8 +4080,173 @@ impl CompletionLeaseBookV1 {
                 ));
             }
         }
+        self.validate_batch_members()
+    }
+
+    /// Checks the batch member states against the leases they belong to: a
+    /// listed lease is held and binds a batch, lists only its own members,
+    /// and lists any only once it is active, its grant consumed or completed.
+    fn validate_batch_members(&self) -> Result<(), ResourceError> {
+        for (acquisition_id, states) in &self.batch_members {
+            let valid = !states.is_empty()
+                && self
+                    .acquisitions
+                    .get(acquisition_id)
+                    .is_some_and(|acquisition| {
+                        matches!(
+                            acquisition.state,
+                            CompletionLeaseAcquisitionStateV1::Activated
+                                | CompletionLeaseAcquisitionStateV1::Released
+                        ) && states
+                            .keys()
+                            .all(|key| acquisition.eligibility_envelope.batch_member(key).is_some())
+                            && acquisition
+                                .grants
+                                .get(crate::PLUGIN_NAME)
+                                .and_then(|grant| self.grants.get(grant))
+                                .is_some_and(|grant| {
+                                    matches!(
+                                        grant.state,
+                                        CompletionGrantStateV1::Consumed
+                                            | CompletionGrantStateV1::Completed
+                                    )
+                                })
+                    });
+            if !valid {
+                return Err(ResourceError::InvalidDefinition(
+                    "completion batch member states do not belong to a batch lease the book holds"
+                        .to_owned(),
+                ));
+            }
+        }
+        for (id, acquisition) in &self.acquisitions {
+            if acquisition.eligibility_envelope.operation_batch.is_empty() {
+                continue;
+            }
+            self.validate_batch_lease_state(id, acquisition)?;
+        }
         Ok(())
     }
+
+    /// Checks one batch lease against its member states and its grant's
+    /// locks: an active lease whose grant is consumed has redeemed a member,
+    /// one whose grant is not has redeemed none, and a completed one has
+    /// closed every member; the grant locks, besides what the lease found,
+    /// only later revisions of the accounts and transfers it found, and
+    /// those only while a member awaits redemption.
+    fn validate_batch_lease_state(
+        &self,
+        id: &CompletionLeaseAcquisitionId,
+        acquisition: &CompletionLeaseAcquisitionV1,
+    ) -> Result<(), ResourceError> {
+        let invalid = |reason: &str| {
+            Err(ResourceError::InvalidDefinition(format!(
+                "completion batch lease state is invalid: {reason}"
+            )))
+        };
+        let states = self.batch_members.get(id);
+        let Some(grant) = acquisition
+            .grants
+            .get(crate::PLUGIN_NAME)
+            .and_then(|grant| self.grants.get(grant))
+        else {
+            return if states.is_some() {
+                invalid("member states without a resource grant")
+            } else {
+                Ok(())
+            };
+        };
+        match (acquisition.state, grant.state) {
+            (CompletionLeaseAcquisitionStateV1::Activated, CompletionGrantStateV1::Consumed) => {
+                if states.is_none() {
+                    return invalid("a consumed grant without a redeemed member");
+                }
+                let Some(certificate) = self.certificates.get(id) else {
+                    return invalid("an active lease without its certificate");
+                };
+                let found = &certificate.locked_target_versions;
+                let awaits = self.batch_awaits_redemption(id);
+                for target in grant
+                    .target_versions
+                    .iter()
+                    .filter(|held| !found.contains(held))
+                {
+                    let follows_found = is_followed_kind(target)
+                        && found.iter().any(|candidate| {
+                            target_record(candidate) == target_record(target)
+                                && target_revision(candidate) < target_revision(target)
+                        });
+                    if !awaits || !follows_found {
+                        return invalid(
+                            "the grant locks a revision the lease did not find or no longer follows",
+                        );
+                    }
+                }
+                // A `Release` gave up the targets only released members name;
+                // every other target the lease found stays locked.
+                let released_only = self.released_only_targets(acquisition);
+                if found.iter().any(|target| {
+                    grant.target_versions.contains(target) == released_only.contains(target)
+                }) {
+                    return invalid(
+                        "the grant gave up a target the lease found, or kept one only released members name",
+                    );
+                }
+            }
+            (CompletionLeaseAcquisitionStateV1::Released, CompletionGrantStateV1::Completed) => {
+                let closed =
+                    acquisition
+                        .eligibility_envelope
+                        .operation_batch
+                        .iter()
+                        .all(|member| {
+                            states
+                                .and_then(|states| states.get(&member.operation_key))
+                                .is_some_and(|state| {
+                                    *state != CompletionBatchMemberStateV1::TransferOpen
+                                })
+                        });
+                if !closed {
+                    return invalid("a completed lease with a member still open");
+                }
+            }
+            _ => {
+                if states.is_some() {
+                    return invalid("member states on a lease that redeemed none");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Refuses a batch lease ([`EligibilityEnvelopeV1::operation_batch`]) with
+/// another participant than the resource plugin, or whose recipe does not
+/// reserve exactly the terminal records its lifecycle writes as reserved
+/// work ([`batch_lease_can_fit`]): each member's
+/// ([`CompletionBatchMemberV1::terminal_records`]), and a closing
+/// `Release`'s ([`COMPLETION_BATCH_LEASE_RECORDS`]).
+fn validate_batch_lease(request: &RequestCompletionLeaseV1) -> Result<(), ResourceError> {
+    let members = &request.eligibility_envelope.operation_batch;
+    if members.is_empty() {
+        return Ok(());
+    }
+    if request.expected_participants.len() != 1
+        || !request.expected_participants.contains(crate::PLUGIN_NAME)
+    {
+        return Err(ResourceError::InvalidDefinition(
+            "a batch completion lease has the resource plugin as its only participant".to_owned(),
+        ));
+    }
+    let needed = batch_lease_can_fit(members)
+        .map_err(|reason| ResourceError::LimitExceeded(reason.to_string()))?;
+    if request.recipe.receipts != needed {
+        return Err(ResourceError::LimitExceeded(format!(
+            "a batch completion lease reserves exactly the {needed} terminal records its members and its release write, not {}",
+            request.recipe.receipts
+        )));
+    }
+    Ok(())
 }
 
 /// A held, prepared, or consumed external participant: one that may still

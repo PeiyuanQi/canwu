@@ -11,12 +11,16 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
+mod arrivals;
 mod encoding;
 #[cfg(test)]
 mod equivalence;
 mod ledger;
 mod projection;
 
+pub use arrivals::{
+    KnowledgeArrival, KnowledgeArrivalCursor, KnowledgeArrivalPage, StagedKnowledgeArrivals,
+};
 pub use encoding::{KnowledgeBodyDigest, KnowledgeEncodingError};
 pub use ledger::{
     BodiesById, CurrentRecords, HolderEntriesIter, HolderLedger, HolderLedgers, HolderLedgersIter,
@@ -759,6 +763,8 @@ pub(crate) mod visits {
         pub(crate) static PAGE_ENTRIES: Cell<u64> = const { Cell::new(0) };
         /// Entry views hashed into a projection root.
         pub(crate) static VIEWS_HASHED: Cell<u64> = const { Cell::new(0) };
+        /// Arrival-index entries, committed or staged, an arrivals read visited.
+        pub(crate) static ARRIVAL_ENTRIES: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn page_entry() {
@@ -769,15 +775,25 @@ pub(crate) mod visits {
         VIEWS_HASHED.set(VIEWS_HASHED.get() + 1);
     }
 
-    /// Zeroes both counts.
+    pub(crate) fn arrival_entry() {
+        ARRIVAL_ENTRIES.set(ARRIVAL_ENTRIES.get() + 1);
+    }
+
+    /// Zeroes every count.
     pub(crate) fn reset() {
         PAGE_ENTRIES.set(0);
         VIEWS_HASHED.set(0);
+        ARRIVAL_ENTRIES.set(0);
     }
 
     /// `(page entries, views hashed)` since the last reset.
     pub(crate) fn counts() -> (u64, u64) {
         (PAGE_ENTRIES.get(), VIEWS_HASHED.get())
+    }
+
+    /// Arrival entries read since the last reset.
+    pub(crate) fn arrival_entries() -> u64 {
+        ARRIVAL_ENTRIES.get()
     }
 }
 
@@ -788,6 +804,9 @@ pub(crate) mod visits {
 
     #[inline(always)]
     pub(crate) const fn view_hashed() {}
+
+    #[inline(always)]
+    pub(crate) const fn arrival_entry() {}
 }
 
 pub(crate) fn to_view(

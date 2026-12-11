@@ -1,4 +1,7 @@
-use super::{CanwuError, ErrorCode, EvaluationLimitsV1, SimDuration, canonical_hash};
+use super::{
+    CanwuError, ErrorCode, EvaluationLimitsV1, MAX_RECORD_CHANGE_WINDOW, SimDuration,
+    canonical_hash,
+};
 use canwu_core::{EntityRef, PersonId};
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +21,11 @@ fn is_default_request_outcome_retention(retention: &SimDuration) -> bool {
 
 const fn default_request_outcome_retention() -> SimDuration {
     DEFAULT_REQUEST_OUTCOME_RETENTION
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_window(window: &u32) -> bool {
+    *window == 0
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -114,6 +122,16 @@ pub struct RunConfiguration {
         skip_serializing_if = "is_default_request_outcome_retention"
     )]
     pub request_outcome_retention: SimDuration,
+    /// How many of the latest settled boundaries the run indexes the
+    /// domain-record changes of, by kind, for
+    /// [`crate::SimulationView::domain_record_changes_of_kind`] and
+    /// [`crate::SimulationView::domain_record_kinds_changed`]. Zero, the
+    /// default, keeps no index: the run pays nothing and those reads answer
+    /// only for the latest settled boundary. From zero to
+    /// [`MAX_RECORD_CHANGE_WINDOW`]; omitted from the wire, and so from the
+    /// configuration hash, at zero.
+    #[serde(default, skip_serializing_if = "is_zero_window")]
+    pub record_change_window: u32,
 }
 
 /// Command-relevant policy deliberately omits run purpose, observation, and
@@ -161,6 +179,7 @@ impl RunConfiguration {
             require_idempotency_keys: true,
             evaluation_limits: EvaluationLimitsV1::DEFAULT,
             request_outcome_retention: DEFAULT_REQUEST_OUTCOME_RETENTION,
+            record_change_window: 0,
         }
     }
 
@@ -180,6 +199,7 @@ impl RunConfiguration {
             require_idempotency_keys: true,
             evaluation_limits: EvaluationLimitsV1::DEFAULT,
             request_outcome_retention: DEFAULT_REQUEST_OUTCOME_RETENTION,
+            record_change_window: 0,
         }
     }
 
@@ -210,6 +230,7 @@ impl RunConfiguration {
             require_idempotency_keys: true,
             evaluation_limits: EvaluationLimitsV1::DEFAULT,
             request_outcome_retention: DEFAULT_REQUEST_OUTCOME_RETENTION,
+            record_change_window: 0,
         }
     }
 
@@ -225,6 +246,14 @@ impl RunConfiguration {
     #[must_use]
     pub const fn with_request_outcome_retention(mut self, retention: SimDuration) -> Self {
         self.request_outcome_retention = retention;
+        self
+    }
+
+    /// Replaces how many of the latest settled boundaries the run indexes
+    /// the domain-record changes of ([`Self::record_change_window`]).
+    #[must_use]
+    pub const fn with_record_change_window(mut self, window: u32) -> Self {
+        self.record_change_window = window;
         self
     }
 
@@ -260,6 +289,11 @@ impl RunConfiguration {
             return invalid_configuration(
                 "the request outcome retention must be from zero to 366 days",
             );
+        }
+        if self.record_change_window > MAX_RECORD_CHANGE_WINDOW {
+            return invalid_configuration(format!(
+                "the record change window must be from zero to {MAX_RECORD_CHANGE_WINDOW} boundaries"
+            ));
         }
 
         match self.seat {
@@ -450,6 +484,16 @@ impl RunConfigurationSnapshot {
             Self::CompatibilityV1 | Self::ManifestOnlyV1 | Self::LegacyUnspecified => {
                 DEFAULT_REQUEST_OUTCOME_RETENTION
             }
+        }
+    }
+
+    /// How many of the latest settled boundaries the run indexes the
+    /// domain-record changes of; undeclared provenance keeps no index.
+    #[must_use]
+    pub const fn record_change_window(&self) -> u32 {
+        match self {
+            Self::Declared(configuration) => configuration.record_change_window,
+            Self::CompatibilityV1 | Self::ManifestOnlyV1 | Self::LegacyUnspecified => 0,
         }
     }
 

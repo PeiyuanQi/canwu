@@ -2,11 +2,13 @@
 //! holder that holds a body, the derived current-record and page indexes, the
 //! running projection hash, and the chunked commitment.
 
+use crate::arrivals::{self, ArrivalIndex, LazyArrivals, StagedKnowledgeArrivals};
 use crate::encoding::{self, IndexKey};
 use crate::projection::{PROJECTION_CHECKPOINT_VIEWS, ProjectionState};
 use crate::{
-    HolderEntry, KnowledgeBodyDigest, KnowledgeLedgerError, KnowledgeQueryError, KnowledgeRecord,
-    KnowledgeRecordBody, KnowledgeRecordView, KnowledgeSubject,
+    HolderEntry, KnowledgeArrivalCursor, KnowledgeArrivalPage, KnowledgeBodyDigest,
+    KnowledgeLedgerError, KnowledgeQueryError, KnowledgeRecord, KnowledgeRecordBody,
+    KnowledgeRecordView, KnowledgeSubject,
 };
 use canwu_core::collections::{PersistentOrdMap, PersistentOrdSet, ord_map, ord_set};
 use canwu_core::{
@@ -185,6 +187,15 @@ struct LocalSlot {
 /// that does not resolve within its holder, and a duplicate or unordered body
 /// or holder.
 ///
+/// Beside the holders, the ledgers keep an arrival index: every held entry
+/// of every holder by schema, learned time, holder, and local ID, so
+/// [`Self::arrivals`] answers which holders learned a record of a schema
+/// after a cut without opening a holder ledger. Like each holder's own
+/// indexes, it is derived from the entries, kept up to date by every
+/// insertion and removal, and neither encoded nor committed. Ledgers made
+/// empty keep it from the start; decoded ledgers build it from their entries
+/// on their first arrivals read, so a snapshot load builds it once.
+///
 /// Iteration is forward only: no iterator of this module implements
 /// `DoubleEndedIterator`.
 #[derive(Clone, Default)]
@@ -197,6 +208,8 @@ pub struct HolderLedgers {
     entry_count: usize,
     /// Holders whose cached commitment roots are stale.
     stale: PersistentOrdSet<KnowledgeHolderRef>,
+    /// Every held entry by schema, learned time, holder, and local ID.
+    arrivals: LazyArrivals,
 }
 
 /// One holder's entries, keyed by global record ID, with their stored local
@@ -223,6 +236,10 @@ pub struct HolderLedgers {
 #[derive(Clone)]
 pub struct HolderLedger {
     holder: KnowledgeHolderRef,
+    /// The holder again, shared with every arrival-index key of this
+    /// holder's entries; `holder` stays a plain field so that
+    /// [`Self::holder`] stays `const`.
+    shared_holder: Arc<KnowledgeHolderRef>,
     holder_key: [u8; 32],
     entries: PersistentOrdMap<KnowledgeRecordId, Arc<StoredEntry>>,
     /// Entries by local ID, with each entry's leaf hash.
@@ -273,6 +290,21 @@ impl HolderLedgers {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Ledgers that hold no record and keep no arrival index until their
+    /// first arrivals read, which builds it from the entries then held. A
+    /// rebuild that replays a long history (the snapshot load's journal
+    /// rebuild) starts here, so it pays for the held entries once instead of
+    /// one index insertion per entry ever written and one removal per entry
+    /// retired.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_unindexed() -> Self {
+        Self {
+            arrivals: LazyArrivals::unbuilt(),
+            ..Self::default()
+        }
     }
 
     /// Whether no holder is listed. A holder is listed once it has held an
@@ -398,15 +430,26 @@ impl HolderLedgers {
         let digest = KnowledgeBodyDigest::of(&body).expect("a knowledge body encodes as JSON");
         let shared = SharedBody::new(Arc::new(body), digest);
         let ledger = self.holder_entry(&holder);
+        let local = ledger.next_local;
+        let shared_holder = Arc::clone(&ledger.shared_holder);
         let entry = HolderEntry {
             record: shared.body.id,
-            local: HolderKnowledgeRecordId::new(ledger.next_local),
+            local: HolderKnowledgeRecordId::new(local),
             supersedes,
             contradicts,
         };
         ledger
             .insert_entry(&shared, entry, false)
             .expect("the next local ID of a holder that does not hold the ID is in order");
+        if let Some(index) = self.arrivals.get_mut() {
+            index.add(
+                &shared.body.schema,
+                shared.body.learned_at,
+                &shared_holder,
+                local,
+                shared.body.id,
+            );
+        }
         self.add_body(shared, 1);
         self.entry_count += 1;
         self.stale.insert(holder);
@@ -546,6 +589,12 @@ impl HolderLedgers {
             for (entry, shared) in entries.iter().zip(&shared) {
                 ledger.insert_entry(shared, entry.clone(), false)?;
             }
+            let shared_holder = Arc::clone(&ledger.shared_holder);
+            if let Some(index) = self.arrivals.get_mut() {
+                for (entry, shared) in entries.iter().zip(&shared) {
+                    index.add_entry(&shared_holder, entry, &shared.body);
+                }
+            }
             self.entry_count += entries.len();
             self.stale.insert(holder.clone());
         }
@@ -570,6 +619,14 @@ impl HolderLedgers {
     ) -> Option<HolderEntry> {
         let ledger = Arc::make_mut(self.holders.get_mut(holder)?);
         let (shared, entry) = ledger.remove_entry(id)?;
+        if let Some(index) = self.arrivals.get_mut() {
+            index.remove(
+                &shared.body.schema,
+                shared.body.learned_at,
+                &ledger.shared_holder,
+                entry.local.get(),
+            );
+        }
         self.entry_count = self.entry_count.saturating_sub(1);
         self.stale.insert(holder.clone());
         let unheld = self.bodies.get_mut(&id).is_some_and(|slot| {
@@ -672,6 +729,109 @@ impl HolderLedgers {
             && self.namespaces.ptr_eq(&other.namespaces)
     }
 
+    /// One page of which holders learned a record of `schemas` (every schema
+    /// when empty) strictly after `learned_after`: each held entry as a
+    /// [`crate::KnowledgeArrival`] (holder, global and local ID, schema,
+    /// learned time), never a payload. Entries come in holder order, then
+    /// each holder's page order (learned time, then local ID), after the
+    /// cursor `after`. `staged` adds the entries a settling boundary staged
+    /// with same-boundary visibility, as
+    /// [`crate::KnowledgeSnapshot::query_with_overlay`] does for one holder.
+    ///
+    /// The page is exactly the union, over every holder, of a
+    /// [`crate::KnowledgeHistoryView::FullHistory`] knowledge query with the
+    /// same schemas and `learned_after`: an entry that has left its holder
+    /// (retired or removed) is not listed, and a superseded entry still held
+    /// is.
+    ///
+    /// # Cut rule
+    ///
+    /// The cut is a learned time. An entry's learned time is the time of the
+    /// boundary that published it, in whole minutes, so nothing is learned
+    /// strictly between two boundary times; but entries learned at a time `T` can
+    /// commit after a reader at `T` ran: those published in phase 13, those with
+    /// next-boundary visibility, and those of a later boundary at the same instant
+    /// `T`. So a reader that cut at the time of its last read would lose them.
+    ///
+    /// The rule: a reader whose last read was at a boundary of time `T` reads
+    /// next with `learned_after` one minute before `T`
+    /// (`SimTime::from_minutes(T.as_minutes() - 1)`), so the read returns every
+    /// arrival learned at `T` or later. It must remember every (holder, record)
+    /// pair it has seen with a learned time of `T`, seen at any of its reads at
+    /// any boundary at `T`, not only the last one, and drop those pairs from
+    /// what the read returns. Pairs learned before `T` may be forgotten. A
+    /// first read uses `SimTime::from_minutes(i64::MIN)` and remembers nothing.
+    /// Read so, every entry held at a read is reported once, at the first read
+    /// that sees it, whatever the boundary instants. An entry that leaves its
+    /// holder (retired or removed) before any read sees it is never reported.
+    ///
+    /// A cursor is valid only within the view, and so the handler call, that
+    /// returned it: it pages one read and carries no read cut. Kept across
+    /// boundaries it would continue by position and skip the later arrivals of
+    /// every holder before it.
+    ///
+    /// # Cost
+    ///
+    /// The read never opens a holder ledger. Per page, it seeks in the
+    /// arrival index (and in `staged`) once for each (named schema, instant
+    /// after the cut) that holds an entry, plus once to find there is no
+    /// further instant, and in each such instant once more to the page
+    /// window (past the cursor), then reads at most `limit + 2` entries of
+    /// it. A schema with no arrival after the cut costs one seek, and a page
+    /// never re-reads the entries before its cursor. The cost scales with
+    /// every holder's arrivals of the named schemas after the cut, not with
+    /// a roster of holders a reader cares about. Decoded ledgers build the
+    /// index on their first read, once, from every entry.
+    ///
+    /// # Errors
+    ///
+    /// [`KnowledgeQueryError::InvalidLimit`] for a page of zero entries or
+    /// more than [`crate::MAX_KNOWLEDGE_PAGE_SIZE`].
+    pub fn arrivals(
+        &self,
+        schemas: &[KnowledgeSchemaId],
+        learned_after: SimTime,
+        after: Option<&KnowledgeArrivalCursor>,
+        limit: u32,
+        staged: Option<&StagedKnowledgeArrivals>,
+    ) -> Result<KnowledgeArrivalPage, KnowledgeQueryError> {
+        arrivals::arrivals_page(
+            self.arrival_index(),
+            schemas,
+            learned_after,
+            after,
+            limit,
+            staged,
+        )
+    }
+
+    /// The arrival index, built from every held entry if it is not yet.
+    fn arrival_index(&self) -> &ArrivalIndex {
+        self.arrivals.get_or_build(|| {
+            let mut index = ArrivalIndex::default();
+            for ledger in self.holders.values() {
+                for stored in ledger.entries.values() {
+                    index.add_entry(&ledger.shared_holder, &stored.entry, &stored.shared.body);
+                }
+            }
+            index
+        })
+    }
+
+    /// Whether the arrival index is built.
+    #[cfg(test)]
+    pub(crate) fn arrival_index_built(&self) -> bool {
+        self.arrivals.is_built()
+    }
+
+    /// The arrival index's entry and (schema, learned time) group counts,
+    /// building it if it is not yet.
+    #[cfg(test)]
+    pub(crate) fn arrival_index_counts(&self) -> (usize, usize) {
+        let index = self.arrival_index();
+        (index.len(), index.group_count())
+    }
+
     /// The ledgers with `staged` entries of one holder added for a read, as a
     /// settling boundary's overlay. The result's commitment is meaningless:
     /// the staged bodies are not hashed.
@@ -684,6 +844,11 @@ impl HolderLedgers {
         if staged.is_empty() {
             return Ok(merged);
         }
+        // Only holder queries read the merged copy; an arrivals read inside
+        // a boundary takes the staged arrival index instead. So the merged
+        // copy does not file its staged entries, and drops the index it
+        // cloned, which would miss them: a read of it would build its own.
+        merged.arrivals = LazyArrivals::unbuilt();
         // The merged ledger's own projection hash is never read: a read cut
         // takes the committed holder's. Marking it stale keeps the staged
         // entries from extending it.
@@ -729,6 +894,7 @@ impl HolderLedger {
         let holder_key = encoding::holder_key(&holder);
         let projection = Projection::new(&holder);
         Self {
+            shared_holder: Arc::new(holder.clone()),
             holder,
             holder_key,
             entries: PersistentOrdMap::new(),
@@ -1736,7 +1902,9 @@ struct LedgersWire {
 impl<'de> Deserialize<'de> for HolderLedgers {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = LedgersWire::deserialize(deserializer)?;
-        let mut ledgers = Self::new();
+        // Built on the first arrivals read: a load whose copy is replaced
+        // never builds it.
+        let mut ledgers = Self::new_unindexed();
         let mut shared = BTreeMap::<KnowledgeRecordId, (Arc<SharedBody>, u32)>::new();
         let mut previous = None;
         for body in wire.bodies {
@@ -1998,6 +2166,7 @@ mod tests {
             vec![subject(3), subject(1), subject(2)],
         ];
         assert_eq!(ledgers.len(), model.holders.len());
+        assert_eq!(arrivals(ledgers), model_arrivals(model));
         for (holder, (next_local, entries)) in &model.holders {
             let ledger = ledgers.get(holder).expect("a holder stays listed");
             assert_eq!(ledger.next_local().get(), *next_local);
@@ -2019,6 +2188,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every arrival the ledgers list after the earliest time, page by page,
+    /// as `(holder, local ID, global ID, schema)`.
+    fn arrivals(
+        ledgers: &HolderLedgers,
+    ) -> Vec<(
+        KnowledgeHolderRef,
+        u64,
+        KnowledgeRecordId,
+        KnowledgeSchemaId,
+    )> {
+        let mut listed = Vec::new();
+        let mut after = None;
+        loop {
+            let page = ledgers
+                .arrivals(
+                    &[],
+                    SimTime::from_minutes(i64::MIN),
+                    after.as_ref(),
+                    97,
+                    None,
+                )
+                .unwrap();
+            listed.extend(page.arrivals.into_iter().map(|arrival| {
+                assert_eq!(arrival.learned_at, SimTime::EPOCH);
+                (
+                    arrival.holder,
+                    arrival.local.get(),
+                    arrival.record,
+                    arrival.schema,
+                )
+            }));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return listed,
+            }
+        }
+    }
+
+    /// Every entry the model holds, in holder order and then local order:
+    /// every entry is learned at the epoch, so that is a page's order.
+    fn model_arrivals(
+        model: &Model,
+    ) -> Vec<(
+        KnowledgeHolderRef,
+        u64,
+        KnowledgeRecordId,
+        KnowledgeSchemaId,
+    )> {
+        let mut listed = Vec::new();
+        for (holder, (_, entries)) in &model.holders {
+            let mut held: Vec<_> = entries
+                .iter()
+                .map(|(id, entry)| {
+                    (
+                        holder.clone(),
+                        entry.local,
+                        *id,
+                        KnowledgeSchemaId::new(entry.kind.clone(), 1),
+                    )
+                })
+                .collect();
+            held.sort_by_key(|(_, local, _, _)| *local);
+            listed.extend(held);
+        }
+        listed
     }
 
     fn current(

@@ -542,8 +542,18 @@ with a machine-validated payload and declared core/component access.
   `cohesion.confusion_per_day` (it replaces `confusion`) to what one source
   of `order_confusion` costs per day of fighting; the plugin charges it by
   the time fought, and a custom `StepResolver` must not charge it. Payloads
-  use `SCHEMA_VERSION` (3); an engagement side literal adds
-  `confusion_carry: 0` and `confusion_paid_to` at the opening time.
+  use `SCHEMA_VERSION` (4 since 0.31.0); an engagement side literal adds
+  `confusion_carry: 0` and `confusion_paid_to` at the opening time. Since
+  0.31.0: only a trusted issuer (the host) sets a crossing's `wave_men`
+  (on `OrderCrossingV1` or `ReviseCrossing`; `None` is the rulebook's
+  figure, and zero passes the slot) and its `intercept_sum_bp`
+  (`ReviseCrossing` only, 5,000 or more), the sum that
+  `InterceptMode::RunningSum` moves. The engine keeps no memory per ferry:
+  for every new crossing at a ferry where a cut or a running sum stands,
+  revise it before its first wave, order it yourself, or set the
+  rulebook's `CrossingRulesV1.wave_awaits_host`, under which a crossing
+  lands nothing until you set its `wave_men`. Rebuild every rulebook with
+  that field. See `docs/proposals/crossing-running-sum-and-wave-capacity.md`.
 - Society (0.18.0): author intergroup relations with
   `IntergroupRelations::into_record` beside the root, revise many per
   packet with `intergroup_relation_revision_v1` (each change names the edge
@@ -610,7 +620,7 @@ with a machine-validated payload and declared core/component access.
   cycle's figures from old records). These three knobs are plugin identity:
   choose them before the first boundary. Reports are `fiscal_report` schema
   version 6 (0.18.0, a compact part payload that `FiscalReportPart`
-  decodes); the plugin is `0.7.0-experimental`.
+  decodes); the plugin is `0.8.0-experimental`.
 
 ## Publish knowledge from a plugin (0.17.0)
 

@@ -524,6 +524,8 @@ fn a_force_that_reaches_the_far_bank_resists_the_landing() {
         interceptor: None,
         night: None,
         defenders: Some(forces.iter().map(|value| force_id(value)).collect()),
+        wave_men: None,
+        intercept_sum_bp: None,
     };
     let arrival = place("blue-5", 4, &host.canwu);
     let commands: Vec<(Issuer, MilitaryCommandV1)> = vec![
@@ -540,6 +542,7 @@ fn a_force_that_reaches_the_far_bank_resists_the_landing() {
                 inputs: [condition("march", 800), condition("defend", 700)],
                 environment: environment(false),
                 interceptor: None,
+                wave_men: None,
             })),
         ),
         // The bank's own controller names the force that arrived there; a

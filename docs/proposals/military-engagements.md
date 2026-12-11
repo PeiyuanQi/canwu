@@ -308,7 +308,8 @@ pub struct CombatRulebookV1 {
         sortie_terrain: TerrainClassId },
     pub crossing: CrossingRulesV1 { wave_minutes: u32, wave_men: u64, hard_river_wave_bp: u32, bridgehead_secure_men: u64,
         terrain: TerrainClassId, intercept: InterceptRuleV1 { min_control_bp: u32, control_weight: u32, scout_weight: u32,
-            concealment: BTreeMap<ConcealmentClassId, u32>, night_concealment: u32, threshold_bp: u32, mode: InterceptMode /* Threshold | KeyedDraw */ } },
+            concealment: BTreeMap<ConcealmentClassId, u32>, night_concealment: u32, threshold_bp: u32, mode: InterceptMode /* Threshold | KeyedDraw | RunningSum (since 0.31.0) */ },
+        wave_awaits_host: bool /* since 0.31.0; false when missing */ },
     pub limits: CombatLimitsV1,           // below
 }
 pub struct PostureModifierV1 { pub attacker: PostureId, pub defender: PostureId, pub fort: FortState /* Any | Closed | Open */, pub bp: u32 }
@@ -422,8 +423,8 @@ resend of an applied command is refused by its stale host revision.
 | `ReviseSiege { siege, expected_host_revision, supply?, profile?, work_bp?, naval?: InterceptorRevisionV1 { Set(input) \| Withdraw }, gate_open_steps?: u32, assault: Option<bool>, sortie: bool, storm_on? }` | host inputs; `gate_open_steps` opens a gate for n steps (the host's betrayal or incident rule); `assault` orders or stands down the storm; `sortie` orders one when `sortie_ready_at` has passed | supply, profile, gate, naval, storm_on: trusted or the side's controller; `assault`: besiegers' controller; `sortie`: defenders' controller |
 | `LiftSiege { siege, expected_host_revision }` | status Lifted, cause Withdrawn | besiegers' controller |
 | `SurrenderSiege { siege, expected_host_revision }` (since 0.24.0) | status Fell, cause Surrendered; an assault in progress closes `AttackerPrevailed`, a sortie `Abandoned`, both with `site_fell`; every force leaves the siege, the defenders with their men and not dispersed; refused when the siege has no defender | trusted, or a controller of a defender |
-| `OrderCrossing { id, force, from, to, night, defenders, holders, inputs, environment, interceptor? }` | creates `crossing`; force `At(from)` | controller |
-| `ReviseCrossing { crossing, expected_host_revision, interceptor?: InterceptorRevisionV1 { Set(input) \| Withdraw }, night? }` | interceptor input (`Withdraw` removes it; JSON cannot tell `None` from `Some(None)`) | interceptor: trusted or the old or new interceptor's controller; night: the crossing force's controller |
+| `OrderCrossing { id, force, from, to, night, defenders, holders, inputs, environment, interceptor?, wave_men? }` | creates `crossing`; force `At(from)`; `wave_men` (since 0.31.0) is the crossing's own wave size | controller; `wave_men` is accepted only from a trusted issuer |
+| `ReviseCrossing { crossing, expected_host_revision, interceptor?: InterceptorRevisionV1 { Set(input) \| Withdraw }, night?, wave_men?, intercept_sum_bp? }` | interceptor input (`Withdraw` removes it; JSON cannot tell `None` from `Some(None)`); since 0.31.0 the crossing's wave size and its running interception sum (5,000..=`MAX_INTERCEPT_SUM_BP`) | interceptor: trusted or the old or new interceptor's controller; night: the crossing force's controller; `wave_men` and `intercept_sum_bp`: accepted only from a trusted issuer |
 | `CancelCrossing { crossing, expected_host_revision }` | status Cancelled | controller |
 | `Step { up_to: SimTime }` | the handler enqueues a `military_step_v1 { up_to }` packet (no apply packet); refused when `up_to` is before the admitting boundary | trusted issuer |
 
@@ -757,14 +758,21 @@ wave due while the crossing's fight is open, or before an environment input
 is set, waits with `next_wave_at` held, and is due from the fight's close or
 the input's time):
 `men = min(remaining, wave_men)`, `× hard_river_wave_bp` on `river == Hard`,
-none on `Closed`. With an interceptor whose `control_bp >= min_control_bp`:
+none on `Closed`. Since 0.31.0 `wave_men` here is the crossing's own figure
+when the host set one, else the rulebook's, or 0 while the crossing awaits
+the host under `wave_awaits_host`. With an interceptor whose `control_bp >= min_control_bp`:
 `intercept_bp = floor(control_bp × control_weight / 10^4) + scouts ×
 scout_weight − concealment[environment.concealment] − (night ?
 night_concealment : 0)` (`intercept_bp` is the public helper). `Threshold`
 mode intercepts when `intercept_bp > threshold_bp`; `KeyedDraw` mode draws on
 `crossing-interception` (evidence the step packet, operation
 `interception:<crossing>:<wave>`, target the crossing record version, slot
-the wave, bound 10^4) and intercepts when `intercept_bp > draw`. The draw is
+the wave, bound 10^4) and intercepts when `intercept_bp > draw`.
+`RunningSum` mode (since 0.31.0) draws nothing: a judged wave adds its
+`intercept_bp`, clamped to 0..=10^4, to the crossing's `intercept_sum_bp`,
+which starts at 5,000, and is intercepted when the sum passes a multiple of
+10^4 (`intercept_running_sum`; see
+`crossing-running-sum-and-wave-capacity.md`). The draw is
 the wave's **last refusable step**: every check (crossing open, force at
 `from`, interceptor valid) runs before it, and nothing after it can refuse,
 so a staging restore never leaves a drawn address to be re-drawn with other

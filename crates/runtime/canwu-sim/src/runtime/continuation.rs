@@ -9,10 +9,11 @@
 use super::{
     BoundaryId, BoundaryRecord, BoundarySummary, CanwuError, CauseRef, CommandAttemptId,
     CommandAttemptRecord, CommandId, CommandOutcome, CommandRecord, CommandRequestId,
-    DecisionRequestId, DomainRecord, DomainRecordVersionRef, DomainRecordVersionSource, ErrorCode,
-    EventId, EvidenceCursor, EvidenceDependency, EvidenceRef, EvidenceRequirement, IngressId,
-    IngressPayload, IngressQueueKey, IngressReceipt, IngressRecord, KeyedDrawEntry, RandomDrawId,
-    RandomDrawRecord, ScheduledAction, SimEvent, SimTime, Simulation, SimulationSnapshot,
+    DecisionRequestId, DomainRecord, DomainRecordChangeEntry, DomainRecordVersionRef,
+    DomainRecordVersionSource, ErrorCode, EventId, EvidenceCursor, EvidenceDependency, EvidenceRef,
+    EvidenceRequirement, IngressId, IngressPayload, IngressQueueKey, IngressReceipt, IngressRecord,
+    KeyedDrawEntry, RandomDrawId, RandomDrawRecord, ScheduledAction, SimEvent, SimTime, Simulation,
+    SimulationSnapshot,
 };
 use canwu_core::collections::{PersistentList, PersistentOrdMap, PersistentOrdSet};
 use serde::{Deserialize, Serialize};
@@ -382,8 +383,9 @@ impl Simulation {
 
 /// Version of the continuation checkpoint. Version 2 embeds snapshot format
 /// 9; version 3 keeps retired command requests as ranges in the request
-/// index.
-pub const CONTINUATION_CHECKPOINT_FORMAT_VERSION: u32 = 4;
+/// index; version 5 carries the record change index (`record_changes`) and
+/// the maintenance terminal root (`maintenance_root`).
+pub const CONTINUATION_CHECKPOINT_FORMAT_VERSION: u32 = 5;
 /// Hash domain of the continuation checkpoint's own identity.
 const CONTINUATION_CHECKPOINT_DOMAIN: &str = "canwu.continuation-checkpoint.v1";
 
@@ -553,6 +555,11 @@ pub struct ContinuationCheckpoint {
     pub settled_cut: EvidenceCursor,
     /// Hash of the last boundary record.
     pub boundary_head: Option<String>,
+    /// The maintenance terminal root of the last boundary record, which the
+    /// next boundary's root chains from; omitted while the run has settled
+    /// no owner-authorized maintenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_root: Option<String>,
     pub journal_frontiers: JournalFrontiers,
     pub unadmitted: UnadmittedEvidence,
     pub pinned: PinnedEvidenceRecords,
@@ -576,6 +583,11 @@ pub struct ContinuationCheckpoint {
     pub evidence_times: EvidenceTimes,
     /// Settled boundaries within the run's boundary-schedule horizon.
     pub settled_boundaries: Vec<BoundarySummary>,
+    /// The domain-record changes of the run's record change window, in
+    /// boundary and position order; omitted when empty, as it always is for
+    /// a run whose window is zero.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_changes: Vec<DomainRecordChangeEntry>,
     /// Domain-separated hash over every field above. It detects corruption;
     /// the value a host stored when it wrote the checkpoint is the trust
     /// anchor (see [`super::CompactedSimulation::from_continuation_checkpoint_verified`]).
@@ -623,6 +635,8 @@ struct ContinuationMaterial<'a> {
     journal_end: &'a EvidenceCursor,
     settled_cut: &'a EvidenceCursor,
     boundary_head: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maintenance_root: &'a Option<String>,
     journal_frontiers: &'a JournalFrontiers,
     unadmitted: &'a UnadmittedEvidence,
     pinned: &'a PinnedEvidenceRecords,
@@ -635,6 +649,13 @@ struct ContinuationMaterial<'a> {
     history_flags: &'a HistoryFlags,
     evidence_times: &'a EvidenceTimes,
     settled_boundaries: &'a [BoundarySummary],
+    #[serde(skip_serializing_if = "no_record_changes")]
+    record_changes: &'a [DomainRecordChangeEntry],
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn no_record_changes(changes: &&[DomainRecordChangeEntry]) -> bool {
+    changes.is_empty()
 }
 
 impl ContinuationCheckpoint {
@@ -648,6 +669,7 @@ impl ContinuationCheckpoint {
                 journal_end: &self.journal_end,
                 settled_cut: &self.settled_cut,
                 boundary_head: &self.boundary_head,
+                maintenance_root: &self.maintenance_root,
                 journal_frontiers: &self.journal_frontiers,
                 unadmitted: &self.unadmitted,
                 pinned: &self.pinned,
@@ -660,6 +682,7 @@ impl ContinuationCheckpoint {
                 history_flags: &self.history_flags,
                 evidence_times: &self.evidence_times,
                 settled_boundaries: &self.settled_boundaries,
+                record_changes: &self.record_changes,
             },
         )
     }
@@ -997,6 +1020,7 @@ impl Simulation {
             journal_end,
             settled_cut: cut,
             boundary_head: evidence.boundary_head_hash().map(str::to_owned),
+            maintenance_root: evidence.maintenance_head_root().map(str::to_owned),
             journal_frontiers,
             unadmitted: UnadmittedEvidence {
                 events: evidence.events[events..].to_vec(),
@@ -1028,6 +1052,7 @@ impl Simulation {
                 .iter()
                 .map(|summary| summary.as_ref().clone())
                 .collect(),
+            record_changes: self.state.scheduler.record_changes.entries(),
             continuation_hash: String::new(),
         };
         let hash = checkpoint.compute_continuation_hash()?;
@@ -1142,6 +1167,15 @@ impl ContinuationCheckpoint {
         if self.compute_continuation_hash()? != self.continuation_hash {
             return Err(invalid(
                 "continuation hash does not match the checkpoint's material",
+            ));
+        }
+        if self
+            .maintenance_root
+            .as_deref()
+            .is_some_and(|root| !super::is_canonical_hash(root) || self.boundary_head.is_none())
+        {
+            return Err(invalid(
+                "continuation maintenance root must be a canonical hash after a boundary",
             ));
         }
 
@@ -1595,6 +1629,7 @@ impl Simulation {
             state,
             settled_cut,
             boundary_head,
+            maintenance_root,
             unadmitted,
             pinned,
             ingress_provenance,
@@ -1603,6 +1638,7 @@ impl Simulation {
             history_flags,
             evidence_times,
             settled_boundaries,
+            record_changes,
             continuation_hash,
             ..
         } = checkpoint;
@@ -1669,6 +1705,7 @@ impl Simulation {
         let mut evidence = super::state::RuntimeEvidence {
             archived: settled_cut,
             archived_boundary_head: boundary_head,
+            archived_maintenance_root: maintenance_root,
             archived_legacy_commands: history_flags.legacy_commands,
             archived_tracked_attempts: history_flags.tracked_attempts,
             archived_unqueued_command_history: history_flags.unqueued_command_history,
@@ -1759,6 +1796,8 @@ impl Simulation {
         )?;
         simulation.state.scheduler.settled_boundaries =
             settled_boundaries.into_iter().map(Arc::new).collect();
+        simulation.state.scheduler.record_changes =
+            super::record_changes::RecordChangeIndex::from_entries(record_changes);
         simulation.state.metadata.commitment_cache = Some(Box::new(
             super::state::RuntimeCommitmentCache::from_journals(journals),
         ));
@@ -1818,6 +1857,7 @@ impl Simulation {
         continuation_hash: &str,
     ) -> Result<(), CanwuError> {
         self.check_boundary_ledger_form()?;
+        self.check_record_change_index_form()?;
         // A closure that cannot be derived (a cause or a declared dependency
         // beyond the journal end, say) makes the input invalid.
         let (_, derived) = self.continuation_checkpoint().map_err(|error| {

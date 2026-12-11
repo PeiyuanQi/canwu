@@ -99,7 +99,7 @@ fiscal_record_type!(
     "directory"
 );
 fiscal_record_type!(
-    /// `canwu.fiscal:index`, create-only: the scopes of one office in rank
+    /// `canwu.fiscal:index`: the scopes of one office in rank
     /// order, or of one region in ID order, [`FISCAL_INDEX_PAGE_SCOPES`] to a
     /// page.
     FiscalIndexRecord,
@@ -394,7 +394,8 @@ impl FiscalIndexOwner {
     }
 }
 
-/// One page of a static scope index.
+/// One page of a scope index, rewritten only when an installed scope joins
+/// it ([`crate::FiscalAction::InstallScope`]).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FiscalIndexPage {
     pub owner: FiscalIndexOwner,
@@ -609,7 +610,7 @@ pub(crate) fn directory_buckets(state: &FiscalState) -> BTreeMap<String, FiscalD
     buckets
 }
 
-/// The static index pages a state derives: each office's scopes in rank
+/// The index pages a state derives: each office's scopes in rank
 /// order and each region's scopes in ID order.
 pub(crate) fn index_pages(state: &FiscalState) -> Vec<FiscalIndexPage> {
     let mut owners = BTreeMap::<FiscalIndexOwner, Vec<(u32, &String)>>::new();

@@ -193,7 +193,7 @@ canwu.step_canonical()?.expect("decision resolution boundary");
 
 `verify_persistence_and_replay` 从 JSON 恢复快照，再用 `Canwu::replay_from_journal` 重建整个运行，断言两者都与原快照一致。重放使用已记录的决策输入和决策尝试，决策策略不再运行。
 
-在自己的代码中读取结果时，用 `Canwu::decision_trace(id)` 读取决策轨迹，用 `Canwu::decision_attempt(request_id)` 读取某次决策请求被接受或拒绝的结果。修订版本或票据版本过期、或票据已关闭的请求，会记为一次被拒绝的决策尝试（`DecisionAttemptRecord`），模拟照常推进。
+在自己的代码中读取结果时，用 `Canwu::decision_trace(id)` 读取决策轨迹，用 `Canwu::decision_attempt(request_id)` 读取某次决策请求被接受或拒绝的结果。修订版本或票据版本过期、或票据已关闭的请求，会记为一次被拒绝的决策尝试（`DecisionAttemptRecord`）；请求如果带有嵌套命令，该命令也记为被拒绝的命令尝试，模拟照常推进。
 
 ## 值得注意的地方
 

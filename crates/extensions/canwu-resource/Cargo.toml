@@ -17,7 +17,9 @@ description = "Conserved resource accounts, allocation, transfer, and fulfillmen
 # application: every host helper that reads only the records it names
 # (`resource_allocation_leg` and the others that read through
 # `ResourceRootReader::load_run`) also reads the whole root and panics when the
-# two answers differ, so each such call costs a whole-root read. Canwu's test
+# two answers differ, so each such call costs a whole-root read; and every
+# `ResourceRootReader::reattach` also reads afresh with the kept requests and
+# panics when the two states differ. Canwu's test
 # runs enable it through the dev-dependencies below and in the dependents that
 # call these helpers (`canwu-production`, `canwu-economy-reference`,
 # `canwu-force-supply-reference`), so `cargo test --workspace` and

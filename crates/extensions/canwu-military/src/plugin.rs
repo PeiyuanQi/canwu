@@ -53,7 +53,7 @@ pub const TERM_RESOLVER_CLAMPED: &str = "canwu.military:resolver-clamped";
 pub const TERM_RESOLVER_FAILED: &str = "canwu.military:resolver-failed";
 pub const TERM_PURSUIT: &str = "canwu.military:pursuit";
 
-pub(crate) const PLUGIN_VERSION: &str = "0.24.0";
+pub(crate) const PLUGIN_VERSION: &str = "0.31.0";
 pub(crate) const SETTLE_SYSTEM: &str = "settle-engagements-v1";
 pub(crate) const WAKE_SYSTEM: &str = "wake-engagements-on-cadence-v1";
 pub(crate) const PUBLISH_SYSTEM: &str = "publish-engagement-reports-v1";

@@ -356,6 +356,17 @@ pub enum InterceptMode {
     Threshold,
     /// Intercepts when `intercept_bp` exceeds a keyed draw below 10^4.
     KeyedDraw,
+    /// Intercepts by a running sum, with no draw (since 0.31.0): each judged
+    /// wave adds its `intercept_bp`, clamped to `0..=10_000`, to the
+    /// crossing's [`intercept_sum_bp`](crate::CrossingStateV1::intercept_sum_bp),
+    /// which starts at [`INTERCEPT_SUM_START_BP`](crate::INTERCEPT_SUM_START_BP),
+    /// and the wave is intercepted when the sum passes a multiple of 10^4
+    /// ([`intercept_running_sum`](crate::intercept_running_sum)). A wave is
+    /// judged only where the other modes compute a score: an eligible
+    /// interceptor is present and a fight is possible. A wave that is not
+    /// judged (no interceptor, no fight possible, a closed river, a zero
+    /// wave) leaves the sum alone.
+    RunningSum,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -377,6 +388,24 @@ pub struct CrossingRulesV1 {
     pub bridgehead_secure_men: u64,
     pub terrain: TerrainClassId,
     pub intercept: InterceptRuleV1,
+    /// Whether a crossing waits for the host's wave capacity (since 0.31.0;
+    /// `false` when left out, the 0.30.0 behaviour). When `true`, a crossing
+    /// whose `wave_men` no trusted issuer has set (by a trusted
+    /// `OrderCrossing` or `ReviseCrossing`) passes each wave slot as on a
+    /// closed river: `next_wave_at` advances, nothing lands, nothing is
+    /// rejected, and the running interception sum does not move. From the
+    /// first slot after the host sets it, waves carry the host's figure. A
+    /// host that keeps a cut or a running sum at a ferry turns this on, so a
+    /// crossing an actor orders anew (for example after a `CancelCrossing`)
+    /// cannot cross on the rulebook's figure before the host revises it.
+    ///
+    /// A waiting crossing never expires: it stays `Open`, holds its force
+    /// (which is not free) and an open-crossing slot, and writes its record
+    /// and a progress report at each passed slot, until the host sets its
+    /// `wave_men`, the force's controller cancels it, or the force is lost.
+    /// The crossing report does not show why it waits.
+    #[serde(default)]
+    pub wave_awaits_host: bool,
 }
 
 /// The caps of every collection the plugin keeps.

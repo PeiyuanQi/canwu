@@ -14,6 +14,78 @@ use serde::{Deserialize, Serialize};
 
 pub const DECISION_REQUEST_COMMITMENT_DOMAIN: &str = "canwu.decision.ingress-request.v1";
 
+/// Marks a decision attempt rejected as `SimulationRevisionConflict` because
+/// its expected revision was taken, or not reached, by the steps of the very
+/// boundary that admitted it: a chain of decisions queued for one instant
+/// that a step the host did not count has shifted (see
+/// [`Simulation::enqueue_decision`]). The message reads `decision request
+/// <id> expected revision <e>, current revision is <c>; misaligned in this
+/// boundary: ` and then either `revision <e> was taken by command attempt
+/// <attempt>` or `<k> steps came before it, not <j>`. A decision whose
+/// revision an earlier boundary passed keeps the plain message.
+pub const DECISION_REVISION_MISALIGNED: &str = "misaligned in this boundary";
+
+/// The error a refused decision's nested command is recorded with when the
+/// command's own ingress checks pass: the decision's refusal, as an expected
+/// command rejection: `IssuerUnavailable` for an unavailable issuer or
+/// decision maker, and `InvalidAuthority` otherwise, since the command has no
+/// validated decision. A decision refused for its revision never reaches
+/// this mapping: enqueue gives its nested command the decision's revision,
+/// so the command's own revision check refuses it first.
+pub(super) fn decision_command_refusal(
+    request_id: DecisionRequestId,
+    code: DecisionAttemptErrorCode,
+    message: &str,
+) -> CanwuError {
+    let error_code = match code {
+        DecisionAttemptErrorCode::IssuerUnavailable
+        | DecisionAttemptErrorCode::DecisionMakerUnavailable => ErrorCode::IssuerUnavailable,
+        _ => ErrorCode::InvalidAuthority,
+    };
+    CanwuError::new(
+        error_code,
+        format!("decision request {request_id} was refused before its command: {message}"),
+    )
+}
+
+/// The revision and the next command attempt ID a boundary starts its
+/// admission at: what names the cause of a decision misaligned in it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdmissionStart {
+    pub(super) revision: u64,
+    pub(super) first_attempt: u64,
+}
+
+/// The message of a decision attempt rejected for its revision: the plain
+/// conflict, or, when the mismatch arose in the admitting boundary, the
+/// misalignment and its cause. `cause` is the command attempt that took the
+/// expected revision when it lies in this boundary below the current one.
+pub(super) fn decision_revision_message(
+    request_id: DecisionRequestId,
+    expected: u64,
+    current: u64,
+    boundary_start: u64,
+    cause: Option<u64>,
+) -> String {
+    let plain = format!(
+        "decision request {request_id} expected revision {expected}, current revision is {current}"
+    );
+    if expected < boundary_start || expected == current {
+        return plain;
+    }
+    let detail = match cause {
+        Some(attempt) if expected < current => {
+            format!("revision {expected} was taken by command attempt {attempt}")
+        }
+        _ => format!(
+            "{} steps came before it, not {}",
+            current - boundary_start,
+            expected - boundary_start
+        ),
+    };
+    format!("{plain}; {DECISION_REVISION_MISALIGNED}: {detail}")
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct DecisionIngressRequest {
     pub request_id: DecisionRequestId,
@@ -149,6 +221,68 @@ impl Simulation {
             .map_err(decision_error)
     }
 
+    /// Prepares an archive of terminal decision history (closed tickets,
+    /// attempts, and traces whose ticket is terminal or archived) without
+    /// changing the run. The host stores every returned blob before it
+    /// commits. An open ticket, a trace of an open ticket, a key that is not
+    /// resident, a key already archived, a duplicate key, or a batch that is
+    /// empty or larger than [`super::MAX_DECISION_ARCHIVE_BATCH_ENTRIES`] is
+    /// refused.
+    pub fn prepare_decision_archive(
+        &self,
+        keys: &[super::DecisionHistoryKey],
+    ) -> Result<super::PreparedDecisionArchive, CanwuError> {
+        self.state
+            .current
+            .decisions
+            .prepare_decision_archive(keys)
+            .map_err(decision_error)
+    }
+
+    /// Verifies a prepared archive against the blobs `provider` reads back
+    /// and queues its compact receipt transition as maintenance ingress due
+    /// now. The hot records leave the run only when the next boundary admits
+    /// that ingress; the boundary records the disposition in its maintenance
+    /// changes, `RejectedStale` when the decision history changed after the
+    /// commit was queued (a change before the call fails the call with
+    /// `InvalidDecision`), or another archive commit applied before it in the same
+    /// boundary: one archive commit applies per boundary. Repeating a commit
+    /// that is still queued returns its receipt; a decided one does not
+    /// block a new commit with the same token.
+    pub fn commit_decision_archive(
+        &mut self,
+        prepared: &super::PreparedDecisionArchive,
+        provider: &dyn super::DecisionArchiveProvider,
+    ) -> Result<IngressReceipt, CanwuError> {
+        let verified = self
+            .state
+            .current
+            .decisions
+            .verify_decision_archive(prepared, provider)
+            .map_err(decision_error)?;
+        let at = self.time();
+        self.enqueue_decision_archive_commit(at, 0, verified)
+    }
+
+    /// One decision-history record: the resident record while it is hot,
+    /// else the archived blob `provider` returns, checked against the
+    /// committed receipt. `None` when the run never held the key and its
+    /// locator bucket is resident or holds nothing archived. A blob that is
+    /// missing or disagrees with its receipt, or a cold locator bucket (after
+    /// a paged-checkpoint restore) the provider cannot serve, is an error,
+    /// never `None`.
+    pub fn load_decision_history(
+        &self,
+        key: &super::DecisionHistoryKey,
+        provider: &dyn super::DecisionArchiveProvider,
+    ) -> Result<Option<super::DecisionArchiveRecord>, CanwuError> {
+        self.state
+            .current
+            .decisions
+            .load_decision_history(key, provider)
+            .map_err(decision_error)
+    }
+
     pub fn prepare_decision(
         &self,
         decision_request_id: DecisionRequestId,
@@ -266,6 +400,34 @@ impl Simulation {
         }
     }
 
+    /// Queues one decision request for the boundary at `due_at`.
+    ///
+    /// The request's `expected_revision` (and its nested command's, which
+    /// must equal it) is the current revision; for a decision due now
+    /// (`due_at` is the current time) it may also be any revision ahead of
+    /// it. Anything else is refused with `SimulationRevisionConflict` and
+    /// queues nothing. Admission requires the exact revision: a decision
+    /// whose revision is not the run's when the boundary reaches it is
+    /// recorded as a rejected attempt (`SimulationRevisionConflict`), never a
+    /// failed boundary; when the mismatch arose in that boundary, its
+    /// message carries [`DECISION_REVISION_MISALIGNED`] and names the cause.
+    ///
+    /// Counting (G-121): the boundary at the current instant starts at the
+    /// current revision, and every command attempt it records advances the
+    /// revision by one. Every tracked command due at that instant is admitted
+    /// before every decision, whenever it was queued; decisions go by
+    /// priority (higher first), then queue order, and boundary-generated
+    /// decisions due then count like host ones. Every decision that carries
+    /// a nested command takes exactly one revision, accepted or refused (a
+    /// refused one records its command as a rejected attempt). So a host
+    /// that queues N decisions with nested commands for now, at one priority,
+    /// after counting the `m` tracked commands due now, names revisions
+    /// `R + m` to `R + m + N - 1`, and one boundary admits all of them. A
+    /// step it did not count shifts the whole chain: each of its decisions is
+    /// then refused, and none of their commands runs. Every completed boundary also advances the
+    /// revision by one. To resend a refused decision, use a new decision
+    /// request ID and a new nested command request ID, and name the new one
+    /// in the resolution's `command_request_id`.
     pub fn enqueue_decision(
         &mut self,
         due_at: SimTime,
@@ -346,14 +508,28 @@ impl Simulation {
                 ),
             ));
         }
-        if request.expected_revision != self.revision() {
+        // A decision due now may name a revision ahead of the current one, so
+        // that the decisions with nested commands due at one instant name
+        // consecutive revisions and one boundary admits them all (G-121).
+        // Admission alone decides: it requires the exact revision and records
+        // anything else as a rejected attempt. A revision behind can never
+        // match, and one ahead for a later instant could be met by boundaries
+        // the host did not decide on, so both are refused here.
+        let ahead_now =
+            request.expected_revision > self.revision() && due_at == self.state.scheduler.now;
+        if request.expected_revision != self.revision() && !ahead_now {
             return Err(CanwuError::new(
                 ErrorCode::SimulationRevisionConflict,
                 format!(
-                    "decision request {} expected revision {}, current revision is {}",
+                    "decision request {} expected revision {}, current revision is {}{}",
                     request.request_id,
                     request.expected_revision,
-                    self.revision()
+                    self.revision(),
+                    if request.expected_revision > self.revision() {
+                        "; a revision ahead is queued only for a decision due now"
+                    } else {
+                        ""
+                    }
                 ),
             ));
         }
@@ -474,7 +650,12 @@ impl Simulation {
             .decisions
             .commit_verified_decision_archive(&commit)
             .map_err(decision_error)?;
-        for record in self.state.evidence.ingress_records() {
+        // Only a commit still queued is "already queued": an admitted one
+        // (applied or rejected stale) never blocks a new commit whose
+        // preparation repeats its token. Every handle answers alike, whether
+        // it keeps its settled ingress, sealed it, or released it, and the
+        // scan is bounded by the queue rather than by the run's history.
+        for record in self.pending_ingress() {
             let IngressPayload::Maintenance { request } = &record.payload else {
                 continue;
             };
@@ -513,7 +694,13 @@ impl Simulation {
     pub(super) fn apply_maintenance_request(
         &mut self,
         request: MaintenanceIngressRequest,
-    ) -> Result<(MaintenanceChangeRecord, Vec<super::DomainRecordChange>), CanwuError> {
+    ) -> Result<
+        (
+            MaintenanceChangeRecord,
+            super::maintenance::MaintenanceRecordChanges,
+        ),
+        CanwuError,
+    > {
         match request {
             MaintenanceIngressRequest::DecisionArchive { commit } => {
                 let observed_source_root = self
@@ -539,7 +726,7 @@ impl Simulation {
                                         .to_owned(),
                             }),
                         },
-                        Vec::new(),
+                        super::maintenance::MaintenanceRecordChanges::default(),
                     ));
                 }
                 self.state.current.decisions = self
@@ -564,7 +751,7 @@ impl Simulation {
                         target_root,
                         rejection: None,
                     },
-                    Vec::new(),
+                    super::maintenance::MaintenanceRecordChanges::default(),
                 ))
             }
             MaintenanceIngressRequest::OwnerAuthorized { commit } => {
@@ -593,7 +780,7 @@ impl Simulation {
                                         .to_owned(),
                             }),
                         },
-                        Vec::new(),
+                        super::maintenance::MaintenanceRecordChanges::default(),
                     ));
                 }
                 let record_changes = self.apply_owner_authorized_maintenance(&commit)?;
@@ -638,26 +825,38 @@ impl Simulation {
         Ok(evaluation)
     }
 
+    /// Admits one decision request in a boundary whose admission began at
+    /// `start`. A refused request that carries a nested command still takes
+    /// one revision: its command is recorded as a rejected attempt
+    /// ([`Self::refuse_decision_command`]). The exception for a nested
+    /// request ID already in use cannot arise: enqueue and boundary
+    /// generation refuse such an ID.
     pub(super) fn apply_decision_request(
         &mut self,
         request: DecisionIngressRequest,
+        start: AdmissionStart,
     ) -> Result<Option<CommandOutcome>, CanwuError> {
         let request_commitment = canonical_hash(DECISION_REQUEST_COMMITMENT_DOMAIN, &request)?;
         let decision_request_id = request.request_id;
         let decision_expected_revision = request.expected_revision;
         let revision_before = self.revision();
         if request.expected_revision != self.revision() {
+            let cause = (start.revision..revision_before)
+                .contains(&request.expected_revision)
+                .then(|| start.first_attempt + (request.expected_revision - start.revision));
             return self.record_decision_rejection(
                 request.request_id,
                 request.expected_revision,
                 request_commitment.clone(),
                 DecisionAttemptErrorCode::SimulationRevisionConflict,
-                format!(
-                    "decision request {} expected revision {}, current revision is {}",
+                decision_revision_message(
                     request.request_id,
                     request.expected_revision,
-                    self.revision()
+                    revision_before,
+                    start.revision,
+                    cause,
                 ),
+                request.command.as_deref(),
             );
         }
         if let Some(command) = &request.command
@@ -672,6 +871,7 @@ impl Simulation {
                     "nested decision command request {} is not unique at admission",
                     command.request_id
                 ),
+                None,
             );
         }
         if let Err(error) = self.validate_decision_mutation_entities(&request.mutation) {
@@ -681,6 +881,7 @@ impl Simulation {
                 request_commitment.clone(),
                 DecisionAttemptErrorCode::EntityUnavailable,
                 error.message,
+                request.command.as_deref(),
             );
         }
         if let Some((code, message)) = super::persons::decision_mutation_availability_error(
@@ -694,6 +895,7 @@ impl Simulation {
                 request_commitment.clone(),
                 code,
                 message,
+                request.command.as_deref(),
             );
         }
         let trace_claim = if matches!(request.mutation, DecisionMutation::Resolve { .. }) {
@@ -719,6 +921,7 @@ impl Simulation {
                     request_commitment.clone(),
                     error.code.into(),
                     error.message,
+                    request.command.as_deref(),
                 );
             }
         };
@@ -738,6 +941,7 @@ impl Simulation {
                             request_commitment.clone(),
                             DecisionAttemptErrorCode::InvalidDecision,
                             format!("decision option contains an invalid command: {error}"),
+                            Some(request),
                         );
                     }
                 };
@@ -755,6 +959,7 @@ impl Simulation {
                         request_commitment.clone(),
                         DecisionAttemptErrorCode::InvalidDecision,
                         "nested command does not match the selected decision option".to_owned(),
+                        Some(request),
                     );
                 }
                 let controller = controller.ok_or_else(|| {
@@ -771,6 +976,7 @@ impl Simulation {
                         request_commitment.clone(),
                         DecisionAttemptErrorCode::InvalidDecision,
                         "nested command issuer, authority, or time guard was not derived from the decision controller".to_owned(),
+                        Some(request),
                     );
                 }
             }
@@ -782,6 +988,7 @@ impl Simulation {
                     request_commitment.clone(),
                     DecisionAttemptErrorCode::InvalidDecision,
                     "decision action and nested command disagree".to_owned(),
+                    request.command.as_deref(),
                 );
             }
         }
@@ -824,6 +1031,10 @@ impl Simulation {
         .map(Some)
     }
 
+    /// Records a refused decision attempt and, when the request carries a
+    /// nested command (`command`), records that command as a rejected
+    /// attempt, so that the refused decision takes its revision.
+    #[allow(clippy::too_many_arguments)]
     fn record_decision_rejection(
         &mut self,
         request_id: DecisionRequestId,
@@ -831,7 +1042,9 @@ impl Simulation {
         request_commitment: String,
         code: DecisionAttemptErrorCode,
         message: String,
+        command: Option<&CommandRequest>,
     ) -> Result<Option<CommandOutcome>, CanwuError> {
+        let refusal = command.map(|_| decision_command_refusal(request_id, code, &message));
         self.state
             .current
             .decisions
@@ -845,7 +1058,15 @@ impl Simulation {
             })
             .map_err(decision_error)?;
         self.invalidate_commitments(super::CommitmentDomains::DECISIONS);
-        Ok(None)
+        match (command, refusal) {
+            (Some(command), Some(refusal))
+                if self.command_request_id_is_unique_for_admitted_decision(command.request_id) =>
+            {
+                self.refuse_decision_command(command.clone(), refusal)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn command_request_id_is_in_use(&self, request_id: CommandRequestId) -> bool {

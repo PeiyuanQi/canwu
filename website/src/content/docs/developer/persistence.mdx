@@ -97,11 +97,12 @@ assert_eq!(replayed.checkpoint_hash(), canwu.checkpoint_hash());
 
 `fork()` 把当前时点的模拟复制成一个独立的模拟，适合比较另一组命令、策略或研究假设。派生分支照常通过命令和时间接口推进；输入一旦不同，它就是新的平行现实，与原运行的精确重放是两回事。
 
-派生分支也是不暂停游戏就能存档的办法。`Canwu`、`CompactedCanwu` 和每个派生分支都是 `Send`（不承诺 `Sync`），派生分支与原运行共用归档提供方，所以可以在模拟线程上调用 `fork()`，把分支移到工作线程，在那里写出检查点日志、接续检查点或封存段，模拟线程则继续结算原运行；工作线程写出的字节与在原线程上做同样的事完全相同。四条规则保证这样做是安全的：
+派生分支也是不暂停游戏就能存档的办法。`Canwu`、`CompactedCanwu` 和每个派生分支都是 `Send`（不承诺 `Sync`），派生分支与原运行共用归档提供方，所以可以在模拟线程上调用 `fork()`，把分支移到工作线程，在那里写出检查点日志、接续检查点或封存段，模拟线程则继续结算原运行；工作线程写出的字节与在原线程上做同样的事完全相同。五条规则保证这样做是安全的：
 
 - **只用来存档的分支不会读归档提供方。** `checkpoint_journal_json`、`continuation_checkpoint` 和 `seal_evidence` 只读运行自己的状态和证据。如果你还在工作线程上推进、恢复或校验这个分支，它就会和原运行同时读提供方，所以要挂一个能同时服务两者的提供方。
 - **同一对象只有一个答案。** 提供方或存储对同一个 `(namespace, object_id)`，不管调用顺序和并发情况如何，都必须给每个运行同样的答案；忙的时候（比如另一个线程正在写入）要阻塞，而不是返回 `None` 或错误，否则边界会把它当成对象缺失或不可读。运行持有的存储以 `Arc<dyn … + Send + Sync>` 传入，请把它的映射放在 `Mutex` 或 `RwLock` 后面。
 - **保留活跃分支还在读的东西。** 删除归档提交淘汰的查找页，就放弃了运行中所有读取它们的更早时点，包括头部早于这次提交的分支，见[归档终态记录](/architecture/resources-production/#归档终态记录)。分支还在工作线程上活跃时，不要删除它仍会读的页或参考包归档对象。
+- **清理插件归档时，以持久存档为准，不能只看当前运行。** 自 0.31.0 起，生产归档和财政归档可以设置归档上限（`archive_horizon_min_age`），之后上层应用就可以清理它们的归档存储。写出持久存档时，在这份存档对应的运行上构建可达清单（`archive_reachability_manifest`）和每个插件的下限（`production_archive_sweep_floor`、`fiscal_archive_sweep_floor`），并把它们与存档放在一起。清理时，先释放所有活跃分支，或者把每个活跃分支的清单和下限也并进来；再把存档的清单与当前运行的清单合并，暂停归档写入，并清掉卡住的句柄。取存档下限和当前运行下限中较低的一个（`ArchiveSweepFloorV1::lowest`），并入你保存的存储下限（它只升不降），在删除任何对象之前先把这个下限持久写好。然后只在已注册归档插件的命名空间内删除 `archive_sweep_keep_set` 没有保留的对象，其他命名空间一律不动。保留集只列插件归档对象：决策归档的 blob、决策桶页、状态页和证据段都不在清理范围内，即使它们和插件归档放在同一个存储里。要么全部保留，要么只回收清单的 `decision_blob_ids`、`state_page_ids` 和 `evidence_segment_ids` 都没有列出的对象，而且这份清单要用你保留的每个检查点和页保留账本来构建。运行一旦归档过决策，构建清单时就要传入能提供 `load_decision_archive_bucket_page` 的决策提供方。清理之后，只有最新存档这一脉能恢复：每次加载都要运行 `check_production_archive_restore` 和 `check_fiscal_archive_restore`；不在这一脉上的存档，只要它的基点、归档头、归档头的索引或待处理句柄的目录已被清理，这两项检查就会以 `ArchiveBehindHorizon` 拒绝它。
 - **分支的封存只属于分支。** 封存分支不碰原运行的证据和封存历史，分支返回的封存段属于分支自己的存档，不属于原运行的段链。
 
 `fork()` 本身是常数时间：不复制状态，也不复制日志。两边都还持有共享日志时，先追加的一方要复制日志（完整历史的运行在 65,536 条记录时约 53 毫秒），所以一个在原运行的下一个边界时仍然活着的存档分支，会把这次复制转移到原运行的那个边界上，而在以前的版本里是分支自己承担的；在意这一点时，请在下一个边界之前完成或丢弃存档分支，或者先封存，因为封存过的运行只复制上次封存之后的尾部。
@@ -187,15 +188,24 @@ assert_eq!(continued.checkpoint_hash(), canwu.checkpoint_hash());
 ## 版本与存档兼容
 
 :::note
-参伍 0.30.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 4。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.30.0 引擎只能加载 0.30.0 写出的存档。0.29.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
+参伍 0.31.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 5。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.31.0 引擎只能加载 0.31.0 写出的存档。0.30.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
 :::
 
-参伍 0.30.0 是次版本，没有改变任何引擎格式编号，也没有改变任何插件的语义哈希。它只更换了引擎保存内存状态所用的集合库，存档的内容不因此改变；不过与任何版本变化一样，每个检查点哈希都会记录新的引擎版本。请固定 `=0.30.0` 并重新写出存档，0.29.0 写出的存档都不能加载：
+参伍 0.31.0 是次版本，包含十三组改动。它改变了一个引擎格式编号，即接续检查点格式；另有四个插件改变了保存的内容或自身的标识。请固定 `=0.31.0` 并重新写出存档，0.30.0 写出的存档都不能加载：
 
-- **集合的后端换了，字节没有变。** 引擎现在用 `imbl` 的集合保存内存中的状态，不再用已经停止维护的 `im`，并把它放在一个私有模块后面。快照、检查点、日志和承诺的字节、格式编号以及插件的语义哈希都不因此改变，重放也与以前相同。
-- **需要修改的代码。** `DecisionState::controllers` 和 `tickets` 现在是按 ID 顺序迭代的方法，不再是公开的映射字段；查找单个控制者或票据，仍然用 `controller(id)` 和 `ticket(id)`。决策归档的页目录现在通过 `decision_archive_bucket_page_ids()` 以迭代器读取，传给 `from_paged_checkpoint_root` 时用标准库的 `BTreeMap`；`required_archived_dependency_page_keys()` 返回标准库的 `BTreeSet`。两个空的 `HolderLedgers` 现在用 `ptr_eq` 比较时视为共享。只为保存这些值而依赖 `im` 的代码，可以去掉这个依赖。
+- **接续检查点格式为 5。** 运行可以为最近若干个边界的领域记录变更保留一份索引（`RunConfiguration::record_change_window`），接续检查点会带上它。接续检查点还带有 `maintenance_root`：它是一个哈希，把运行已经结算的维护（例如归档提交）逐个边界串起来；运行还没有结算过维护时省略。没有启用的运行，写出的快照字节与以前相同；如果它也没有结算过维护，接续检查点就只有格式编号不同。快照 9、承诺 9、检查点/证据日志 6 和分页检查点 7 的编号都不变。
+- **资源。** 状态格式为 9，因为完成租约可以绑定一批操作。语义哈希也变了：需求现在不必等分配，[到失效时刻就失效](/architecture/resources-production/#运行过程)。
+- **财政。** 运行时 schema 版本为 8，插件版本为 `0.8.0-experimental`，语义哈希随之改变。运行中可以安装新的范围，所以范围索引页不再是只可创建的记录；财政归档还可以设置归档上限（archive horizon）。
+- **生产。** 格式编号都不变。语义哈希因归档上限而改变。
+- **军事。** 载荷的 schema 版本为 4，插件版本为 `0.31.0`，所以 0.30.0 的军事记录和规则册都不能加载。渡河记录会保存一个累计拦截值，也可以带有自己的每批人数；每本规则册都新增了 `wave_awaits_host`，所以每本规则册的哈希都会改变；见[军事系统](/architecture/military/)。
+- **注册了资源、财政、生产或军事插件的运行**，即使引擎版本相同，也不能加载 0.30.0 的存档，因为这些插件的标识变了。
+- **需要修改的代码。** 用结构体字面量构造 `RunConfiguration`、`ContinuationCheckpoint`、`BoundarySystemContract`、`DomainRecordSchema`、`FiscalRoot`、`EligibilityEnvelopeV1`、`CompletionLeaseBookV1`、军事渡河相关类型，以及生产和财政归档的限制、根记录、归档头、目录和已验证提交的代码，要补上新字段；用 `new` 构造的代码不用改。对 `InterceptMode` 和 `FiscalAction` 的穷尽匹配要补上新分支。`archived_production_terminal_record` 和 `archived_fiscal_record` 不再返回 `Option`，改为返回 `ArchivedRecordV1`（`Found`、`BehindHorizon` 或 `Absent`）。军事规则册要带上 `wave_awaits_host` 重新构建。
+- **需要留意的行为变化。** 带嵌套命令的决策被拒绝时，它的命令现在会记为被拒绝的命令尝试，并占用一个修订版本，所以这类运行的基准摘要会改变。使用资源需求的上层应用，要在创建运行之后和每次加载之后各调用一次 `enqueue_resource_demand_expiry_wake(run)`。
+- **一处会改变边界哈希的修复。** 在 0.30.0 中，封存、证据释放或从接续检查点恢复之后，下一个结算了维护的边界会把 `maintenance_root` 这个哈希从运行起点重新算起，而不是接着上一个值。0.31.0 改为接着上一个值。所以，封存、释放或恢复之后又结算维护的运行，边界哈希与 0.30.0 不同；0.30.0 的哈希是错的。
 
-存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.30.0 条目。
+存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.31.0 条目。
+
+0.31.0 之前的次版本参伍 0.30.0 没有改变任何引擎格式编号，也没有改变任何插件的语义哈希。它只更换了引擎保存内存状态所用的集合库：引擎改用 `imbl` 的集合保存内存中的状态，不再用已经停止维护的 `im`，并把它放在一个私有模块后面；快照、检查点、日志和承诺的字节都没有因此改变。`DecisionState::controllers` 和 `tickets` 改为按 ID 顺序迭代的方法，不再是公开的映射字段。决策归档的页目录改为通过 `decision_archive_bucket_page_ids()` 以迭代器读取，传给 `from_paged_checkpoint_root` 时用标准库的 `BTreeMap`；`required_archived_dependency_page_keys()` 改为返回标准库的 `BTreeSet`。两个空的 `HolderLedgers` 用 `ptr_eq` 比较时开始视为共享。存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.30.0 条目。
 
 0.30.0 之前的次版本参伍 0.29.0 没有改变任何引擎格式编号。移动插件改变了它为从连接中途出发的移动、以及在途而被滞留的路段保存的内容；它的语义哈希和移动报告知识 schema 的哈希都改变了，所以注册了 `MovementPlugin` 的运行，即使引擎版本相同，也不能加载 0.28.0 的存档。对已出发的路段发送 `DelayLeg`，从此会让路段停在原地直到 `until`，之后再走完剩下的计划分钟数，而不再把到达时刻改为 `until`，所以把期望的到达时刻写进 `until` 的上层应用，当时要改为按想推迟多久来设置滞留。计划的第一个路段可以从连接上的一点出发（`RouteLeg::start_bp`，路由请求的 `start`）；运输执行的 `current_endpoint` 和移动报告中的位置都改为 `RoutePlace`，节点仍然编码为它的 ID 字符串，连接上的点则编码为一个对象。`RoutingRequest`、`RouteLeg`、`MovementLegHoldV1` 和 `MovementOrderRecordV1` 新增了公开字段，它们的结构体字面量当时要补上这些字段；对 `MovementErrorCode`、`RoutingError`、`TransportError` 或 `MovementOrderError` 的穷尽匹配要补上新分支；被滞留路段的到达时刻要从 `MovementLegHoldV1::held_due()` 读取。存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.29.0 条目。
 

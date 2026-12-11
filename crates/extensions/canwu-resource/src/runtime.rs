@@ -20,7 +20,12 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Format of the resource root ([`ResourceState`]). 8 since 0.26.0: run
+/// Format of the resource root ([`ResourceState`]). 9 since 0.31.0: an
+/// eligibility envelope may bind a batch of operations
+/// ([`crate::EligibilityEnvelopeV1::operation_batch`]), and the lease book
+/// records where each batch member stands
+/// ([`crate::CompletionLeaseBookV1::batch_members`]); both are omitted while
+/// empty. 8 (0.26.0): run
 /// budget partitions and their admission epochs persist in live buckets
 /// (`ResourceLiveRecordKeyV1::Partition`), the live ledger counts them, the
 /// run budget's digest covers only its header, and an outcome may be of kind
@@ -29,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// and an account's capacity may change after it is created. 6 (0.20.0): the
 /// live root declares identity-only evidence dependencies
 /// (`canwu_identity_evidence_dependencies`), and so does each bucket.
-pub const RESOURCE_STATE_FORMAT_VERSION: u32 = 8;
+pub const RESOURCE_STATE_FORMAT_VERSION: u32 = 9;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResourceAllocationRequestV1 {
@@ -952,7 +957,7 @@ fn is_participant_step_operation_key(operation_key: &ResourceOperationKey) -> bo
 }
 
 /// The refusal of a redemption that a lease's binding does not admit.
-fn lease_bound_elsewhere() -> ResourceError {
+pub(crate) fn lease_bound_elsewhere() -> ResourceError {
     ResourceError::Authority(
         "completion lease is bound to another operation kind, disposition, or quantity".to_owned(),
     )
@@ -1361,6 +1366,41 @@ impl RoomShortage {
             .to_owned(),
         )
     }
+}
+
+/// What one boundary sweep of expired demands did to the root
+/// ([`ResourceState::expire_selected_demands`]).
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum DemandExpirySweep {
+    /// No demand was due to expire; nothing changed.
+    Quiet,
+    /// The demands that expired, in expiry order. `more_due` when the sweep
+    /// spent its budget while a due demand it could expire now was left: the
+    /// next sweep at the same instant takes it. `shortage` when demands stay
+    /// due for want of room: a closure larger than the free room, or one that
+    /// can never fit ([`RoomShortage::ReservedCapacity`] `permanent`), or the
+    /// byte cap ([`RoomShortage::RootLimit`]).
+    Expired {
+        demands: Vec<ResourceDemandId>,
+        more_due: bool,
+        shortage: Option<RoomShortage>,
+    },
+    /// No due demand expired, for want of room.
+    NoRoom(RoomShortage),
+}
+
+/// The due demands one sweep expires, chosen before anything changes
+/// ([`ResourceState::select_demands_to_expire`]).
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct DemandExpirySelection {
+    /// The demands to expire, in expiry order and then by identity.
+    pub(crate) demands: Vec<ResourceDemandId>,
+    /// The hot terminal records their expiries add together.
+    pub(crate) records: usize,
+    /// The budget ran out while a due demand that could expire now was left.
+    pub(crate) more_due: bool,
+    /// Why due demands were left for want of room, if any were.
+    pub(crate) shortage: Option<RoomShortage>,
 }
 
 /// What settling one operation did to the root.
@@ -1955,8 +1995,8 @@ impl ResourceState {
     /// must fit beside those. When the waiting records cannot be promoted
     /// because local leases reserve `max_archive_candidates - 1` slots or
     /// more (or every hot outcome slot), or when the reports of completed
-    /// participants fill the bound, only those leases ending or those
-    /// reports settling makes room.
+    /// participants fill the bound, only those leases ending, a batch member
+    /// settling, or those reports settling makes room.
     fn participant_backlog_shortage(&self) -> Result<Option<RoomShortage>, ResourceError> {
         let bound = crate::MAX_PENDING_LEASE_ACQUISITIONS_GLOBAL;
         let participants = &self.external_completion_participants;
@@ -2612,6 +2652,104 @@ impl ResourceState {
         }
     }
 
+    /// The reservations the demand of `transfer` holds: a closure of that
+    /// demand writes the allocation leg and the reservation of each, 2
+    /// terminal records apiece, beside the demand's own. A batch member that
+    /// ends the transfer declares at least this many when its lease is taken
+    /// ([`crate::CompletionBatchMemberV1::closure_reservations`]). `None` for
+    /// a transfer, or its allocation leg, the root does not hold.
+    #[must_use]
+    pub fn demand_closure_reservations(&self, transfer: &ResourceTransferId) -> Option<usize> {
+        let leg = self
+            .allocation_legs
+            .get(&self.transfers.get(transfer)?.allocation_leg)?;
+        Some(
+            self.reservation_by_demand
+                .get(&leg.demand)
+                .map_or(0, BTreeSet::len),
+        )
+    }
+
+    /// Refuses the batch member that settles under `operation_key` with the
+    /// lease `acquisition` when its operation would close `demand_id` now,
+    /// with more reservations than the member reserved room for
+    /// ([`crate::CompletionBatchMemberV1::closure_reservations`]): an
+    /// allocation gave the demand more while the lease held. Called just
+    /// before [`Self::mark_terminal_demand_closure`], with the state it sees.
+    /// Work of any other lease passes.
+    fn check_batch_closure_room(
+        &self,
+        acquisition: &CompletionLeaseAcquisitionId,
+        operation_key: &ResourceOperationKey,
+        demand_id: &ResourceDemandId,
+    ) -> Result<(), ResourceError> {
+        let Some(member) = self
+            .completion_leases
+            .acquisitions
+            .get(acquisition)
+            .and_then(|acquisition| acquisition.eligibility_envelope.batch_member(operation_key))
+        else {
+            return Ok(());
+        };
+        let Some(demand) = self.demands.get(demand_id) else {
+            return Ok(());
+        };
+        if matches!(
+            demand.status,
+            DemandStatus::Open | DemandStatus::PartiallyFulfilled
+        ) || self.demand_closure_held(demand_id, &self.open_transfer_legs())?
+        {
+            return Ok(());
+        }
+        let reservations = self
+            .reservation_by_demand
+            .get(demand_id)
+            .map_or(0, BTreeSet::len);
+        if reservations > usize::from(member.closure_reservations) {
+            return Err(ResourceError::LimitExceeded(format!(
+                "a batch member's transfer closes its demand with {reservations} reservations, over the {} its lease reserved room for",
+                member.closure_reservations
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `request` is an intermediate advance of a transfer a batch
+    /// member started, past the intermediate links the member declared
+    /// ([`crate::CompletionBatchMemberV1::intermediate_links`]). Such an
+    /// advance is refused, and measured as ordinary work
+    /// ([`Self::terminal_work_is_reserved`]), so it takes no lease's room.
+    fn batch_link_overrun(&self, request: &ResourceTransferProgressRequestV1) -> bool {
+        let Some(transfer) = self.transfers.get(&request.transfer) else {
+            return false;
+        };
+        if transfer.state != ResourceTransferState::InTransit
+            || request.progress != TransferProgressV1::InTransit
+        {
+            return false;
+        }
+        let Some(member) = self
+            .completion_leases
+            .acquisitions
+            .get(&transfer.completion_acquisition)
+            .and_then(|acquisition| {
+                acquisition
+                    .eligibility_envelope
+                    .batch_member(&transfer.operation_key)
+            })
+        else {
+            return false;
+        };
+        // The first in-transit entry is the dispatch.
+        let intermediate = transfer
+            .link_history
+            .iter()
+            .filter(|entry| entry.progress == TransferProgressV1::InTransit)
+            .count()
+            .saturating_sub(1);
+        intermediate >= usize::from(member.intermediate_links)
+    }
+
     /// Whether a production output batch of `credits` credits can ever
     /// settle in this root: it carries at most
     /// [`MAX_PRODUCTION_OUTPUT_BATCH_CREDITS`] credits, and with an empty
@@ -3003,12 +3141,12 @@ impl ResourceState {
             self.report_dirty_grants
                 .extend(self.report_grants.keys().cloned());
         }
-        // Room may have freed (a lease ended), and the records this
-        // operation queued wait for it: the oldest waiting records take what
-        // is free, after this operation's own room was measured. A refused
-        // participant step frees nothing but queued its outcome, which takes
-        // a free slot at once when no older record waits. A batch leg leaves
-        // it to its batch.
+        // Room may have freed (a lease ended or a batch member settled), and
+        // the records this operation queued wait for it: the oldest waiting
+        // records take what is free, after this operation's own room was
+        // measured. A refused participant step frees nothing but queued its
+        // outcome, which takes a free slot at once when no older record
+        // waits. A batch leg leaves it to its batch.
         if measure && (status == ResourceOperationStatus::Applied || queues_outcome) {
             self.promote_waiting_terminal_records()?;
         }
@@ -3155,6 +3293,10 @@ impl ResourceState {
         {
             return Err(refusal.clone());
         }
+        // A member of a batch lease settles against the records as the
+        // batch's earlier members left them.
+        let rebased = self.rebase_batch_member(request);
+        let request = rebased.as_ref().unwrap_or(request);
         match request {
             ResourceOperationRequestV1::ConsumeBatch(value) => {
                 self.consume_batch(value, request_digest, settled_at)
@@ -3244,6 +3386,11 @@ impl ResourceState {
         let operation_key = operation.operation_key();
         let (acquisition, grant, action, reason, exact_evidence, result_ref) = match operation {
             ResourceCompletionOperationV1::Acquire(request) => {
+                if !request.eligibility_envelope.operation_batch.is_empty() {
+                    return Err(ResourceError::InvalidDefinition(
+                        "a batch completion lease is taken in a single step".to_owned(),
+                    ));
+                }
                 if request.recipe.receipts != crate::MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE {
                     return Err(ResourceError::LimitExceeded(
                         "resource completion acquisition must reserve the full bounded terminal receipt path"
@@ -3408,14 +3555,34 @@ impl ResourceState {
                 )
             }
             ResourceCompletionOperationV1::Release(request) => {
-                self.completion_leases.release_capacity(request)?;
-                if self
-                    .completion_leases
-                    .acquisitions
-                    .get(&request.acquisition)
-                    .is_some_and(|value| {
-                        value.state == crate::CompletionLeaseAcquisitionStateV1::Released
-                    })
+                let batch_settled = self.completion_leases.is_batch(&request.acquisition)
+                    && self
+                        .completion_leases
+                        .batch_members
+                        .get(&request.acquisition)
+                        .is_some_and(|members| {
+                            members.values().any(|state| {
+                                *state != crate::CompletionBatchMemberStateV1::Released
+                            })
+                        });
+                if batch_settled {
+                    // A batch lease some of whose members settled gives up
+                    // the rest; once no transfer it started is open it has
+                    // completed, and the reports it reserved are ready.
+                    if self.completion_leases.release_batch(request)? {
+                        self.mark_completion_reports_ready(request.acquisition.clone())?;
+                    }
+                } else {
+                    self.completion_leases.release_capacity(request)?;
+                }
+                if !batch_settled
+                    && self
+                        .completion_leases
+                        .acquisitions
+                        .get(&request.acquisition)
+                        .is_some_and(|value| {
+                            value.state == crate::CompletionLeaseAcquisitionStateV1::Released
+                        })
                 {
                     self.completion_report_reservations
                         .remove(&request.acquisition);
@@ -3684,7 +3851,11 @@ impl ResourceState {
                     .to_owned(),
             ));
         }
-        if lease.recipe.receipts != crate::MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE {
+        // A batch lease reserves exactly what its members write
+        // (`crate::batch_lease_can_fit`), checked when it is acquired.
+        if lease.eligibility_envelope.operation_batch.is_empty()
+            && lease.recipe.receipts != crate::MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE
+        {
             return Err(ResourceError::LimitExceeded(
                 "resource completion acquisition must reserve the full bounded terminal receipt path"
                     .to_owned(),
@@ -3702,6 +3873,28 @@ impl ResourceState {
                 "single-step completion lease names an acquisition or grant that already exists"
                     .to_owned(),
             ));
+        }
+        // A batch lease locks exactly what its members name.
+        crate::lease::validate_batch_targets(
+            &lease.eligibility_envelope,
+            &request.target_versions,
+        )?;
+        // A member ending a transfer reserves the closure of every
+        // reservation its demand holds now.
+        for member in &lease.eligibility_envelope.operation_batch {
+            for target in &member.targets {
+                if let CompletionLockedTargetV1::Transfer { id, .. } = target
+                    && member.binding.kind == crate::ResourceOperationKind::CompleteTransfer
+                    && self
+                        .demand_closure_reservations(id)
+                        .is_some_and(|held| held > usize::from(member.closure_reservations))
+                {
+                    return Err(ResourceError::LimitExceeded(
+                        "a batch member ending a transfer reserves the closure of fewer reservations than its demand holds"
+                            .to_owned(),
+                    ));
+                }
+            }
         }
         // Acquire.
         let acquisition = self.admit_lease_acquisition(lease)?;
@@ -3850,12 +4043,7 @@ impl ResourceState {
         let mut replacement = request.replacement.clone();
         replacement.revision = current.revision.next()?;
         replacement.admitted_sequence = current.admitted_sequence;
-        if let Some(ids) = self.demand_due_index.get_mut(&current.due_at) {
-            ids.remove(&current.id);
-        }
-        if let Some(ids) = self.demand_expiry_index.get_mut(&current.expires_at) {
-            ids.remove(&current.id);
-        }
+        self.unindex_demand(&current.id, current.due_at, current.expires_at);
         self.demand_due_index
             .entry(replacement.due_at)
             .or_default()
@@ -4041,12 +4229,7 @@ impl ResourceState {
                         "minimum_useful_not_met".to_owned()
                     });
                     current.revision = current.revision.next()?;
-                    if let Some(ids) = self.demand_due_index.get_mut(&demand.due_at) {
-                        ids.remove(&demand.id);
-                    }
-                    if let Some(ids) = self.demand_expiry_index.get_mut(&demand.expires_at) {
-                        ids.remove(&demand.id);
-                    }
+                    self.unindex_demand(&demand.id, demand.due_at, demand.expires_at);
                     self.dirty_demands.remove(&demand.id);
                     self.mark_terminal_demand_closure(&demand.id, false)?;
                 }
@@ -4623,6 +4806,7 @@ impl ResourceState {
         for id in &finished {
             leases.acquisitions.remove(id);
             leases.certificates.remove(id);
+            leases.batch_members.remove(id);
         }
         let retired: BTreeSet<_> = finished.into_iter().collect();
         let grants: Vec<_> = leases
@@ -4679,7 +4863,13 @@ impl ResourceState {
                 leg.quantity,
             ),
         )?;
-        self.settle_transfer_start(request, leg.clone(), acquisition, access_grant)?;
+        self.settle_transfer_start(request, leg.clone(), acquisition.clone(), access_grant)?;
+        if self.completion_leases.is_batch(&acquisition) {
+            // The lease stays until the transfer ends; its locks follow the
+            // account to the revision this start left while another member
+            // is still to be redeemed.
+            self.follow_batch_targets(&acquisition, &targets)?;
+        }
         Ok(AppliedOperation {
             quantity: leg.quantity,
             remainder: 0,
@@ -4861,6 +5051,7 @@ impl ResourceState {
         &mut self,
         request: &ResourceTransferProgressRequestV1,
     ) -> Result<AppliedOperation, ResourceError> {
+        let link_overrun = self.batch_link_overrun(request);
         let transfer = self.transfers.get_mut(&request.transfer).ok_or_else(|| {
             ResourceError::NotFound("resource transfer is unavailable".to_owned())
         })?;
@@ -4875,6 +5066,12 @@ impl ResourceState {
             }
             (ResourceTransferState::InTransit, TransferProgressV1::InTransit) => {
                 check_intermediate_link(transfer, &request.transport)?;
+                if link_overrun {
+                    return Err(ResourceError::LimitExceeded(
+                        "a transfer a batch lease started records only the intermediate links its member reserved"
+                            .to_owned(),
+                    ));
+                }
                 ResourceTransferState::InTransit
             }
             (ResourceTransferState::InTransit, TransferProgressV1::ArrivalPending) => {
@@ -5065,7 +5262,12 @@ impl ResourceState {
                     destination,
                     *expected_destination_revision,
                     exact_evidence,
-                    (original_grant, terminal_acquisition, terminal_grant),
+                    (
+                        original_grant,
+                        terminal_acquisition,
+                        terminal_grant,
+                        &terminal_targets,
+                    ),
                 );
             }
             ResourceTransferDispositionV1::AcceptLocal {
@@ -5108,7 +5310,12 @@ impl ResourceState {
                     destination,
                     *expected_destination_revision,
                     exact_evidence,
-                    (original_grant, terminal_acquisition, terminal_grant),
+                    (
+                        original_grant,
+                        terminal_acquisition,
+                        terminal_grant,
+                        &terminal_targets,
+                    ),
                 );
             }
             ResourceTransferDispositionV1::Lose { loss_id, cause } => {
@@ -5220,21 +5427,18 @@ impl ResourceState {
             .map(|leg| leg.demand.clone())
             && self.demands.contains_key(&demand)
         {
+            self.check_batch_closure_room(
+                &request.completion_certificate.acquisition,
+                &request.operation_key,
+                &demand,
+            )?;
             self.mark_terminal_demand_closure(&demand, true)?;
         }
-        self.completion_leases
-            .complete_grant(&snapshot.completion_acquisition, &original_grant)?;
-        self.completion_leases
-            .complete_grant(&terminal_acquisition, &terminal_grant)?;
-        self.record_completed_completion(
-            snapshot.operation_key.clone(),
-            snapshot.completion_acquisition,
-            original_grant,
-        )?;
-        self.record_completed_completion(
-            request.operation_key.clone(),
-            terminal_acquisition,
-            terminal_grant,
+        self.complete_transfer_leases(
+            &snapshot,
+            &request.operation_key,
+            (original_grant, terminal_acquisition, terminal_grant),
+            &terminal_targets,
         )?;
         Ok(AppliedOperation {
             quantity,
@@ -5257,10 +5461,11 @@ impl ResourceState {
         destination: &ResourceAccountId,
         expected_destination_revision: ResourceRevision,
         exact_evidence: Vec<DomainRecordVersionRef>,
-        (original_grant, terminal_acquisition, terminal_grant): (
+        (original_grant, terminal_acquisition, terminal_grant, terminal_targets): (
             CompletionCapacityGrantId,
             CompletionLeaseAcquisitionId,
             CompletionCapacityGrantId,
+            &[CompletionLockedTargetV1],
         ),
     ) -> Result<AppliedOperation, ResourceError> {
         let quantity = snapshot.escrow;
@@ -5287,6 +5492,11 @@ impl ResourceState {
         // The transfer is no longer in flight, so its leg no longer holds
         // back its demand's closure.
         self.active_transfers.remove(&request.transfer);
+        self.check_batch_closure_room(
+            &request.completion_certificate.acquisition,
+            &request.operation_key,
+            &leg.demand,
+        )?;
         self.mark_terminal_demand_closure(&leg.demand, true)?;
         let terminal_sequence = self.next_sequence()?;
         let transfer = self
@@ -5304,19 +5514,11 @@ impl ResourceState {
             terminal_sequence,
             crate::ResourceTerminalRecordKeyV1::Transfer(transfer_id.clone()),
         )?;
-        self.completion_leases
-            .complete_grant(&snapshot.completion_acquisition, &original_grant)?;
-        self.completion_leases
-            .complete_grant(&terminal_acquisition, &terminal_grant)?;
-        self.record_completed_completion(
-            snapshot.operation_key.clone(),
-            snapshot.completion_acquisition.clone(),
-            original_grant,
-        )?;
-        self.record_completed_completion(
-            request.operation_key.clone(),
-            terminal_acquisition,
-            terminal_grant,
+        self.complete_transfer_leases(
+            snapshot,
+            &request.operation_key,
+            (original_grant, terminal_acquisition, terminal_grant),
+            terminal_targets,
         )?;
         Ok(AppliedOperation {
             quantity,
@@ -5402,9 +5604,7 @@ impl ResourceState {
             crate::ResourceTerminalRecordKeyV1::Loss(loss.id.clone()),
         )?;
         self.losses.insert(loss.id.clone(), loss);
-        self.completion_leases
-            .complete_grant(&acquisition, &grant)?;
-        self.record_completed_completion(request.operation_key.clone(), acquisition, grant)?;
+        self.complete_redeemed_lease(&request.operation_key, acquisition, grant, &targets)?;
         Ok(AppliedOperation {
             quantity: request.quantity,
             remainder: 0,
@@ -5502,9 +5702,7 @@ impl ResourceState {
             crate::ResourceTerminalRecordKeyV1::Loss(loss.id.clone()),
         )?;
         self.losses.insert(loss.id.clone(), loss);
-        self.completion_leases
-            .complete_grant(&acquisition, &grant)?;
-        self.record_completed_completion(request.operation_key.clone(), acquisition, grant)?;
+        self.complete_redeemed_lease(&request.operation_key, acquisition, grant, &targets)?;
         Ok(AppliedOperation {
             quantity: request.quantity,
             remainder,
@@ -5570,6 +5768,47 @@ impl ResourceState {
             result_ref: None,
             exact_evidence: vec![request.evidence.clone()],
         })
+    }
+
+    /// Checks the transfers batch leases started against their members: a
+    /// member marked [`crate::CompletionBatchMemberStateV1::TransferOpen`]
+    /// started a transfer still open, under its own key and lease, and every
+    /// open transfer started under a batch lease is such a member. Open
+    /// transfers are never bucketed, so a partial root checks this whole.
+    fn validate_batch_transfers(&self) -> Result<(), ResourceError> {
+        let leases = &self.completion_leases;
+        for (acquisition, states) in &leases.batch_members {
+            for (key, state) in states {
+                if *state == crate::CompletionBatchMemberStateV1::TransferOpen
+                    && !self.transfers.values().any(|transfer| {
+                        transfer.escrow > 0
+                            && &transfer.completion_acquisition == acquisition
+                            && &transfer.operation_key == key
+                    })
+                {
+                    return Err(ResourceError::InvalidDefinition(
+                        "a batch lease member marked open started no open transfer".to_owned(),
+                    ));
+                }
+            }
+        }
+        for transfer in self
+            .transfers
+            .values()
+            .filter(|transfer| transfer.escrow > 0)
+        {
+            if leases.is_batch(&transfer.completion_acquisition)
+                && leases
+                    .batch_member_state(&transfer.completion_acquisition, &transfer.operation_key)
+                    != Some(crate::CompletionBatchMemberStateV1::TransferOpen)
+            {
+                return Err(ResourceError::InvalidDefinition(
+                    "an open transfer started under a batch lease is not its open member"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether a completion lease, the resource plugin's or an external
@@ -5935,9 +6174,7 @@ impl ResourceState {
             }
         };
         if !external_participant {
-            self.completion_leases
-                .complete_grant(&acquisition, &grant)?;
-            self.record_completed_completion(request.operation_key.clone(), acquisition, grant)?;
+            self.complete_redeemed_lease(&request.operation_key, acquisition, grant, &targets)?;
         }
         Ok(AppliedOperation {
             quantity: request.quantity,
@@ -5995,9 +6232,7 @@ impl ResourceState {
             .external_outflow
             .checked_add(u128::from(request.quantity))
             .ok_or(ResourceError::Overflow)?;
-        self.completion_leases
-            .complete_grant(&acquisition, &grant)?;
-        self.record_completed_completion(request.operation_key.clone(), acquisition, grant)?;
+        self.complete_redeemed_lease(&request.operation_key, acquisition, grant, &targets)?;
         Ok(AppliedOperation {
             quantity: request.quantity,
             remainder: 0,
@@ -6395,8 +6630,8 @@ impl ResourceState {
         Ok(())
     }
 
-    /// The archive candidate slots reserved: those of admitted local leases,
-    /// their recipe receipts, and nothing else. An external participant
+    /// The archive candidate slots reserved: what admitted local leases still
+    /// reserve ([`Self::local_lease_reserved_receipts`]), and nothing else. An external participant
     /// reserves none, live or ended: the steps of a granted participant
     /// never wait for room, and the records they leave, a completed
     /// participant's once its reports settle, wait in
@@ -6407,16 +6642,31 @@ impl ResourceState {
         self.local_lease_reserved_receipts()
     }
 
-    /// The hot outcome slots reserved: those of admitted local leases, their
-    /// recipe receipts. An external participant reserves none.
+    /// The hot outcome slots reserved: what admitted local leases still
+    /// reserve ([`Self::local_lease_reserved_receipts`]). An external
+    /// participant reserves none.
     fn reserved_hot_outcome_slots(&self) -> Result<usize, ResourceError> {
         self.local_lease_reserved_receipts()
     }
 
-    /// The recipe receipts of the admitted local leases that have not
-    /// finished.
+    /// The terminal records the admitted local leases that have not finished
+    /// still reserve. A lease of one operation reserves its recipe receipts
+    /// until it ends. A batch lease reserves only what its members still to
+    /// be redeemed, its members whose transfer is open, and a closing
+    /// `Release` may still write
+    /// ([`crate::CompletionLeaseBookV1::batch_reserved_records`]), at most
+    /// its recipe receipts: a member that settled frees its share at once,
+    /// for other work and for the demand expiry sweep, though the lease
+    /// itself holds until its last cart arrives.
+    ///
+    /// Work a lease certifies draws only on the budgets
+    /// ([`Self::room_shortage`] with `reserved_work`), so a member still to
+    /// settle fits as before. The count reads only the lease book's
+    /// acquisitions and batch member states, parts of the live root, so a
+    /// live root and a restored whole root measure room alike.
     fn local_lease_reserved_receipts(&self) -> Result<usize, ResourceError> {
-        self.completion_leases
+        let leases = &self.completion_leases;
+        leases
             .acquisitions
             .values()
             .filter(|acquisition| {
@@ -6427,9 +6677,11 @@ impl ResourceState {
                 )
             })
             .try_fold(0_usize, |total, acquisition| {
-                total
-                    .checked_add(usize::from(acquisition.recipe.receipts))
-                    .ok_or(ResourceError::Overflow)
+                let receipts = usize::from(acquisition.recipe.receipts);
+                let reserved = leases
+                    .batch_reserved_records(acquisition)
+                    .map_or(receipts, |held| held.min(receipts));
+                total.checked_add(reserved).ok_or(ResourceError::Overflow)
             })
     }
 
@@ -6559,10 +6811,12 @@ impl ResourceState {
                         == Some(&leg.completion_certificate)
                 })
             }
-            ResourceOperationRequestV1::AdvanceTransfer(request) => self
-                .transfers
-                .get(&request.transfer)
-                .is_some_and(|transfer| transfer.escrow > 0),
+            ResourceOperationRequestV1::AdvanceTransfer(request) => {
+                self.transfers
+                    .get(&request.transfer)
+                    .is_some_and(|transfer| transfer.escrow > 0)
+                    && !self.batch_link_overrun(request)
+            }
             ResourceOperationRequestV1::CancelTransfer(request) => self
                 .transfers
                 .get(&request.transfer)
@@ -6665,9 +6919,21 @@ impl ResourceState {
         acquisition: CompletionLeaseAcquisitionId,
         grant: CompletionCapacityGrantId,
     ) -> Result<(), ResourceError> {
+        self.record_completion_receipt(operation_key, acquisition.clone(), grant)?;
+        self.mark_completion_reports_ready(acquisition)
+    }
+
+    /// Records the `Completed` receipt of the operation that settled under
+    /// `operation_key` with `grant` of `acquisition`, as a hot candidate.
+    fn record_completion_receipt(
+        &mut self,
+        operation_key: ResourceOperationKey,
+        acquisition: CompletionLeaseAcquisitionId,
+        grant: CompletionCapacityGrantId,
+    ) -> Result<(), ResourceError> {
         let receipt = self.completion_leases.record_receipt(
             operation_key,
-            acquisition.clone(),
+            acquisition,
             Some(grant),
             CompletionLeaseReceiptActionV1::Completed,
             None,
@@ -6676,7 +6942,15 @@ impl ResourceState {
         self.add_hot_candidate(
             sequence,
             crate::ResourceTerminalRecordKeyV1::LeaseReceipt(receipt.sequence),
-        )?;
+        )
+    }
+
+    /// Marks the completion reports `acquisition` reserved, if any, ready to
+    /// publish: its lease has completed.
+    fn mark_completion_reports_ready(
+        &mut self,
+        acquisition: CompletionLeaseAcquisitionId,
+    ) -> Result<(), ResourceError> {
         if let Some(grants) = self
             .completion_report_reservations
             .get(&acquisition)
@@ -6687,6 +6961,260 @@ impl ResourceState {
             self.report_dirty_grants.extend(grants);
         }
         Ok(())
+    }
+
+    /// Completes the local lease the operation that settled under
+    /// `operation_key` redeemed, with its receipt. A lease of one operation
+    /// completes at once. A batch lease settles the member: its locks follow
+    /// the accounts and transfers among `targets`, the member's exact
+    /// targets, while a member is still to be redeemed; it records the
+    /// member's receipt; and it completes, with its reports, only once every
+    /// member has settled or was released.
+    fn complete_redeemed_lease(
+        &mut self,
+        operation_key: &ResourceOperationKey,
+        acquisition: CompletionLeaseAcquisitionId,
+        grant: CompletionCapacityGrantId,
+        targets: &[CompletionLockedTargetV1],
+    ) -> Result<(), ResourceError> {
+        if !self.completion_leases.is_batch(&acquisition) {
+            self.completion_leases
+                .complete_grant(&acquisition, &grant)?;
+            return self.record_completed_completion(operation_key.clone(), acquisition, grant);
+        }
+        self.follow_batch_targets(&acquisition, targets)?;
+        let completed = self
+            .completion_leases
+            .finish_batch_if_closed(&acquisition)?;
+        self.record_completion_receipt(operation_key.clone(), acquisition.clone(), grant)?;
+        if completed {
+            self.mark_completion_reports_ready(acquisition)?;
+        }
+        Ok(())
+    }
+
+    /// Completes the lease a transfer was started under, now that the
+    /// transfer has ended, with the receipt of its start. A batch lease
+    /// settles the transfer's member and completes only once every member
+    /// has settled or was released.
+    fn complete_transfer_start_lease(
+        &mut self,
+        start_key: &ResourceOperationKey,
+        acquisition: CompletionLeaseAcquisitionId,
+        grant: CompletionCapacityGrantId,
+    ) -> Result<(), ResourceError> {
+        if !self.completion_leases.is_batch(&acquisition) {
+            self.completion_leases
+                .complete_grant(&acquisition, &grant)?;
+            return self.record_completed_completion(start_key.clone(), acquisition, grant);
+        }
+        self.completion_leases
+            .end_batch_transfer(&acquisition, start_key)?;
+        let completed = self
+            .completion_leases
+            .finish_batch_if_closed(&acquisition)?;
+        self.record_completion_receipt(start_key.clone(), acquisition.clone(), grant)?;
+        if completed {
+            self.mark_completion_reports_ready(acquisition)?;
+        }
+        Ok(())
+    }
+
+    /// Completes both leases of a transfer's terminal disposition: the one
+    /// the transfer was started under and the one the disposition redeemed
+    /// (`terminal_targets` its exact targets). Without a batch lease this is
+    /// exactly what it was before batch leases existed.
+    fn complete_transfer_leases(
+        &mut self,
+        snapshot: &ResourceTransfer,
+        terminal_key: &ResourceOperationKey,
+        (original_grant, terminal_acquisition, terminal_grant): (
+            CompletionCapacityGrantId,
+            CompletionLeaseAcquisitionId,
+            CompletionCapacityGrantId,
+        ),
+        terminal_targets: &[CompletionLockedTargetV1],
+    ) -> Result<(), ResourceError> {
+        if !self
+            .completion_leases
+            .is_batch(&snapshot.completion_acquisition)
+            && !self.completion_leases.is_batch(&terminal_acquisition)
+        {
+            self.completion_leases
+                .complete_grant(&snapshot.completion_acquisition, &original_grant)?;
+            self.completion_leases
+                .complete_grant(&terminal_acquisition, &terminal_grant)?;
+            self.record_completed_completion(
+                snapshot.operation_key.clone(),
+                snapshot.completion_acquisition.clone(),
+                original_grant,
+            )?;
+            return self.record_completed_completion(
+                terminal_key.clone(),
+                terminal_acquisition,
+                terminal_grant,
+            );
+        }
+        self.complete_transfer_start_lease(
+            &snapshot.operation_key,
+            snapshot.completion_acquisition.clone(),
+            original_grant,
+        )?;
+        self.complete_redeemed_lease(
+            terminal_key,
+            terminal_acquisition,
+            terminal_grant,
+            terminal_targets,
+        )
+    }
+
+    /// Moves the locks of the batch lease `acquisition` after a member
+    /// settled: see [`crate::CompletionLeaseBookV1::follow_batch_targets`].
+    /// The revisions followed are those the member left of the accounts and
+    /// transfers among its exact `targets`.
+    fn follow_batch_targets(
+        &mut self,
+        acquisition: &CompletionLeaseAcquisitionId,
+        targets: &[CompletionLockedTargetV1],
+    ) -> Result<(), ResourceError> {
+        let current: Vec<_> = targets
+            .iter()
+            .filter_map(|target| match target {
+                CompletionLockedTargetV1::Account { id, .. } => {
+                    self.accounts
+                        .get(id)
+                        .map(|account| CompletionLockedTargetV1::Account {
+                            id: id.clone(),
+                            revision: account.revision,
+                        })
+                }
+                CompletionLockedTargetV1::Transfer { id, .. } => {
+                    self.transfers
+                        .get(id)
+                        .map(|transfer| CompletionLockedTargetV1::Transfer {
+                            id: id.clone(),
+                            revision: transfer.revision,
+                        })
+                }
+                CompletionLockedTargetV1::AllocationLeg { .. }
+                | CompletionLockedTargetV1::Demand { .. }
+                | CompletionLockedTargetV1::ExternalRecord { .. } => None,
+            })
+            .collect();
+        self.completion_leases
+            .follow_batch_targets(acquisition, &current)
+    }
+
+    /// The member of a batch lease that `request` is, with every account and
+    /// transfer revision it names that its lease found replaced by the
+    /// latest revision the lease follows of that record, the revision the
+    /// batch's earlier members left. `None` when `request` redeems no batch
+    /// lease the root holds with its persisted certificate, or names no such
+    /// revision that moved.
+    ///
+    /// So each member of a batch may name a record as the lease found it,
+    /// and settles against it as the batch left it: a member refused for its
+    /// own reasons does not make a later one stale. The outcome keeps the
+    /// digest of the request as sent.
+    fn rebase_batch_member(
+        &self,
+        request: &ResourceOperationRequestV1,
+    ) -> Option<ResourceOperationRequestV1> {
+        let certificate = match request {
+            ResourceOperationRequestV1::Credit(value) => &value.completion_certificate,
+            ResourceOperationRequestV1::ExternalOutflow(value) => &value.completion_certificate,
+            ResourceOperationRequestV1::RecordLoss(value) => &value.completion_certificate,
+            ResourceOperationRequestV1::RecordTransferLoss(value) => &value.completion_certificate,
+            ResourceOperationRequestV1::BeginTransfer(value) => &value.completion_certificate,
+            ResourceOperationRequestV1::CompleteTransfer(value) => &value.completion_certificate,
+            _ => return None,
+        };
+        let acquisition = &certificate.acquisition;
+        if !self.completion_leases.is_batch(acquisition)
+            || self.completion_leases.certificate(acquisition) != Some(certificate)
+        {
+            return None;
+        }
+        let leases = &self.completion_leases;
+        let account = |id: &ResourceAccountId, revision: ResourceRevision| {
+            leases
+                .batch_followed_revision(
+                    acquisition,
+                    &CompletionLockedTargetV1::Account {
+                        id: id.clone(),
+                        revision,
+                    },
+                )
+                .unwrap_or(revision)
+        };
+        let transfer = |id: &ResourceTransferId, revision: ResourceRevision| {
+            leases
+                .batch_followed_revision(
+                    acquisition,
+                    &CompletionLockedTargetV1::Transfer {
+                        id: id.clone(),
+                        revision,
+                    },
+                )
+                .unwrap_or(revision)
+        };
+        let mut rebased = request.clone();
+        match &mut rebased {
+            ResourceOperationRequestV1::Credit(value) => {
+                value.expected_account_revision =
+                    account(&value.account, value.expected_account_revision);
+            }
+            ResourceOperationRequestV1::ExternalOutflow(value) => {
+                value.expected_account_revision =
+                    account(&value.account, value.expected_account_revision);
+            }
+            ResourceOperationRequestV1::RecordLoss(value) => {
+                value.expected_account_revision =
+                    account(&value.account, value.expected_account_revision);
+            }
+            ResourceOperationRequestV1::RecordTransferLoss(value) => {
+                value.expected_transfer_revision =
+                    transfer(&value.transfer, value.expected_transfer_revision);
+            }
+            ResourceOperationRequestV1::BeginTransfer(value) => {
+                value.expected_account_revision =
+                    account(&value.allocation.account, value.expected_account_revision);
+            }
+            ResourceOperationRequestV1::CompleteTransfer(value) => {
+                value.expected_transfer_revision =
+                    transfer(&value.transfer, value.expected_transfer_revision);
+                let source = self
+                    .transfers
+                    .get(&value.transfer)
+                    .map(|current| current.source.clone());
+                match &mut value.disposition {
+                    ResourceTransferDispositionV1::Accept {
+                        destination,
+                        expected_destination_revision,
+                        ..
+                    }
+                    | ResourceTransferDispositionV1::AcceptLocal {
+                        destination,
+                        expected_destination_revision,
+                        ..
+                    } => {
+                        *expected_destination_revision =
+                            account(&*destination, *expected_destination_revision);
+                    }
+                    ResourceTransferDispositionV1::Return {
+                        expected_source_revision,
+                    } => {
+                        if let Some(source) = source {
+                            *expected_source_revision = account(&source, *expected_source_revision);
+                        }
+                    }
+                    ResourceTransferDispositionV1::Lose { .. }
+                    | ResourceTransferDispositionV1::ExternalOutflow { .. } => {}
+                }
+            }
+            _ => return None,
+        }
+        (rebased != *request).then_some(rebased)
     }
 
     fn validate_completion_locked_targets(
@@ -6740,6 +7268,18 @@ impl ResourceState {
         required_targets: &[CompletionLockedTargetV1],
         redeemed: crate::CompletionOperationBindingV1,
     ) -> Result<(CompletionLeaseAcquisitionId, CompletionCapacityGrantId), ResourceError> {
+        // A batch lease authorizes each of its members under the member's
+        // own operation key, not the lease's.
+        if self.completion_leases.is_batch(&certificate.acquisition) {
+            let grant = self.completion_leases.redeem_batch_member(
+                certificate,
+                at,
+                operation_key,
+                required_targets,
+                redeemed,
+            )?;
+            return Ok((certificate.acquisition.clone(), grant));
+        }
         if &certificate.operation_key != operation_key {
             return Err(ResourceError::Authority(
                 "completion certificate is bound to another resource operation".to_owned(),
@@ -7025,8 +7565,9 @@ impl ResourceState {
     ///
     /// `at` is the debit's certified lease time and `settled_at` the boundary
     /// time that settles it (`None` for a detached caller, whose request time
-    /// stands in). An activated lease does not expire and demand expiry is
-    /// lazy, so the grant must be current when the debit settles, and a
+    /// stands in). An activated lease does not expire, and a demand can read
+    /// open past its instant while the archive room is short, so the grant
+    /// must be current when the debit settles, and a
     /// granted debit settles only at its certified time, as adapter ingress
     /// already requires of every irreversible operation.
     fn granted_debit_authority(
@@ -7167,11 +7708,14 @@ impl ResourceState {
     /// - a lease bound to another operation, as far as the request alone
     ///   shows it (kind, disposition, and the quantity when the request fixes
     ///   it; the redemption checks the rest);
+    /// - a batch lease ([`crate::EligibilityEnvelopeV1::operation_batch`])
+    ///   of which the request is not a member under its operation key, or
+    ///   whose member is bound to another operation;
     /// - for an external inflow `Credit`, a lease that is not bound to an
-    ///   operation ([`crate::CompletionOperationBindingV1`]); and
-    /// - an `Acquire` whose envelope carries a binding: only the issuer of a
-    ///   lease, the host application or a plugin that coordinates it, binds
-    ///   it.
+    ///   operation ([`crate::CompletionOperationBindingV1`]) or a batch; and
+    /// - an `Acquire` whose envelope carries a binding or a batch: only the
+    ///   issuer of a lease, the host application or a plugin that coordinates
+    ///   it, binds it.
     ///
     /// The plugin refuses a redemption at admission, so it takes no key, and
     /// again at settlement, as a recorded rejection, if the lease changed in
@@ -7186,7 +7730,8 @@ impl ResourceState {
         if let ResourceOperationRequestV1::Completion(ResourceCompletionOperationV1::Acquire(
             acquisition,
         )) = request
-            && acquisition.eligibility_envelope.operation_binding.is_some()
+            && (acquisition.eligibility_envelope.operation_binding.is_some()
+                || !acquisition.eligibility_envelope.operation_batch.is_empty())
         {
             return Some(ResourceError::Authority(
                 "a holder's completion lease acquisition carries no operation binding; the lease's issuer binds it"
@@ -7201,6 +7746,24 @@ impl ResourceState {
             else {
                 continue;
             };
+            if !acquisition.eligibility_envelope.operation_batch.is_empty() {
+                // A batch lease authorizes each member under its own key,
+                // as bound.
+                let admitted = acquisition
+                    .eligibility_envelope
+                    .batch_member(&request.operation_key())
+                    .is_some_and(|member| {
+                        member.binding.admits(
+                            redemption.kind,
+                            redemption.disposition,
+                            redemption.quantity,
+                        )
+                    });
+                if !admitted {
+                    return Some(lease_bound_elsewhere());
+                }
+                continue;
+            }
             match acquisition.eligibility_envelope.operation_binding {
                 Some(binding)
                     if !binding.admits(
@@ -7404,66 +7967,372 @@ impl ResourceState {
             ));
         }
         for demand_id in expired {
-            let snapshot = self.demands.get(&demand_id).cloned().ok_or_else(|| {
-                ResourceError::InvalidDefinition(
-                    "resource demand expiry index contains an unavailable demand".to_owned(),
-                )
-            })?;
-            if !matches!(
-                snapshot.status,
-                DemandStatus::Open | DemandStatus::PartiallyFulfilled
-            ) {
-                continue;
-            }
-            let demand = self.demands.get_mut(&demand_id).expect("selected above");
-            demand.status = DemandStatus::Expired;
-            demand.revision = demand.revision.next()?;
-            let mut released = 0_u64;
-            let reservation_ids = self
-                .reservation_by_demand
-                .get(&demand_id)
-                .cloned()
-                .unwrap_or_default();
-            for reservation_id in reservation_ids {
-                let reservation = self.reservations.get_mut(&reservation_id).ok_or_else(|| {
-                    ResourceError::InvalidDefinition(
-                        "resource demand reservation index contains an unavailable reservation"
-                            .to_owned(),
-                    )
-                })?;
-                if reservation.status != ReservationStatus::Active {
-                    continue;
-                }
-                reservation.status = ReservationStatus::Expired;
-                reservation.revision = reservation.revision.next()?;
-                released = released
-                    .checked_add(reservation.quantity)
-                    .ok_or(ResourceError::Overflow)?;
-                if let Some(leg) = self.allocation_legs.get_mut(&reservation.allocation_leg) {
-                    leg.status = AllocationLegStatus::Expired;
-                    leg.revision = leg.revision.next()?;
-                    leg.semantic_digest.clear();
-                    leg.semantic_digest =
-                        canonical_digest("canwu.resource.allocation-leg.v1", leg)?;
-                }
-            }
-            if let Some(grant_id) = snapshot.source_policy.access_grant()
-                && released > 0
-            {
-                self.release_access_grant(grant_id, released)?;
-            }
-            if let Some(ids) = self.demand_due_index.get_mut(&snapshot.due_at) {
-                ids.remove(&demand_id);
-            }
-            if let Some(ids) = self.demand_expiry_index.get_mut(&snapshot.expires_at) {
-                ids.remove(&demand_id);
-            }
-            self.dirty_demands.remove(&demand_id);
-            self.mark_terminal_demand_closure(&demand_id, false)?;
+            self.expire_demand(&demand_id, false)?;
         }
         self.demand_due_index.retain(|_, ids| !ids.is_empty());
         self.demand_expiry_index.retain(|_, ids| !ids.is_empty());
         Ok(())
+    }
+
+    /// Expires the open demand `demand_id`: it reads `Expired` with its
+    /// fulfilled quantity kept, its active reservations and their legs read
+    /// `Expired`, what they held returns to its accounts and its access
+    /// grant, it leaves the due, expiry, and dirty indexes
+    /// ([`Self::unindex_demand`]), and its closure becomes hot terminal
+    /// unless an open transfer still draws on it. A demand that is no longer
+    /// open is left as it is. An allocation pass ([`Self::expire_demands`])
+    /// and the boundary sweep ([`Self::expire_selected_demands`]) expire
+    /// a demand through this one body; `room_is_measured_after` is as for
+    /// [`Self::mark_terminal_demand_closure`].
+    fn expire_demand(
+        &mut self,
+        demand_id: &ResourceDemandId,
+        room_is_measured_after: bool,
+    ) -> Result<(), ResourceError> {
+        let snapshot = self.demands.get(demand_id).cloned().ok_or_else(|| {
+            ResourceError::InvalidDefinition(
+                "resource demand expiry index contains an unavailable demand".to_owned(),
+            )
+        })?;
+        if !matches!(
+            snapshot.status,
+            DemandStatus::Open | DemandStatus::PartiallyFulfilled
+        ) {
+            return Ok(());
+        }
+        let demand = self.demands.get_mut(demand_id).expect("selected above");
+        demand.status = DemandStatus::Expired;
+        demand.revision = demand.revision.next()?;
+        let mut released = 0_u64;
+        let reservation_ids = self
+            .reservation_by_demand
+            .get(demand_id)
+            .cloned()
+            .unwrap_or_default();
+        for reservation_id in reservation_ids {
+            let reservation = self.reservations.get_mut(&reservation_id).ok_or_else(|| {
+                ResourceError::InvalidDefinition(
+                    "resource demand reservation index contains an unavailable reservation"
+                        .to_owned(),
+                )
+            })?;
+            if reservation.status != ReservationStatus::Active {
+                continue;
+            }
+            reservation.status = ReservationStatus::Expired;
+            reservation.revision = reservation.revision.next()?;
+            released = released
+                .checked_add(reservation.quantity)
+                .ok_or(ResourceError::Overflow)?;
+            if let Some(leg) = self.allocation_legs.get_mut(&reservation.allocation_leg) {
+                leg.status = AllocationLegStatus::Expired;
+                leg.revision = leg.revision.next()?;
+                leg.semantic_digest.clear();
+                leg.semantic_digest = canonical_digest("canwu.resource.allocation-leg.v1", leg)?;
+            }
+        }
+        if let Some(grant_id) = snapshot.source_policy.access_grant()
+            && released > 0
+        {
+            self.release_access_grant(grant_id, released)?;
+        }
+        self.unindex_demand(demand_id, snapshot.due_at, snapshot.expires_at);
+        self.dirty_demands.remove(demand_id);
+        self.mark_terminal_demand_closure(demand_id, room_is_measured_after)
+    }
+
+    /// Takes `demand_id` out of the due index at `due_at` and the expiry
+    /// index at `expires_at`, and drops a key it leaves empty, so the first
+    /// key of the expiry index is always an instant some open demand
+    /// expires at.
+    fn unindex_demand(
+        &mut self,
+        demand_id: &ResourceDemandId,
+        due_at: SimTime,
+        expires_at: SimTime,
+    ) {
+        if let Some(ids) = self.demand_due_index.get_mut(&due_at) {
+            ids.remove(demand_id);
+            if ids.is_empty() {
+                self.demand_due_index.remove(&due_at);
+            }
+        }
+        if let Some(ids) = self.demand_expiry_index.get_mut(&expires_at) {
+            ids.remove(demand_id);
+            if ids.is_empty() {
+                self.demand_expiry_index.remove(&expires_at);
+            }
+        }
+    }
+
+    /// Chooses, at the boundary's time `at`, the due demands one sweep
+    /// expires, as an allocation pass at that time would expire them, without
+    /// one, and changes nothing ([`Self::expire_selected_demands`] expires
+    /// them).
+    ///
+    /// The sweep is ordinary work: the closures it adds must fit beside the
+    /// hot terminal records and the room admitted local leases reserve, and
+    /// the hot outcomes beside the outcome slots they reserve, as for an
+    /// applied operation ([`Self::room_shortage`]). The free room is read
+    /// from the root's ledgers and admitted leases. Then each demand due by
+    /// `at`, in expiry order and then by identity, is sized from the live
+    /// root ([`Self::expired_demand_closure_records`]); nothing needs to be
+    /// attached for that, since an open demand, its reservations, its legs,
+    /// and the open transfers are all in the live root.
+    ///
+    /// - A closure that adds no record (an open transfer or a reserved leg
+    ///   holds it) is chosen whatever the room.
+    /// - One that fits the room left is chosen, and spends that room.
+    /// - One that can never fit, even beside an empty backlog and no
+    ///   reservation, is passed over, and costs nothing against either cap.
+    /// - One larger than the room left is passed over as a misfit, so a
+    ///   large closure never holds back a smaller one behind it.
+    ///
+    /// The selection chooses at most `budget` demands. Once the budget is
+    /// spent it walks on only to find whether a demand it could expire now is
+    /// left (`more_due`, for the next sweep at this instant). It stops when
+    /// `budget` misfits were passed over, which caps the work of a sweep
+    /// while room is short; the demands after them stay due for want of
+    /// room.
+    pub(crate) fn select_demands_to_expire(
+        &self,
+        at: SimTime,
+        budget: usize,
+    ) -> Result<DemandExpirySelection, ResourceError> {
+        let mut selection = DemandExpirySelection::default();
+        let mut due = self
+            .demand_expiry_index
+            .range(..=at)
+            .flat_map(|(_, ids)| ids.iter())
+            .peekable();
+        if due.peek().is_none() {
+            return Ok(selection);
+        }
+        let reserved_candidates = self.reserved_terminal_archive_slots()?;
+        let reserved_outcomes = self.reserved_hot_outcome_slots()?;
+        let outcomes_fit = self
+            .hot_operation_outcomes()
+            .checked_add(reserved_outcomes)
+            .ok_or(ResourceError::Overflow)?
+            <= self.limits.max_operation_outcomes;
+        let max = self.limits.max_archive_candidates;
+        let mut hot = self.hot_terminal_records();
+        let mut free = if outcomes_fit {
+            max.saturating_sub(
+                hot.checked_add(reserved_candidates)
+                    .ok_or(ResourceError::Overflow)?,
+            )
+        } else {
+            0
+        };
+        // Why a closure of `records` does not fit beside `hot` records: an
+        // archive backlog when a commit of every hot candidate would make
+        // room (it leaves its own receipt as the one candidate and archives
+        // every hot outcome), else room the leases reserve, permanent when
+        // the closure would not fit even beside an empty backlog and no
+        // reservation.
+        let shortage_for = |records: usize, hot: usize| {
+            let commit_makes_room = hot > 0
+                && records
+                    .saturating_add(1)
+                    .saturating_add(reserved_candidates)
+                    <= max
+                && reserved_outcomes <= self.limits.max_operation_outcomes;
+            if commit_makes_room {
+                RoomShortage::ArchiveBacklog
+            } else {
+                RoomShortage::ReservedCapacity {
+                    permanent: records.saturating_add(usize::from(hot > 0)) > max,
+                }
+            }
+        };
+        let open_transfer_legs = self.open_transfer_legs();
+        let mut misfits = 0_usize;
+        let mut passed_over = false;
+        for demand_id in due {
+            if misfits >= budget {
+                // The misfits that reached the cap set the shortage.
+                break;
+            }
+            let records = self.expired_demand_closure_records(demand_id, &open_transfer_legs)?;
+            let permanent = records > 0 && records.saturating_add(usize::from(hot > 0)) > max;
+            let fits = records == 0 || (!permanent && records <= free);
+            if selection.demands.len() >= budget {
+                // The budget is spent. The walk goes on, up to the misfit
+                // cap, only to learn whether a demand it could expire now is
+                // left, for the next sweep at this instant; permanent ones
+                // are passed over as below.
+                if fits {
+                    selection.more_due = true;
+                    break;
+                }
+            } else if fits {
+                if records > 0 {
+                    free -= records;
+                    hot = hot.checked_add(records).ok_or(ResourceError::Overflow)?;
+                    selection.records = selection
+                        .records
+                        .checked_add(records)
+                        .ok_or(ResourceError::Overflow)?;
+                }
+                selection.demands.push(demand_id.clone());
+                continue;
+            }
+            if permanent {
+                passed_over = true;
+            } else {
+                misfits += 1;
+                if selection.shortage.is_none() {
+                    selection.shortage = Some(shortage_for(records, hot));
+                }
+            }
+        }
+        if selection.shortage.is_none() && passed_over {
+            selection.shortage = Some(RoomShortage::ReservedCapacity { permanent: true });
+        }
+        Ok(selection)
+    }
+
+    /// The hot terminal records the expiry of the open demand `demand_id`
+    /// would add ([`Self::expire_demand`]): none when its closure stays held
+    /// (an open transfer draws on one of its legs, or a leg it does not
+    /// expire is still reserved), otherwise its legs, its reservations, and
+    /// the demand. It reads the live root only: no closure record of an open
+    /// demand is hot, since only a terminal demand's closure is marked.
+    fn expired_demand_closure_records(
+        &self,
+        demand_id: &ResourceDemandId,
+        open_transfer_legs: &BTreeSet<&ResourceAllocationLegId>,
+    ) -> Result<usize, ResourceError> {
+        let demand = self.demands.get(demand_id).ok_or_else(|| {
+            ResourceError::InvalidDefinition(
+                "resource demand expiry index contains an unavailable demand".to_owned(),
+            )
+        })?;
+        if !matches!(
+            demand.status,
+            DemandStatus::Open | DemandStatus::PartiallyFulfilled
+        ) {
+            return Ok(0);
+        }
+        debug_assert!(
+            !self.hot_candidate_attached(&crate::ResourceTerminalRecordKeyV1::Demand(
+                demand_id.clone()
+            )),
+            "an open demand is never a hot terminal record"
+        );
+        let mut records = 1_usize;
+        for reservation_id in self
+            .reservation_by_demand
+            .get(demand_id)
+            .into_iter()
+            .flatten()
+        {
+            let reservation = self.reservations.get(reservation_id).ok_or_else(|| {
+                ResourceError::InvalidDefinition(
+                    "resource demand reservation index contains an unavailable reservation"
+                        .to_owned(),
+                )
+            })?;
+            let leg = self
+                .allocation_legs
+                .get(&reservation.allocation_leg)
+                .ok_or_else(|| {
+                    ResourceError::InvalidDefinition(
+                        "resource reservation lost its allocation leg".to_owned(),
+                    )
+                })?;
+            // The expiry ends an active reservation and its leg; any other
+            // keeps its state, as `demand_closure_held` then reads it.
+            let leg_stays_reserved = reservation.status != ReservationStatus::Active
+                && leg.status == AllocationLegStatus::Reserved;
+            if leg_stays_reserved || open_transfer_legs.contains(&leg.id) {
+                return Ok(0);
+            }
+            debug_assert!(
+                !self.hot_candidate_attached(&crate::ResourceTerminalRecordKeyV1::Reservation(
+                    reservation.id.clone()
+                )) && !self.hot_candidate_attached(
+                    &crate::ResourceTerminalRecordKeyV1::AllocationLeg(leg.id.clone())
+                ),
+                "no closure record of an open demand is a hot terminal record"
+            );
+            records = records.checked_add(2).ok_or(ResourceError::Overflow)?;
+        }
+        Ok(records)
+    }
+
+    /// Expires the demands `selection` chose
+    /// ([`Self::select_demands_to_expire`]), as an allocation pass at the
+    /// boundary's time would: each reads `Expired` with its fulfilled
+    /// quantity kept and its reservations released ([`Self::expire_demand`]).
+    /// No outcome is recorded: the sweep has no operation key. Every closure
+    /// it names must be attached before the call.
+    ///
+    /// The root is copied once, after every attach and before the first
+    /// expiry. Then every report grant is dirtied, as after any applied
+    /// operation, waiting terminal records take the room left free, and the
+    /// root must stay within the operation byte cap. When it does not, the
+    /// sweep keeps half its expiries, then half of those, and so on, each
+    /// time from the copy; none kept is [`DemandExpirySweep::NoRoom`] with
+    /// [`RoomShortage::RootLimit`], with the root as it was. An error is an
+    /// invariant failure that fails the boundary.
+    pub(crate) fn expire_selected_demands(
+        &mut self,
+        selection: DemandExpirySelection,
+    ) -> Result<DemandExpirySweep, ResourceError> {
+        let DemandExpirySelection {
+            demands,
+            records,
+            mut more_due,
+            mut shortage,
+        } = selection;
+        if demands.is_empty() {
+            return Ok(shortage.map_or(DemandExpirySweep::Quiet, DemandExpirySweep::NoRoom));
+        }
+        let before = self.clone();
+        for demand_id in &demands {
+            self.expire_demand(demand_id, true)?;
+        }
+        debug_assert_eq!(
+            self.hot_terminal_records(),
+            before.hot_terminal_records().saturating_add(records),
+            "the sweep's closures add the records they were sized at"
+        );
+        let mut kept = demands;
+        loop {
+            if kept.is_empty() {
+                *self = before;
+                return Ok(DemandExpirySweep::NoRoom(RoomShortage::RootLimit));
+            }
+            self.report_dirty_grants
+                .extend(self.report_grants.keys().cloned());
+            // As after an applied operation: waiting terminal records take
+            // the room that is free once the sweep's own room was measured.
+            let checked = self.promote_waiting_terminal_records().and_then(|_| {
+                self.refresh_continuation();
+                self.validate_within(self.limits.operation_state_bytes())
+            });
+            match checked {
+                Ok(()) => {
+                    return Ok(DemandExpirySweep::Expired {
+                        demands: kept,
+                        more_due,
+                        shortage,
+                    });
+                }
+                Err(ResourceError::LimitExceeded(_)) => {
+                    kept.truncate(kept.len() / 2);
+                    shortage = Some(RoomShortage::RootLimit);
+                    more_due = false;
+                    *self = before.clone();
+                    for demand_id in &kept {
+                        self.expire_demand(demand_id, true)?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn validate_account_contract(&self, account: &ResourceAccount) -> Result<(), ResourceError> {
@@ -8134,6 +9003,7 @@ impl ResourceState {
         self.run_budget.validate()?;
         self.validate_run_budget_totals()?;
         self.completion_leases.validate(&self.run_budget)?;
+        self.validate_batch_transfers()?;
         self.external_completion_participants
             .validate(&self.run_budget)?;
         let mut archive_head = self.archive_head.clone();

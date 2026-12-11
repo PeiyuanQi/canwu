@@ -22,9 +22,10 @@ pub use canwu_event::{CauseRef, EventAudience, EventKind, EventKindError, SimEve
 pub use canwu_knowledge::{
     ActorKnowledge, ArmyKnowledge, BodiesById, CurrentRecords, EstimateRange, HolderEntriesIter,
     HolderEntry, HolderLedger, HolderLedgers, HolderLedgersIter, HolderRecordsIter,
-    KNOWLEDGE_COMMITMENT_CHUNK_ENTRIES, KnowledgeBodyDigest, KnowledgeCursor,
-    KnowledgeEncodingError, KnowledgeHistoryView, KnowledgeLedgerError, KnowledgeOrigin,
-    KnowledgeQuery, KnowledgeQueryError, KnowledgeQueryResult, KnowledgeReadCut, KnowledgeRecord,
+    KNOWLEDGE_COMMITMENT_CHUNK_ENTRIES, KnowledgeArrival, KnowledgeArrivalCursor,
+    KnowledgeArrivalPage, KnowledgeBodyDigest, KnowledgeCursor, KnowledgeEncodingError,
+    KnowledgeHistoryView, KnowledgeLedgerError, KnowledgeOrigin, KnowledgeQuery,
+    KnowledgeQueryError, KnowledgeQueryResult, KnowledgeReadCut, KnowledgeRecord,
     KnowledgeRecordBody, KnowledgeRecordDraft, KnowledgeRecordView, KnowledgeRetention,
     KnowledgeSnapshot, KnowledgeSource, KnowledgeSubject, KnowledgeSubjectTarget,
     MAX_KNOWLEDGE_PAGE_SIZE,
@@ -56,44 +57,46 @@ pub use canwu_sim::{
     CommitmentRoots, CompactedSimulation, ControllerDecision, ControllerPolicy, CreatedPerson,
     CustodyState, DECISION_ARCHIVE_BUCKET_PAGE_FORMAT_VERSION, DECISION_ARCHIVE_FORMAT_VERSION,
     DECISION_MAKER_DEAD_REASON, DECISION_MAKER_UNAVAILABLE_REASON,
-    DECISION_REQUEST_COMMITMENT_DOMAIN, DecisionAction, DecisionArchiveBlob,
-    DecisionArchiveBucketPage, DecisionArchiveProvider, DecisionArchiveReceipt,
-    DecisionArchiveRecord, DecisionArchiveStore, DecisionArchiveStoreOutcome,
-    DecisionAttemptErrorCode, DecisionAttemptOutcome, DecisionAttemptRecord, DecisionAuthority,
-    DecisionContext, DecisionController, DecisionControllerBinding, DecisionCustodyAddress,
-    DecisionError, DecisionErrorCode, DecisionEvaluation, DecisionExternalEvidence,
-    DecisionFactorContribution, DecisionHistoryCursor, DecisionHistoryKey, DecisionHistoryLocation,
-    DecisionHistoryPage, DecisionHistoryQueryBudget, DecisionHotState, DecisionIngressRequest,
+    DECISION_REQUEST_COMMITMENT_DOMAIN, DECISION_REVISION_MISALIGNED, DecisionAction,
+    DecisionArchiveBlob, DecisionArchiveBucketPage, DecisionArchiveProvider,
+    DecisionArchiveReceipt, DecisionArchiveRecord, DecisionArchiveStore,
+    DecisionArchiveStoreOutcome, DecisionAttemptErrorCode, DecisionAttemptOutcome,
+    DecisionAttemptRecord, DecisionAuthority, DecisionContext, DecisionController,
+    DecisionControllerBinding, DecisionCustodyAddress, DecisionError, DecisionErrorCode,
+    DecisionEvaluation, DecisionExternalEvidence, DecisionFactorContribution,
+    DecisionHistoryCursor, DecisionHistoryKey, DecisionHistoryLocation, DecisionHistoryPage,
+    DecisionHistoryQueryBudget, DecisionHotState, DecisionIngressRequest,
     DecisionLocatorScaleMetrics, DecisionMutation, DecisionOption, DecisionOptionEvaluation,
     DecisionOptionWeight, DecisionOrigin, DecisionOutcome, DecisionPolicy, DecisionPolicyIdentity,
     DecisionPolicyKind, DecisionRandomEvidence, DecisionRule, DecisionStage, DecisionState,
     DecisionTicket, DecisionTicketDraft, DecisionTicketState, DecisionTrace, DemoIds, DomainRecord,
     DomainRecordChange, DomainRecordClass, DomainRecordCommitmentRoots, DomainRecordDraft,
-    DomainRecordLifecycle, DomainRecordMutation, DomainRecordMutationPolicy, DomainRecordOperation,
-    DomainRecordPage, DomainRecordPageRoots, DomainRecordSchema, DomainReference,
-    DomainReferenceSchema, DomainReferenceTarget, DomainReferenceTargetKind, ENGINE_VERSION,
-    ErrorCode, EvaluationLimitsV1, EvidenceArchiveIndex, EvidenceCursor, EvidenceIndexEntry,
-    EvidenceItemLocator, EvidenceJournalKind, EvidenceJournalRoots, EvidenceJournalSegment,
-    EvidenceNestedLocator, EvidenceSealToken, ExternalDecisionOption, ExternalDecisionRequest,
-    ExternalDecisionResponse, ExternalPolicy, Government, GuardedUtilityPolicy, HolderPublication,
-    HumanDecisionResponse, HumanPolicy, IDENTITY_EVIDENCE_DEPENDENCIES_FIELD,
-    IDENTITY_EVIDENCE_DEPENDENCIES_FORMAT_VERSION, IdentityEvidenceDependenciesV1,
-    IngressCancellationAuthority, IngressClass, IngressPayload, IngressReceipt, IngressRecord,
-    InteractionPolicy, Issuer, KnowledgeLimitsV1, KnowledgePublicationBudget,
-    KnowledgePublicationGroup, KnowledgePublicationReservation, KnowledgeReservedPlugin,
-    KnowledgeSubjectSchema, KnowledgeSubjectTargetKind, KnowledgeSupersession, KnowledgeWriteGrant,
-    LetterCargo, LetterStatus, LifeState, LlmModelIdentity, LlmPolicy,
-    MAX_DECISION_ARCHIVE_BATCH_ENTRIES, MAX_DECISION_HISTORY_PAGE_BYTES,
-    MAX_DECISION_HISTORY_PAGE_SIZE, MAX_INGRESS_CANCELLATION_REASON_BYTES,
-    MAX_OWNER_AUTHORIZED_MUTATIONS, MAX_OWNER_AUTHORIZED_PARTICIPANTS, MAX_PAGED_RECORD_BYTES,
-    MAX_STATE_DELTA_PAGES, MAX_STATE_PAGE_BYTES, MaintenanceChangeRecord,
-    MaintenanceDependencyResolverDescriptor, MaintenanceDisposition, MaintenanceIngressRequest,
-    MaintenanceRejectionReceipt, MapPoint, OWNER_AUTHORIZED_MAINTENANCE_FORMAT_VERSION,
-    ObservationPolicy, OrderedRulePolicy, OutboxEntry, OwnerAuthorizedMaintenanceDraft,
-    OwnerAuthorizedMaintenanceParticipant, OwnerAuthorizedMaintenanceRequest,
-    OwnerAuthorizedMutation, OwnerAuthorizedParticipantDraft, OwnerAuthorizedParticipantProposal,
-    OwnerAuthorizedParticipantRole, OwnerAuthorizedRecordExpectation,
-    PAGED_CHECKPOINT_FORMAT_VERSION, PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD,
+    DomainRecordIdentityReuse, DomainRecordLifecycle, DomainRecordMutation,
+    DomainRecordMutationPolicy, DomainRecordOperation, DomainRecordPage, DomainRecordPageRoots,
+    DomainRecordSchema, DomainReference, DomainReferenceSchema, DomainReferenceTarget,
+    DomainReferenceTargetKind, ENGINE_VERSION, ErrorCode, EvaluationLimitsV1, EvidenceArchiveIndex,
+    EvidenceCursor, EvidenceIndexEntry, EvidenceItemLocator, EvidenceJournalKind,
+    EvidenceJournalRoots, EvidenceJournalSegment, EvidenceNestedLocator, EvidenceSealToken,
+    ExternalDecisionOption, ExternalDecisionRequest, ExternalDecisionResponse, ExternalPolicy,
+    Government, GuardedUtilityPolicy, HolderPublication, HumanDecisionResponse, HumanPolicy,
+    IDENTITY_EVIDENCE_DEPENDENCIES_FIELD, IDENTITY_EVIDENCE_DEPENDENCIES_FORMAT_VERSION,
+    IdentityEvidenceDependenciesV1, IngressCancellationAuthority, IngressClass, IngressPayload,
+    IngressReceipt, IngressRecord, InteractionPolicy, Issuer, KnowledgeLimitsV1,
+    KnowledgePublicationBudget, KnowledgePublicationGroup, KnowledgePublicationReservation,
+    KnowledgeReservedPlugin, KnowledgeSubjectSchema, KnowledgeSubjectTargetKind,
+    KnowledgeSupersession, KnowledgeWriteGrant, LetterCargo, LetterStatus, LifeState,
+    LlmModelIdentity, LlmPolicy, MAX_DECISION_ARCHIVE_BATCH_ENTRIES,
+    MAX_DECISION_HISTORY_PAGE_BYTES, MAX_DECISION_HISTORY_PAGE_SIZE,
+    MAX_INGRESS_CANCELLATION_REASON_BYTES, MAX_OWNER_AUTHORIZED_MUTATIONS,
+    MAX_OWNER_AUTHORIZED_PARTICIPANTS, MAX_PAGED_RECORD_BYTES, MAX_STATE_DELTA_PAGES,
+    MAX_STATE_PAGE_BYTES, MaintenanceChangeRecord, MaintenanceDependencyResolverDescriptor,
+    MaintenanceDisposition, MaintenanceIngressRequest, MaintenanceRejectionReceipt, MapPoint,
+    OWNER_AUTHORIZED_MAINTENANCE_FORMAT_VERSION, ObservationPolicy, OrderedRulePolicy, OutboxEntry,
+    OwnerAuthorizedMaintenanceDraft, OwnerAuthorizedMaintenanceParticipant,
+    OwnerAuthorizedMaintenanceRequest, OwnerAuthorizedMutation, OwnerAuthorizedParticipantDraft,
+    OwnerAuthorizedParticipantProposal, OwnerAuthorizedParticipantRole,
+    OwnerAuthorizedRecordExpectation, PAGED_CHECKPOINT_FORMAT_VERSION,
+    PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD,
     PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FORMAT_VERSION, PLUGIN_DESCRIPTOR_FORMAT_VERSION,
     PagedRestoreBudget, PagedSimulationCheckpoint, PatriciaStoreMetrics, PayloadProperty,
     PayloadRequiredEvidenceContinuationV1, PayloadSchema, PayloadValueType,
@@ -134,6 +137,12 @@ pub use canwu_sim::{
 };
 // How long a tracked command request's exact outcome answers a retry (E-28).
 pub use canwu_sim::{DEFAULT_REQUEST_OUTCOME_RETENTION, MAX_REQUEST_OUTCOME_RETENTION};
+// Which domain records of a kind changed since a boundary, from the run's
+// record change index (gap G-129).
+pub use canwu_sim::{
+    DomainRecordChangeCursor, DomainRecordChangeEntry, DomainRecordChangeKind,
+    DomainRecordChangePage, DomainRecordKindsChanged, MAX_RECORD_CHANGE_WINDOW,
+};
 // Moving the run's seat to another existing person while it runs.
 pub use canwu_sim::{
     BoundarySeatRebinding, SEAT_REBOUND_REASON, SeatRebindingOutcome, SeatRebindingRequest,
@@ -180,6 +189,7 @@ pub use canwu_transport::{
     delivery_completion_operation_key,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Main in-process API. All returned world values are detached snapshots.
@@ -252,6 +262,255 @@ impl PluginArchiveObjectProvider for CompactedCanwu {
     ) -> Result<Option<Vec<u8>>, CanwuError> {
         self.plugin_archive_object(namespace, object_id)
     }
+}
+
+/// The answer of a plugin archive lookup (G-138): production's
+/// `archived_production_terminal_record` and fiscal's
+/// `archived_fiscal_record`.
+///
+/// - `Found`: the key's newest archived record, from the archive window
+///   (the commits from the horizon's base to the head).
+/// - `BehindHorizon`: the archive has a horizon and the key is not in its
+///   window. The key was not archived at or after the horizon's base; it
+///   may have been archived before it, or never. A caller treats it as
+///   "not available", never as "never archived".
+/// - `Absent`: the key was never archived. This answer is exact: it is
+///   given only while no horizon has applied to the archive.
+///
+/// `B` is the payload of a `BehindHorizon` answer. Production and fiscal
+/// keep no filter of the keys behind their base, so they answer with
+/// [`ArchiveBehindHorizonV1`]; an archive that keeps one may answer with
+/// its own payload under the same enum.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ArchivedRecordV1<T, B = ArchiveBehindHorizonV1> {
+    Found(T),
+    BehindHorizon(B),
+    Absent,
+}
+
+impl<T, B> ArchivedRecordV1<T, B> {
+    /// The found record, or `None` for both other answers.
+    #[must_use]
+    pub fn found(self) -> Option<T> {
+        match self {
+            Self::Found(record) => Some(record),
+            Self::BehindHorizon(_) | Self::Absent => None,
+        }
+    }
+
+    /// The found record by reference, or `None` for both other answers.
+    #[must_use]
+    pub fn as_found(&self) -> Option<&T> {
+        match self {
+            Self::Found(record) => Some(record),
+            Self::BehindHorizon(_) | Self::Absent => None,
+        }
+    }
+}
+
+/// What a `BehindHorizon` lookup answer of an archive without a filter
+/// says (G-138): the horizon the key is behind. Fields may be added (a
+/// filter hit, for one), so it is built with [`Self::new`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ArchiveBehindHorizonV1 {
+    /// The horizon time: the window holds every record archived by a
+    /// commit stamped at or after it.
+    pub before: SimTime,
+    /// The archive revision of the horizon's base, the oldest commit the
+    /// window holds.
+    pub base_revision: u64,
+}
+
+impl ArchiveBehindHorizonV1 {
+    #[must_use]
+    pub fn new(before: SimTime, base_revision: u64) -> Self {
+        Self {
+            before,
+            base_revision,
+        }
+    }
+}
+
+/// The sweep floor of plugin archives (G-138): for each archive root that a
+/// sweep levelled, the base revision below which the sweep may have deleted
+/// its commits. Each archive plugin names its roots (production
+/// `canwu.production` or `canwu.production/<scope>`, fiscal
+/// `canwu-fiscal/archive`).
+///
+/// Two floors are in play, and they combine in opposite directions:
+/// - **A run's floor** is what each plugin's floor call returns on one run:
+///   the base of each archive's horizon. Take it from the durable save's
+///   run *when the save is written*, and keep it beside that save's
+///   reachability manifest; at sweep time that run is no longer in memory.
+/// - **A sweep's floor** is the [`lowest`](Self::lowest) of the floors of
+///   the runs whose manifests the sweep merges: the durable save's kept
+///   floor and the live run's. The merged manifest keeps every chain down
+///   to the lowest base, so only that base may be gone. Never take the
+///   live run's floor alone, or the higher of the two: a live horizon drawn
+///   after the save would then refuse the save, whose objects were all kept.
+///
+/// The host keeps one **store floor** beside its saves. Before a sweep
+/// deletes anything, it [`merge`](Self::merge)s the sweep's floor into the
+/// store floor and writes it durably; a crash during the sweep then leaves
+/// a store floor at or above what is gone. The store floor only rises. At
+/// load, each plugin's restore check compares the save with the store floor
+/// and refuses a save that needs a swept object with `ArchiveBehindHorizon`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ArchiveSweepFloorV1 {
+    /// Base revision by archive root.
+    pub bases: BTreeMap<String, u64>,
+}
+
+impl ArchiveSweepFloorV1 {
+    /// The floor of `archive`: 1, the first revision, when no sweep levelled
+    /// it.
+    #[must_use]
+    pub fn base(&self, archive: &str) -> u64 {
+        self.bases.get(archive).copied().unwrap_or(1).max(1)
+    }
+
+    /// Raises the floor of `archive` to `base_revision`; a lower value
+    /// leaves it.
+    pub fn raise(&mut self, archive: impl Into<String>, base_revision: u64) {
+        let base = self.bases.entry(archive.into()).or_insert(1);
+        *base = (*base).max(base_revision);
+    }
+
+    /// Raises this floor to `other` wherever `other` is higher: how a
+    /// sweep's floor enters the store floor. Not for combining the runs of
+    /// one sweep; use [`Self::lowest`] for that.
+    pub fn merge(&mut self, other: &Self) {
+        for (archive, base) in &other.bases {
+            self.raise(archive.clone(), *base);
+        }
+    }
+
+    /// The floor of a sweep over the merged manifests of several runs: for
+    /// each archive, the lowest of the runs' bases, where a run without a
+    /// horizon for that archive counts as base 1 (G-138). Give it every run
+    /// whose manifest the sweep merges, normally the durable save's kept
+    /// floor and the live run's floor.
+    #[must_use]
+    pub fn lowest<'a>(floors: impl IntoIterator<Item = &'a Self>) -> Self {
+        let floors: Vec<&Self> = floors.into_iter().collect();
+        let archives: BTreeSet<&String> =
+            floors.iter().flat_map(|floor| floor.bases.keys()).collect();
+        let mut lowest = Self::default();
+        for archive in archives {
+            let base = floors
+                .iter()
+                .map(|floor| floor.base(archive))
+                .min()
+                .unwrap_or(1);
+            if base > 1 {
+                lowest.bases.insert(archive.clone(), base);
+            }
+        }
+        lowest
+    }
+}
+
+/// The phase of one store-side archive retention handle, as a sweep sees it
+/// (G-138).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArchiveSweepHandlePhase {
+    /// Prepared, not yet stored and read back.
+    Prepared,
+    /// Stored and read back, not yet queued.
+    Verified,
+    /// Queued as durable ingress, not yet settled.
+    DurableIngress,
+    /// Settled (applied or stale), abandoned, or finalized.
+    Settled,
+}
+
+/// One store-side retention handle of a plugin archive, as a sweep sees it:
+/// its phase and the objects it names, by namespace (G-138). Each archive
+/// plugin converts its own handle into one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveSweepHandle {
+    pub phase: ArchiveSweepHandlePhase,
+    pub objects: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The plugin archive objects a sweep keeps (G-138): the plugin objects of
+/// `manifest`, and every object a queued (`DurableIngress`) store-side
+/// handle names. A sweep deletes, in the namespaces of the registered
+/// archive plugins only, the objects that are not in the result. The result
+/// says nothing about decision blobs, decision bucket pages, state pages, or
+/// evidence segments (step 4 below).
+///
+/// Build `manifest` with `archive_reachability_manifest` on the state of
+/// the latest durable save, at the time that save is written, and merge in
+/// the live run's manifest before sweeping; the sweep then never deletes an
+/// object the save it would restore from reads. A live fork reads objects
+/// neither names: release every fork before sweeping, or merge each live
+/// fork's manifest in and its floor into [`ArchiveSweepFloorV1::lowest`]. Take the save's floor at
+/// the same time (see [`ArchiveSweepFloorV1`]).
+///
+/// It refuses with `ArchiveNotReady` while any handle is `Prepared` or
+/// `Verified`: such a batch is stored but not queued, and the run cannot see
+/// it, so nothing marks its objects. The run state holds no trace of it
+/// until it is queued, so only the host, which holds the store's handles,
+/// can make this check; pass every handle the store holds.
+///
+/// The host's sweep procedure:
+/// 1. Hold every archive write on the store (prepare, `store_and_verify`,
+///    enqueue) from the moment it lists the handles until the last delete.
+///    Object ids are content digests: a write during the sweep can find an
+///    unmarked object already stored, skip the write, and lose the object
+///    to the delete.
+/// 2. Clear stuck handles first. A handle left `Prepared` or `Verified` by a
+///    failed `store_and_verify`, or `DurableIngress` for a batch the run no
+///    longer holds as queued ingress, is finalized as `Abandoned` with the
+///    plugin's finalize call once no batch is in flight; an abandoned
+///    batch's objects are then unmarked unless something live names them.
+/// 3. Compute the sweep's floor as [`ArchiveSweepFloorV1::lowest`] of the
+///    durable save's kept floor (each plugin's floor call on the save's run,
+///    taken when the save was written) and the live run's floor; merge it
+///    into the store floor and write that durably.
+/// 4. Call this function and delete, in the namespace of each registered
+///    archive plugin and in no other, every object not in the result. The
+///    result names plugin archive objects only. Decision blobs, decision
+///    bucket pages, state pages, and evidence segments are outside this
+///    procedure, even in the same store: the host keeps them all, or, if it
+///    collects them, keeps every id in the manifest's `decision_blob_ids`,
+///    `state_page_ids` (decision bucket pages included), and
+///    `evidence_segment_ids`, with the manifest built from every checkpoint
+///    the host retains and its page-retention ledger. A manifest built with
+///    `&[]` and `StatePageRetentionLedger::default()` names only decision
+///    bucket pages and the run's own archived segments, so a host that builds
+///    it so collects no other state page or evidence segment by it. Once the
+///    run has archived decisions, build the manifest with a decision provider
+///    that serves `load_decision_archive_bucket_page`; with `&()` the manifest
+///    fails closed.
+pub fn archive_sweep_keep_set(
+    manifest: &ArchiveReachabilityManifest,
+    handles: &[ArchiveSweepHandle],
+) -> Result<BTreeMap<String, BTreeSet<String>>, CanwuError> {
+    if handles.iter().any(|handle| {
+        matches!(
+            handle.phase,
+            ArchiveSweepHandlePhase::Prepared | ArchiveSweepHandlePhase::Verified
+        )
+    }) {
+        return Err(CanwuError::new(
+            ErrorCode::ArchiveNotReady,
+            "an archive batch is stored but not queued; queue or abandon it before sweeping",
+        ));
+    }
+    let mut keep = manifest.plugin_objects.clone();
+    for handle in handles {
+        if handle.phase == ArchiveSweepHandlePhase::DurableIngress {
+            for (namespace, ids) in &handle.objects {
+                keep.entry(namespace.clone())
+                    .or_default()
+                    .extend(ids.iter().cloned());
+            }
+        }
+    }
+    Ok(keep)
 }
 
 /// The reads and canonical ingress that host-facing helpers use on one
@@ -372,15 +631,34 @@ pub trait CanwuRun {
     /// allocation [`CanwuRun::domain_record`] reads for the same reference
     /// (`std::ptr::eq(Arc::as_ptr(&shared), record)`), a write of the record
     /// stores a new allocation, and an allocation never holds other content
-    /// while anyone keeps it. Readers that keep records between steps, such
-    /// as `canwu-resource`'s `ResourceRootReader::reattach`, check the first
-    /// point and reuse a kept decode only when the run still returns the
-    /// kept allocation. An implementation that returns a fresh copy on each
-    /// call, or one cached by version that `domain_record` does not read, is
-    /// read correctly but offers nothing to reuse: every re-attach reads
-    /// everything again. One that returned the allocation `domain_record`
-    /// reads for content that has since changed would break the third point,
-    /// and a re-attach would take decodes of content the run no longer holds.
+    /// while anyone keeps it. An implementation also serves every current
+    /// record from one committed state of one run: it never serves one run's
+    /// record beside another run's, or beside a record it altered.
+    /// [`CanwuRun::domain_records_of_kind`] should yield the
+    /// allocations `domain_record` reads.
+    ///
+    /// Readers that keep records between steps rely on these points. A
+    /// reader may treat an unchanged allocation of a plugin's root record as
+    /// vouching for the records that plugin writes in the same boundary as
+    /// the root. `canwu-resource`'s `ResourceRootReader::reattach` does this
+    /// for the resource live root: while the run returns the kept live-root
+    /// allocation, it checks no bucket and reuses everything it kept.
+    /// Otherwise, it reuses a kept bucket decode only when the run still
+    /// holds the kept allocation, matched by pointer, or by address in a
+    /// `domain_records_of_kind` pass.
+    ///
+    /// An implementation that returns a fresh copy on each call, or one
+    /// cached by version that `domain_record` does not read, is read
+    /// correctly but offers nothing to reuse: every re-attach reads
+    /// everything again. One whose `domain_records_of_kind` yields other
+    /// allocations loses less: only a re-attach of a whole root whose live
+    /// root changed is affected, and every bucket then counts as changed.
+    /// Some implementations would give a re-attach
+    /// content the run no longer holds:
+    /// - one that returned the allocation `domain_record` reads for content
+    ///   that has since changed;
+    /// - one that served a root record of one state beside another state's
+    ///   records, such as a substituted bucket behind the engine's live root.
     fn domain_record_shared(&self, reference: &DomainRecordRef) -> Option<Arc<DomainRecord>>;
     /// The current records of one kind, in reference order; see
     /// [`Canwu::domain_records_of_kind`]. Deleted records' tombstones are
@@ -1067,6 +1345,121 @@ impl Canwu {
             .decision_history_location_with_provider(key, provider)
     }
 
+    /// Prepares an archive of terminal decision history, the first of the
+    /// decision archive's three steps: prepare, store and commit
+    /// ([`Self::commit_decision_archive`]), then read back
+    /// ([`Self::load_decision_history`]). It changes nothing.
+    ///
+    /// `keys` names closed tickets ([`DecisionHistoryKey::Ticket`]),
+    /// attempts ([`DecisionHistoryKey::Attempt`]), and traces
+    /// ([`DecisionHistoryKey::Trace`]) whose ticket is terminal or archived.
+    /// The run keeps no list of what has closed: the host tracks the ticket,
+    /// attempt, and trace IDs it may archive itself, for example from
+    /// [`Self::decision_attempt`] and the [`DecisionTicketState::Resolved`]
+    /// trace of each ticket it saw close. An open ticket, a trace of an open
+    /// ticket, a key the run does not hold hot, a key already archived, a
+    /// duplicate key, or a batch that is empty or larger than
+    /// [`MAX_DECISION_ARCHIVE_BATCH_ENTRIES`] is refused with
+    /// [`ErrorCode::InvalidDecision`].
+    ///
+    /// Do not archive a ticket that a later ticket may still name as its
+    /// `parent_ticket`: an `Open` whose parent is archived is a rejected
+    /// attempt ([`DecisionAttemptErrorCode::TicketNotFound`]), as if the
+    /// parent were absent.
+    ///
+    /// Store every blob of the result with [`DecisionArchiveStore`], under
+    /// its locator, before committing it.
+    pub fn prepare_decision_archive(
+        &self,
+        keys: &[DecisionHistoryKey],
+    ) -> Result<PreparedDecisionArchive, CanwuError> {
+        self.simulation.prepare_decision_archive(keys)
+    }
+
+    /// Verifies a prepared archive against the blobs `provider` reads back
+    /// and queues it as maintenance ingress due now; the hot records leave
+    /// the run at the next boundary.
+    ///
+    /// Store every blob of `prepared` with [`DecisionArchiveStore`] first.
+    ///
+    /// The returned receipt names the queued ingress, not the outcome. The
+    /// next boundary decides it and records its disposition in
+    /// [`BoundaryRecord::maintenance_changes`] (kind `decision_archive`, the
+    /// prepared token): [`MaintenanceDisposition::Applied`] removes the
+    /// records from the live state, and
+    /// [`MaintenanceDisposition::RejectedStale`] leaves them hot because the
+    /// decision history changed between the preparation and the commit's
+    /// turn in the boundary; that is a recorded rejection, never a failed
+    /// boundary, and the host prepares again. This maintenance ingress
+    /// settles after the boundary's decision ingress, seat rebindings, and
+    /// any earlier archive commit, so any of these makes it stale:
+    ///
+    /// - a decision admitted earlier in the same boundary (it adds an
+    ///   attempt);
+    /// - a seat rebinding applied in the same boundary that cancels an open
+    ///   ticket (a rebinding with no open ticket changes no history);
+    /// - another archive commit applied earlier in the same boundary. Queue
+    ///   one archive commit per boundary: a backlog larger than
+    ///   [`MAX_DECISION_ARCHIVE_BATCH_ENTRIES`] takes one boundary per batch,
+    ///   and every batch after the first queued for the same boundary is
+    ///   recorded `RejectedStale`.
+    ///
+    /// So commit when no decision ingress or seat rebinding is due at the
+    /// current instant, or expect a stale rejection and retry.
+    ///
+    /// Repeating a commit that is still queued returns its receipt. A
+    /// commit already decided does not block a new one: a later
+    /// preparation whose token repeats a decided commit's token queues
+    /// afresh. Keep the stored blobs for as long as any save of the run may
+    /// be loaded.
+    ///
+    /// The call queues nothing and fails with:
+    ///
+    /// - [`ErrorCode::InvalidDecision`] when a blob `provider` cannot
+    ///   return, or returns with other content, or when the run has moved
+    ///   past the preparation (its decision history changed since): prepare
+    ///   again;
+    /// - [`ErrorCode::IdempotencyConflict`] when a commit with the same token
+    ///   but other content, due time, or priority is still queued;
+    /// - [`ErrorCode::MixedCommandIngress`] after direct command history,
+    ///   which refuses all canonical ingress;
+    /// - [`ErrorCode::PluginNotActive`] while the plugin registry is not
+    ///   active.
+    pub fn commit_decision_archive(
+        &mut self,
+        prepared: &PreparedDecisionArchive,
+        provider: &dyn DecisionArchiveProvider,
+    ) -> Result<IngressReceipt, CanwuError> {
+        gated!(self, "commit_decision_archive", [], |sim| sim
+            .commit_decision_archive(prepared, provider))
+    }
+
+    /// One decision-history record, hot or archived: the resident record
+    /// while the run holds it hot, else the archived blob `provider`
+    /// returns, checked against the run's committed receipt.
+    ///
+    /// `None` when the run never held the key and its locator bucket is
+    /// resident or holds nothing archived. Every bucket is resident unless
+    /// the run descends from a paged-checkpoint restore (through `fork`, a
+    /// continuation checkpoint, or a snapshot) and has not archived into
+    /// that bucket since; such a cold bucket
+    /// ([`DecisionHistoryLocation::Unresolved`]) is read through
+    /// [`DecisionArchiveProvider::load_decision_archive_bucket_page`], so a
+    /// provider that serves only blobs gets an error for any key in it,
+    /// archived or not. A blob that is missing or disagrees with its
+    /// receipt, or a cold bucket `provider` cannot serve, is an
+    /// [`ErrorCode::InvalidDecision`] error, never `None`.
+    ///
+    /// A trusted-host read of ground truth: project it before anything
+    /// reaches a player, agent, observer, or remote client.
+    pub fn load_decision_history(
+        &self,
+        key: &DecisionHistoryKey,
+        provider: &dyn DecisionArchiveProvider,
+    ) -> Result<Option<DecisionArchiveRecord>, CanwuError> {
+        self.simulation.load_decision_history(key, provider)
+    }
+
     #[must_use]
     pub fn random_draws(&self) -> &[RandomDrawRecord] {
         self.simulation.random_draws()
@@ -1331,6 +1724,32 @@ impl Canwu {
         )
     }
 
+    /// Queues one decision request for the boundary at `due_at`.
+    ///
+    /// Its `expected_revision` (and its nested command's, which must equal
+    /// it) is at the current revision, or ahead of it only for a decision
+    /// due now (`due_at` is [`Self::time`]); a revision behind, or ahead for
+    /// a later instant, is refused with
+    /// [`ErrorCode::SimulationRevisionConflict`] and queues nothing.
+    /// Admission requires the exact revision and records any other as a
+    /// rejected attempt, never a failed boundary; a mismatch that arose in
+    /// the admitting boundary carries [`DECISION_REVISION_MISALIGNED`] and
+    /// names its cause.
+    ///
+    /// Every command attempt a boundary records, and every completed
+    /// boundary, advances the revision by one. Before the k-th decision due
+    /// at an instant come every tracked command due then (all are admitted
+    /// before any decision, whenever queued) and every decision ahead of it
+    /// in priority and queue order, host-queued or boundary-generated, that
+    /// carries a nested command: each such decision takes exactly one
+    /// revision, accepted or refused, since a refused one records its
+    /// command as a rejected attempt. So several decisions with nested
+    /// commands due now, queued at one priority with consecutive revisions
+    /// after the tracked commands due now, are admitted in one boundary and
+    /// their commands settle as tracked commands queued that way do. To
+    /// resend a refused decision, use a new decision request ID and a new
+    /// nested command request ID, and name the new one in the resolution's
+    /// `command_request_id`.
     pub fn enqueue_decision(
         &mut self,
         due_at: SimTime,
@@ -2440,6 +2859,33 @@ impl CompactedCanwu {
         self.simulation.checkpoint()
     }
 
+    /// The mark set for offline archive garbage collection, as
+    /// [`Canwu::archive_reachability_manifest`] builds it, on a sealed or a
+    /// released run alike: it marks every archive commit the run has queued
+    /// and not settled, every commit waiting for its acknowledgement, and
+    /// what each plugin's reachability participant marks from its root.
+    ///
+    /// The providers must serve what the walk reads. `plugin_provider` serves
+    /// every object the participants mark; the run itself serves its
+    /// installed archive provider. `decision_provider` serves one bucket page
+    /// for each bucket the decision state names; a run that archives no
+    /// decisions passes `&()`. A continuation-only host passes `&[]` and
+    /// [`StatePageRetentionLedger::default`].
+    pub fn archive_reachability_manifest(
+        &self,
+        retained_checkpoints: &[SimulationCheckpoint],
+        page_retention: &StatePageRetentionLedger,
+        decision_provider: &dyn DecisionArchiveProvider,
+        plugin_provider: &dyn PluginArchiveObjectProvider,
+    ) -> Result<ArchiveReachabilityManifest, CanwuError> {
+        self.simulation.archive_reachability_manifest(
+            retained_checkpoints,
+            page_retention,
+            decision_provider,
+            plugin_provider,
+        )
+    }
+
     /// Clones the retained evidence after `start`, which must not precede the
     /// first evidence this runtime retains: where its last seal ended; if it
     /// was restored from a continuation checkpoint or released its evidence
@@ -2837,6 +3283,54 @@ impl CompactedCanwu {
             .decision_history_location_with_provider(key, provider)
     }
 
+    /// See [`Canwu::prepare_decision_archive`]: prepares an archive of
+    /// terminal decision history without changing the run. The host tracks
+    /// the closed ticket, attempt, and trace IDs itself, never archives a
+    /// ticket a later ticket may name as its `parent_ticket`, and stores every
+    /// returned blob with [`DecisionArchiveStore`] before committing. A seal
+    /// or release of the evidence does not change what may be archived.
+    pub fn prepare_decision_archive(
+        &self,
+        keys: &[DecisionHistoryKey],
+    ) -> Result<PreparedDecisionArchive, CanwuError> {
+        self.simulation.prepare_decision_archive(keys)
+    }
+
+    /// See [`Canwu::commit_decision_archive`]: verifies the stored blobs and
+    /// queues the archive as maintenance ingress due now. The next boundary
+    /// records `Applied` or `RejectedStale` in
+    /// [`BoundaryRecord::maintenance_changes`]; on `RejectedStale` the records
+    /// stay hot and the host prepares again. A decision admitted, a seat
+    /// rebinding applied, or another archive commit applied earlier in the
+    /// same boundary makes the commit stale: queue one archive commit per
+    /// boundary, when no decision ingress or seat rebinding is due at the
+    /// current instant. The call fails, queuing nothing, with
+    /// [`ErrorCode::InvalidDecision`] (a blob not readable as prepared, or a
+    /// preparation the run has moved past), [`ErrorCode::IdempotencyConflict`],
+    /// [`ErrorCode::MixedCommandIngress`], or [`ErrorCode::PluginNotActive`],
+    /// as on `Canwu`. A seal or release while the commit is queued keeps it
+    /// queued.
+    pub fn commit_decision_archive(
+        &mut self,
+        prepared: &PreparedDecisionArchive,
+        provider: &dyn DecisionArchiveProvider,
+    ) -> Result<IngressReceipt, CanwuError> {
+        self.simulation.commit_decision_archive(prepared, provider)
+    }
+
+    /// See [`Canwu::load_decision_history`]: one decision-history record,
+    /// hot or archived, checked against the committed receipt; `None` for a
+    /// key never held unless its bucket is cold (after a paged-checkpoint
+    /// restore), which needs a provider that serves bucket pages. A
+    /// trusted-host read of ground truth.
+    pub fn load_decision_history(
+        &self,
+        key: &DecisionHistoryKey,
+        provider: &dyn DecisionArchiveProvider,
+    ) -> Result<Option<DecisionArchiveRecord>, CanwuError> {
+        self.simulation.load_decision_history(key, provider)
+    }
+
     pub fn submit(&mut self, envelope: CommandEnvelope) -> Result<CommandReceipt, CanwuError> {
         self.simulation.submit(envelope)
     }
@@ -2940,6 +3434,7 @@ impl CompactedCanwu {
         )
     }
 
+    /// See [`Canwu::enqueue_decision`].
     pub fn enqueue_decision(
         &mut self,
         due_at: SimTime,

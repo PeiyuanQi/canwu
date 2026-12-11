@@ -125,6 +125,7 @@ fn script(host: &mut Host, day: i64) {
                         scouts: 10,
                         evidence: Vec::new(),
                     }),
+                    wave_men: None,
                 })),
             ),
         ],
@@ -178,6 +179,8 @@ fn script(host: &mut Host, day: i64) {
                         interceptor: None,
                         night: Some(true),
                         defenders: None,
+                        wave_men: None,
+                        intercept_sum_bp: None,
                     },
                 ),
             ]

@@ -243,7 +243,8 @@ To read results in your own code, use `Canwu::decision_trace(id)` for a trace
 and `Canwu::decision_attempt(request_id)` for the accepted or rejected result
 of one decision request. A request with a stale revision or ticket version, or
 for a closed ticket, is recorded as a rejected decision attempt
-(`DecisionAttemptRecord`), and the simulation keeps running.
+(`DecisionAttemptRecord`), and its nested command, if any, as a rejected
+command attempt, and the simulation keeps running.
 
 ## What to notice
 

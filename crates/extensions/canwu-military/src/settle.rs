@@ -28,7 +28,8 @@ use crate::plugin::{
 use crate::report::{ReportItemV1, ReportSubjectV1};
 use crate::resolver::{
     ForecastSideV1, ResolverIdentity, SideOutcomeV1, SideStepInputV1, StepComponentV1, StepDraws,
-    StepInputV1, StepResolver, breach_rate, forecast, intercept_bp, largest_remainder, pieces,
+    StepInputV1, StepResolver, breach_rate, forecast, intercept_bp, intercept_running_sum,
+    largest_remainder, pieces,
 };
 use crate::rulebook::{
     CombatRulebookV1, EngagementKind, FortUse, InterceptMode, KindRuleV1, MAX_DAYS_PER_BOUNDARY,
@@ -2726,7 +2727,14 @@ fn crossing_wave(
         return Ok(false);
     };
     let rules = &rulebook.crossing;
-    let wave = remaining.min(rules.wave_men);
+    // The crossing's own capacity, else the rulebook's (G-115), unless the
+    // rulebook has the crossing wait for the host's figure.
+    let capacity = match crossing.wave_men {
+        Some(men) => men,
+        None if rules.wave_awaits_host => 0,
+        None => rules.wave_men,
+    };
+    let wave = remaining.min(capacity);
     let wave = match environment.river {
         RiverBand::Closed => 0,
         RiverBand::Hard => {
@@ -2736,7 +2744,7 @@ fn crossing_wave(
         RiverBand::Open => wave,
     };
     if wave == 0 {
-        // A closed river: this wave's slot passes.
+        // A closed river or a zero wave capacity: this wave's slot passes.
         return Ok(true);
     }
     let inputs = crossing.inputs[0].clone().zip(crossing.inputs[1].clone());
@@ -2787,6 +2795,12 @@ fn crossing_wave(
                 )?;
                 draw = Some(drawn.draw_id);
                 i64::try_from(drawn.sample.value).unwrap_or(i64::MAX) < score
+            }
+            InterceptMode::RunningSum => {
+                // Only a judged wave advances the sum; nothing here refuses.
+                let (sum, passed) = intercept_running_sum(crossing.intercept_sum_bp, score);
+                crossing.intercept_sum_bp = sum;
+                passed
             }
         };
     }

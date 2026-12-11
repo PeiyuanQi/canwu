@@ -19,6 +19,7 @@ use crate::model::{
     FiscalBookStatus, FiscalCycleBook, FiscalCycleTotal, FiscalScopeBinding, FiscalState,
     fiscal_office_key, invalid, merge_cycle_totals,
 };
+use canwu_api::{ArchiveBehindHorizonV1, ArchivedRecordV1};
 use canwu_api::{
     CanwuError, DomainRecordVersionSource, EntityRef, ErrorCode, EvidenceCursor, SimTime,
     canonical_hash,
@@ -64,6 +65,16 @@ const TEMPORAL_DOMAIN: &str = "canwu.fiscal.archive-temporal-page.v1";
 const DIRECTORY_DOMAIN: &str = "canwu.fiscal.archive-directory.v1";
 const RETENTION_DOMAIN: &str = "canwu.fiscal.archive-retention.v1";
 const RETENTION_ID_DOMAIN: &str = "canwu.fiscal.archive-retention-id.v1";
+
+/// How many commit stamps the fiscal archive head keeps at most per
+/// `archive_horizon_min_age` of the fiscal root (G-138).
+pub const ARCHIVE_HORIZON_STAMPS_PER_AGE: i64 = 64;
+
+/// The least time between two commit stamps: 1/64 of the minimum age, and at
+/// least one minute.
+fn archive_horizon_stamp_interval(age: canwu_api::SimDuration) -> canwu_api::SimDuration {
+    canwu_api::SimDuration::minutes((age.as_minutes() / ARCHIVE_HORIZON_STAMPS_PER_AGE).max(1))
+}
 
 /// What went wrong with a fiscal archive operation. None of these ever comes
 /// from a boundary: no boundary reads the archive store.
@@ -374,9 +385,181 @@ pub struct FiscalArchiveHeadV1 {
     /// as many stale ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_handles: BTreeMap<String, FiscalArchiveRetentionHandleV1>,
+    /// The archive horizon in force (G-138): the head directory's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<FiscalArchiveHorizonV1>,
+    /// The settlement stamp of every applied commit from the horizon's base
+    /// on, by revision (`committed_batch_count` after it applied), kept while
+    /// the root's `archive_horizon_min_age` is set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commit_stamps: BTreeMap<u64, FiscalArchiveCommitStampV1>,
+}
+
+/// The archive horizon of the fiscal archive (G-138): every commit before
+/// `base_root` was stamped before `before`, and a sweep may delete it, its
+/// blobs, and its pages. The base and every later commit stay; walks,
+/// audits, and the reachability participant stop at the base.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FiscalArchiveHorizonV1 {
+    /// The horizon time: `now − archive_horizon_min_age` when it was set.
+    pub before: SimTime,
+    /// The newest commit stamped before `before`; the window holds it and
+    /// every later commit. Stamps are taken at most once per
+    /// `max(1 minute, archive_horizon_min_age / 64)`, so in a dense archive
+    /// the base settled at most about one stamp interval before `before`; in
+    /// a sparse one it may have settled much earlier. It is never the
+    /// horizon commit itself.
+    pub base_root: String,
+    /// The base's revision: its position in the chain, counted from 1.
+    pub base_revision: u64,
+}
+
+/// When one applied archive commit settled, and its directory (G-138).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FiscalArchiveCommitStampV1 {
+    pub at: SimTime,
+    pub directory_root: String,
 }
 
 impl FiscalArchiveHeadV1 {
+    /// Whether the head's dating (G-138) is what applied commits leave:
+    /// stamps at revisions from 1 up to the head in settlement order and,
+    /// with a horizon, the first stamp is the horizon's base, stamped before
+    /// its horizon time and naming its directory, and every later stamp is
+    /// at or after the horizon time. Commits archived before the
+    /// limit applied (a migrated head) hold no stamp, and later commits are
+    /// stamped at most [`ARCHIVE_HORIZON_STAMPS_PER_AGE`] times per minimum
+    /// age, so stamps need not be contiguous. An initial head that forges a
+    /// consistent dating is not caught here: activation reads only records,
+    /// the same on a new run and on a restore.
+    fn dating_is_consistent(&self) -> bool {
+        let Some((&first, base)) = self.commit_stamps.first_key_value() else {
+            return self.horizon.is_none();
+        };
+        let ordered = self
+            .commit_stamps
+            .values()
+            .zip(self.commit_stamps.values().skip(1))
+            .all(|(earlier, later)| earlier.at <= later.at);
+        let bounded = self
+            .commit_stamps
+            .keys()
+            .next_back()
+            .is_some_and(|last| *last <= self.committed_batch_count);
+        let base_holds = self.horizon.as_ref().is_none_or(|horizon| {
+            first == horizon.base_revision
+                && base.directory_root == horizon.base_root
+                && base.at < horizon.before
+                && self
+                    .commit_stamps
+                    .values()
+                    .skip(1)
+                    .all(|stamp| stamp.at >= horizon.before)
+        });
+        first >= 1 && ordered && bounded && base_holds
+    }
+
+    /// The restore check of this head against the host's sweep floor of
+    /// `archive` (G-138); see [`crate::check_fiscal_archive_restore`].
+    ///
+    /// It reads at most three objects plus one per pending handle: the head
+    /// directory, its lookup index's root page, under a horizon the base
+    /// directory, and each pending handle's target directory. A floor above
+    /// the save's base fails with `ArchiveBehindHorizon`. After a sweep
+    /// (`floor` above 1 for `archive`), a swept head, base, lookup root or
+    /// handle directory fails with `ArchiveBehindHorizon` too: the save is
+    /// outside the lineage the sweep kept (review C15). A present but forged
+    /// directory, or an absent object in a store never swept, fails with
+    /// [`FiscalArchiveError::Corrupt`].
+    pub(crate) fn check_restore(
+        &self,
+        store: &dyn FiscalArchiveStore,
+        archive: &str,
+        floor: &canwu_api::ArchiveSweepFloorV1,
+    ) -> Result<(), FiscalArchiveError> {
+        let Some(head) = &self.directory_root else {
+            return Ok(());
+        };
+        let base = self
+            .horizon
+            .as_ref()
+            .map_or(1, |horizon| horizon.base_revision);
+        let swept = floor.base(archive);
+        if swept > base {
+            return Err(CanwuError::new(
+                ErrorCode::ArchiveBehindHorizon,
+                format!(
+                    "the save's fiscal archive base is revision {base}, behind the sweep floor at revision {swept}: the store no longer holds commits it reads"
+                ),
+            )
+            .into());
+        }
+        let revision = self.committed_batch_count;
+        // An absent directory after a sweep (`swept` above 1) is a save
+        // outside the lineage the sweep kept (review C15); a present but
+        // forged one stays a corruption, and so does an absent one in a store
+        // never swept.
+        let absent = |what: String| -> FiscalArchiveError {
+            if swept > 1 {
+                CanwuError::new(
+                    ErrorCode::ArchiveBehindHorizon,
+                    format!(
+                        "a sweep removed the save's fiscal archive {what}; only a save of the latest lineage restores"
+                    ),
+                )
+                .into()
+            } else {
+                corrupt(format!("fiscal archive {what} is unavailable"))
+            }
+        };
+        let directory = find_directory(store, head)?
+            .ok_or_else(|| absent(format!("head directory at revision {revision}")))?;
+        if directory.horizon != self.horizon {
+            return Err(corrupt(
+                "fiscal archive head directory names another horizon than its head",
+            ));
+        }
+        if let Some(horizon) = &self.horizon {
+            find_directory(store, &horizon.base_root)?.ok_or_else(|| {
+                absent(format!(
+                    "base directory at revision {}",
+                    horizon.base_revision
+                ))
+            })?;
+        }
+        // A sweep keeps the lookup index of the newest head it was given
+        // only, whole, under content ids: a present root page stands for a
+        // kept index, and a missing one for the index of an older head.
+        if store
+            .load_fiscal_archive_object(
+                FISCAL_ARCHIVE_LOOKUP_PAGE_NAMESPACE,
+                &directory.lookup_root,
+            )?
+            .is_none()
+        {
+            return Err(if swept > 1 {
+                CanwuError::new(
+                    ErrorCode::ArchiveBehindHorizon,
+                    format!(
+                        "a sweep removed the lookup index of the save's fiscal archive head at revision {revision}; only a save with a newer head restores"
+                    ),
+                )
+                .into()
+            } else {
+                corrupt(format!(
+                    "the lookup index of fiscal archive revision {revision} is unavailable"
+                ))
+            });
+        }
+        // A handle a later save acknowledged no longer marks its directory.
+        for handle in self.pending_handles.values() {
+            find_directory(store, &handle.target_directory_root)?.ok_or_else(|| {
+                absent(format!("pending handle {}'s directory", handle.handle_id))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Whether no commit has settled.
     #[must_use]
     pub fn is_unused(&self) -> bool {
@@ -402,6 +585,10 @@ impl FiscalArchiveHeadV1 {
             || self.pending_handles.len() > 2 * MAX_FISCAL_ARCHIVE_PENDING_HANDLES
             || self.maintenance_receipts.len() > self.pending_handles.len() + 1
             || self.directory_root.is_some() != (self.committed_batch_count > 0)
+            || self.horizon.as_ref().is_some_and(|horizon| {
+                horizon.base_revision < 2 || horizon.base_revision >= self.committed_batch_count
+            })
+            || !self.dating_is_consistent()
             || self.maintenance_receipts.iter().any(|(id, receipt)| {
                 *id != receipt.id
                     || !matches!(
@@ -517,7 +704,14 @@ pub struct FiscalArchiveIndexDirectoryV1 {
     pub archived_book_count: u64,
     pub archived_totals_count: u64,
     pub archived_receipt_count: u64,
+    /// Root of the lookup index. Under an archive horizon the index covers
+    /// the commits from the horizon's base on.
     pub lookup_root: String,
+    /// The archive horizon in force as of this commit (G-138), carried
+    /// forward unchanged by every commit after the horizon commit that set
+    /// it; absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<FiscalArchiveHorizonV1>,
     pub semantic_digest: String,
 }
 
@@ -571,6 +765,9 @@ pub struct VerifiedFiscalArchiveCommitV1 {
     pub selected_books: Vec<FiscalArchiveBookRefV1>,
     pub directory_root: String,
     pub lookup_root: String,
+    /// The archive horizon the directory carries (G-138).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<FiscalArchiveHorizonV1>,
     pub retention: FiscalArchiveRetentionHandleV1,
 }
 
@@ -805,19 +1002,43 @@ impl FiscalState {
     /// run, for what the commit holds and when it is refused. `sealed_cut` is
     /// the run's [`canwu_api::CanwuRun::sealed_evidence_cursor`]. A book with
     /// settled requests needs its scope's settled buckets too.
+    ///
+    /// With `horizon_before`, the commit is a horizon commit (G-138) with
+    /// that horizon time; see [`crate::prepare_fiscal_archive_horizon`].
     #[allow(clippy::too_many_lines)]
     pub(crate) fn prepare_archive_batch(
         &self,
         book_limit: usize,
         store: &dyn FiscalArchiveStore,
         sealed_cut: Option<&EvidenceCursor>,
+        horizon_before: Option<SimTime>,
     ) -> Result<PreparedFiscalArchiveBatchV1, FiscalArchiveError> {
-        if book_limit == 0 || book_limit > MAX_FISCAL_ARCHIVE_COMMIT_RECORDS {
+        // A horizon commit may select no book: the receipt of the commit
+        // before is enough, and no book's citations then refuse it.
+        if (book_limit == 0 && horizon_before.is_none())
+            || book_limit > MAX_FISCAL_ARCHIVE_COMMIT_RECORDS
+        {
             return Err(mismatch("fiscal archive book limit is invalid"));
         }
         if self.archive.pending_handles.len() >= MAX_FISCAL_ARCHIVE_PENDING_HANDLES {
             return Err(FiscalArchiveError::Backpressure);
         }
+        let new_horizon = match horizon_before {
+            Some(before) => {
+                if self.root.archive_horizon_min_age.is_none() {
+                    return Err(mismatch(
+                        "archive_horizon_unset: the fiscal root keeps no archive horizon",
+                    ));
+                }
+                if self.archive_horizon_blocked() {
+                    return Err(mismatch(
+                        "archive_horizon_blocked: acknowledge every fiscal archive retention handle first",
+                    ));
+                }
+                Some(self.archive_horizon_at(before)?)
+            }
+            None => None,
+        };
         let whole = self
             .whole_books(&self.archive_selection(book_limit))
             .map_err(|error| mismatch(error.message))?;
@@ -883,13 +1104,22 @@ impl FiscalState {
                 })
             })
             .collect::<Result<Vec<_>, FiscalArchiveError>>()?;
-        let lookup = canwu_resource::prepare_resource_archive_lookup_entries(
-            &FiscalLookupPages(store),
-            previous_lookup_root.as_deref(),
-            entries,
-        )
-        .map_err(lookup_error)?;
-        let directory = self.archive_directory(&pages, lookup.root)?;
+        let (lookup, horizon) = match new_horizon {
+            Some(horizon) => (
+                self.horizon_lookup(store, &horizon, previous_lookup_root.as_deref(), entries)?,
+                Some(horizon),
+            ),
+            None => (
+                canwu_resource::prepare_resource_archive_lookup_entries(
+                    &FiscalLookupPages(store),
+                    previous_lookup_root.as_deref(),
+                    entries,
+                )
+                .map_err(lookup_error)?,
+                self.archive.horizon.clone(),
+            ),
+        };
+        let directory = self.archive_directory(&pages, lookup.root, horizon)?;
         let mut retention = FiscalArchiveRetentionHandleV1 {
             handle_id: canonical_hash(
                 RETENTION_ID_DOMAIN,
@@ -916,6 +1146,170 @@ impl FiscalState {
             directory,
             retention,
         })
+    }
+
+    /// Whether a horizon commit must wait (G-138): the head holds a retention
+    /// handle or a stale receipt the host has not acknowledged, whose
+    /// directory a walk could start from behind the new base.
+    fn archive_horizon_blocked(&self) -> bool {
+        !self.archive.pending_handles.is_empty()
+            || self
+                .archive
+                .maintenance_receipts
+                .values()
+                .any(|receipt| receipt.disposition == FiscalArchiveRetentionPhaseV1::RejectedStale)
+    }
+
+    /// The horizon a commit with horizon time `before` sets, from the head's
+    /// commit stamps (G-138).
+    ///
+    /// The base is the newest stamped commit that settled before `before`,
+    /// and it must lie past the current base. Every commit behind it settled
+    /// no later than it, so nothing that leaves is newer than `before`; the
+    /// base itself stays, so the window keeps at most one stamp interval more
+    /// than it must. The base is at most the head before the horizon commit,
+    /// never the horizon commit itself: in a sparse archive whose commits are
+    /// all older than `before`, it is the previous head, and the window holds
+    /// that commit and the horizon commit. A commit archived before the
+    /// limit applied (a migrated head) has no stamp and leaves only behind a
+    /// stamped base.
+    fn archive_horizon_at(
+        &self,
+        before: SimTime,
+    ) -> Result<FiscalArchiveHorizonV1, FiscalArchiveError> {
+        let head = self.archive.committed_batch_count;
+        if head == 0 {
+            return Err(mismatch(
+                "archive_horizon_empty: the fiscal archive has no commit",
+            ));
+        }
+        let current_base = self
+            .archive
+            .horizon
+            .as_ref()
+            .map_or(1, |horizon| horizon.base_revision);
+        let base = self
+            .archive
+            .commit_stamps
+            .range(current_base..=head)
+            .take_while(|(_, stamp)| stamp.at < before)
+            .last();
+        match base {
+            Some((&base_revision, stamp)) if base_revision > current_base => {
+                Ok(FiscalArchiveHorizonV1 {
+                    before,
+                    base_root: stamp.directory_root.clone(),
+                    base_revision,
+                })
+            }
+            _ => Err(mismatch(
+                "archive_horizon_unmoved: the fiscal archive horizon would not move",
+            )),
+        }
+    }
+
+    /// Whether a commit's horizon may apply at `at`: the head's own,
+    /// carried forward, or a new one that is due, unblocked, and the one this
+    /// state computes for its horizon time.
+    fn archive_commit_horizon_is_due(
+        &self,
+        commit: &VerifiedFiscalArchiveCommitV1,
+        at: SimTime,
+    ) -> bool {
+        if commit.horizon == self.archive.horizon {
+            return true;
+        }
+        let (Some(horizon), Some(age)) = (&commit.horizon, self.root.archive_horizon_min_age)
+        else {
+            return false;
+        };
+        !self.archive_horizon_blocked()
+            && horizon.before.checked_add(age).is_some_and(|due| due <= at)
+            && self
+                .archive_horizon_at(horizon.before)
+                .is_ok_and(|expected| &expected == horizon)
+    }
+
+    /// The lookup index of a horizon commit (G-138): rebuilt over the records
+    /// of the commits from the horizon's base to the head, and `entries`, the
+    /// commit's own; a key archived more than once keeps its newest record.
+    /// Every page of the previous index the new one does not reach is
+    /// superseded.
+    ///
+    /// It reads each window directory and its membership pages, one page per
+    /// blob, never a blob or a temporal page: the directory's content id
+    /// binds its page ids, each page's content id binds its entries, and the
+    /// blobs were authenticated against them when the commit was stored. It
+    /// holds one entry per window record and the previous index's page ids.
+    /// The fiscal archive has no batch object budget: the horizon batch holds
+    /// every page of the rebuilt index, about one window index of lookup
+    /// pages, and it is computed twice, by the prepare and by the enqueue's
+    /// canonical check.
+    fn horizon_lookup(
+        &self,
+        store: &dyn FiscalArchiveStore,
+        horizon: &FiscalArchiveHorizonV1,
+        previous_lookup_root: Option<&str>,
+        entries: Vec<ResourceArchiveLookupEntryV1>,
+    ) -> Result<canwu_resource::PreparedResourceArchiveLookupV1, FiscalArchiveError> {
+        let mut chain = Vec::new();
+        let mut next = self.archive.directory_root.clone();
+        loop {
+            let root = next
+                .take()
+                .ok_or_else(|| corrupt("fiscal archive chain ends before the horizon base"))?;
+            if u64::try_from(chain.len()).unwrap_or(u64::MAX) >= self.archive.committed_batch_count
+            {
+                return Err(corrupt(
+                    "fiscal archive chain is longer than its committed batches",
+                ));
+            }
+            let directory = load_directory(store, &root)?;
+            next.clone_from(&directory.previous_root);
+            chain.push(directory);
+            if root == horizon.base_root {
+                break;
+            }
+        }
+        let mut window = BTreeMap::new();
+        for directory in chain.iter().rev() {
+            for (key, blob_id, ordinal) in commit_memberships(store, directory)? {
+                let key_digest = fiscal_archive_lookup_key_digest(&key)?;
+                window.insert(
+                    key_digest.clone(),
+                    ResourceArchiveLookupEntryV1 {
+                        key_digest,
+                        blob_id,
+                        ordinal,
+                    },
+                );
+            }
+        }
+        for entry in entries {
+            window.insert(entry.key_digest.clone(), entry);
+        }
+        let mut lookup = canwu_resource::prepare_resource_archive_lookup_entries(
+            &FiscalLookupPages(store),
+            None,
+            window.into_values().collect(),
+        )
+        .map_err(lookup_error)?;
+        if let Some(previous) = previous_lookup_root {
+            let mut previous_pages = BTreeSet::new();
+            canwu_resource::collect_resource_archive_lookup_pages(
+                &FiscalLookupPages(store),
+                previous,
+                "",
+                true,
+                &mut previous_pages,
+            )
+            .map_err(lookup_error)?;
+            lookup.superseded = previous_pages
+                .into_iter()
+                .filter(|page| !lookup.pages.contains_key(page))
+                .collect();
+        }
+        Ok(lookup)
     }
 
     /// The whole books of a selection: each hot book with the settled
@@ -1004,6 +1398,7 @@ impl FiscalState {
         &self,
         pages: &[PreparedFiscalArchivePageV1],
         lookup_root: String,
+        horizon: Option<FiscalArchiveHorizonV1>,
     ) -> Result<FiscalArchiveIndexDirectoryV1, FiscalArchiveError> {
         let add = |total: u64, value: usize| {
             u64::try_from(value)
@@ -1037,6 +1432,7 @@ impl FiscalState {
             archived_totals_count: add(self.archive.archived_totals_count, totals)?,
             archived_receipt_count: add(self.archive.archived_receipt_count, receipts)?,
             lookup_root,
+            horizon,
             semantic_digest: String::new(),
         };
         directory.semantic_digest = canonical_hash(DIRECTORY_DOMAIN, &directory)?;
@@ -1066,8 +1462,11 @@ impl FiscalState {
         at: SimTime,
     ) -> Result<FiscalArchiveSettlement, CanwuError> {
         commit.validate()?;
-        let applied =
-            self.archive_source_root(&commit.selected_books)? == commit.expected_source_root;
+        // A horizon commit that is not due, or names another base than this
+        // state computes, settles as stale (G-138).
+        let applied = self.archive_source_root(&commit.selected_books)?
+            == commit.expected_source_root
+            && self.archive_commit_horizon_is_due(commit, at);
         if !applied {
             if self
                 .archive
@@ -1129,7 +1528,8 @@ impl FiscalState {
                     completed_totals(self, &books)?,
                 )
             };
-            let directory = self.archive_directory(&pages, commit.lookup_root.clone())?;
+            let directory =
+                self.archive_directory(&pages, commit.lookup_root.clone(), commit.horizon.clone())?;
             if directory.id != commit.directory_root
                 || commit.retention.object_ids != retention_objects(&directory)
             {
@@ -1189,6 +1589,41 @@ impl FiscalState {
                 .committed_batch_count
                 .checked_add(1)
                 .ok_or_else(|| invalid("fiscal archive batch count overflowed"))?;
+            // The archive horizon (G-138): a new one moves the base and drops
+            // the stamps behind it.
+            if commit.horizon != self.archive.horizon {
+                self.archive.horizon.clone_from(&commit.horizon);
+                if let Some(horizon) = &self.archive.horizon {
+                    let base = horizon.base_revision;
+                    self.archive
+                        .commit_stamps
+                        .retain(|revision, _| *revision >= base);
+                }
+            }
+            // A commit is stamped when it settles at least
+            // 1/ARCHIVE_HORIZON_STAMPS_PER_AGE of the minimum age after the
+            // newest stamp, so the head keeps about that many stamps per
+            // minimum age since the last horizon, whatever the commit rate.
+            if let Some(age) = self.root.archive_horizon_min_age
+                && self
+                    .archive
+                    .commit_stamps
+                    .last_key_value()
+                    .is_none_or(|(_, newest)| {
+                        newest
+                            .at
+                            .checked_add(archive_horizon_stamp_interval(age))
+                            .is_none_or(|due| due <= at)
+                    })
+            {
+                self.archive.commit_stamps.insert(
+                    self.archive.committed_batch_count,
+                    FiscalArchiveCommitStampV1 {
+                        at,
+                        directory_root: commit.directory_root.clone(),
+                    },
+                );
+            }
         }
         let disposition = if applied {
             FiscalArchiveRetentionPhaseV1::Committed
@@ -1533,6 +1968,7 @@ impl PreparedFiscalArchiveBatchV1 {
             selected_books: self.selected_books.clone(),
             directory_root: self.directory.id.clone(),
             lookup_root: self.directory.lookup_root.clone(),
+            horizon: self.directory.horizon.clone(),
             retention,
         })
     }
@@ -1624,14 +2060,28 @@ fn load_directory(
     store: &dyn FiscalArchiveStore,
     root: &str,
 ) -> Result<FiscalArchiveIndexDirectoryV1, FiscalArchiveError> {
-    let directory: FiscalArchiveIndexDirectoryV1 =
-        load_encoded(store, FISCAL_ARCHIVE_INDEX_DIRECTORY_NAMESPACE, root)?
-            .ok_or_else(|| corrupt("fiscal archive directory is unavailable"))?;
+    find_directory(store, root)?.ok_or_else(|| corrupt("fiscal archive directory is unavailable"))
+}
+
+/// [`load_directory`], with an absent directory as `None`: a present one
+/// is authenticated the same way (G-138, the restore check).
+fn find_directory(
+    store: &dyn FiscalArchiveStore,
+    root: &str,
+) -> Result<Option<FiscalArchiveIndexDirectoryV1>, FiscalArchiveError> {
+    let Some(directory) = load_encoded::<FiscalArchiveIndexDirectoryV1>(
+        store,
+        FISCAL_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
+        root,
+    )?
+    else {
+        return Ok(None);
+    };
     authenticate_directory_identity(&directory)?;
     if directory.id != root {
         return Err(corrupt("fiscal archive directory identity differs"));
     }
-    Ok(directory)
+    Ok(Some(directory))
 }
 
 /// Authenticates one blob read under `blob_id`: its content ID, format,
@@ -1675,6 +2125,39 @@ fn authenticate_blob(blob: &FiscalArchiveBlobV1, blob_id: &str) -> Result<(), Fi
         }
     }
     Ok(())
+}
+
+/// The records one commit archived, with the blob and ordinal each binds,
+/// from its membership pages alone (G-138): what a horizon rebuild of the
+/// lookup index reads. The directory, whose identity the caller
+/// authenticated, binds the page ids by its content id, and each page's
+/// content id binds its entries.
+fn commit_memberships(
+    store: &dyn FiscalArchiveStore,
+    directory: &FiscalArchiveIndexDirectoryV1,
+) -> Result<Vec<(FiscalArchiveKeyV1, String, u16)>, FiscalArchiveError> {
+    let mut records = Vec::new();
+    for (position, page_id) in directory.membership_pages.iter().enumerate() {
+        let page: FiscalArchiveMembershipPageV1 =
+            load_encoded(store, FISCAL_ARCHIVE_MEMBERSHIP_PAGE_NAMESPACE, page_id)?
+                .ok_or_else(|| corrupt("fiscal archive membership page is missing"))?;
+        let mut detached = page.clone();
+        let id = std::mem::take(&mut detached.id);
+        let digest = std::mem::take(&mut detached.semantic_digest);
+        let expected = canonical_hash(MEMBERSHIP_DOMAIN, &detached)?;
+        if id != *page_id || digest != expected || id != expected {
+            return Err(corrupt("fiscal archive membership page is forged"));
+        }
+        for membership in page.memberships {
+            if directory.blob_ids.get(position) != Some(&membership.blob_id) {
+                return Err(corrupt(
+                    "fiscal archive membership names a blob other than its page's",
+                ));
+            }
+            records.push((membership.key, membership.blob_id, membership.ordinal));
+        }
+    }
+    Ok(records)
 }
 
 /// What one authenticated commit holds.
@@ -1872,6 +2355,15 @@ pub fn audit_fiscal_archive(
     let mut lookup_root = None;
     let mut blob_ids = Vec::new();
     let mut entries = Vec::new();
+    // Under an archive horizon (G-138) the walk ends at its base. While the
+    // limit is set, a directory missing on the way is taken to mean the save
+    // predates a sweep (`ArchiveBehindHorizon`). That is the inexact
+    // fallback: it cannot tell a swept directory from a lost one.
+    // `check_fiscal_archive_restore` against the host's sweep floor is the
+    // exact check.
+    let horizon = head.horizon.as_ref();
+    let opted_in = state.root.archive_horizon_min_age.is_some();
+    let mut reached_base = false;
     while let Some(root) = next {
         if !visited.insert(root.clone()) {
             return Err(corrupt("fiscal archive directory chain is cyclic"));
@@ -1882,7 +2374,26 @@ pub fn audit_fiscal_archive(
                 "fiscal archive directory chain is longer than its committed batches",
             ));
         }
+        if opted_in
+            && store
+                .load_fiscal_archive_object(FISCAL_ARCHIVE_INDEX_DIRECTORY_NAMESPACE, &root)?
+                .is_none()
+        {
+            return Err(CanwuError::new(
+                ErrorCode::ArchiveBehindHorizon,
+                format!(
+                    "fiscal archive directory {root} is gone: the save with head {} predates the store's archive horizon",
+                    head.directory_root.as_deref().unwrap_or("-")
+                ),
+            )
+            .into());
+        }
         let directory = load_directory(store, &root)?;
+        if directories == 1 && directory.horizon.as_ref() != horizon {
+            return Err(corrupt(
+                "fiscal archive head directory names another horizon than the head",
+            ));
+        }
         let closure = authenticate_closure(store, &directory)?;
         if (
             directory.archived_book_count,
@@ -1929,9 +2440,26 @@ pub fn audit_fiscal_archive(
                 .checked_sub(closure.receipts)
                 .ok_or_else(|| corrupt("fiscal archive receipt count underflowed"))?,
         );
+        if horizon.is_some_and(|horizon| horizon.base_root == root) {
+            reached_base = true;
+            break;
+        }
         next = directory.previous_root;
     }
-    if expected != (0, 0, 0) || directories != head.committed_batch_count {
+    let closes = match horizon {
+        // Behind the base the counts are the base's own; the chain from the
+        // base on is one commit per revision.
+        Some(horizon) => {
+            reached_base
+                && head
+                    .committed_batch_count
+                    .checked_sub(horizon.base_revision)
+                    .and_then(|window| window.checked_add(1))
+                    == Some(directories)
+        }
+        None => expected == (0, 0, 0) && directories == head.committed_batch_count,
+    };
+    if !closes {
         return Err(corrupt(
             "fiscal archive directory chain does not close the head's counts",
         ));
@@ -1976,13 +2504,29 @@ pub fn audit_fiscal_archive(
 /// hit, the one blob that holds the record, each authenticated. A key that
 /// was never archived reads only pages. A missing, forged, or malformed
 /// object is an error, never a miss.
+///
+/// The answer is [`ArchivedRecordV1::Found`] for a key in the head's index.
+/// Under an archive horizon (G-138) that index covers the commits from the
+/// horizon's base on, so a miss is [`ArchivedRecordV1::BehindHorizon`]: the
+/// key was not archived at or after the base, and whether it was archived
+/// before it is not recorded. [`ArchivedRecordV1::Absent`], "never
+/// archived", is answered only while no horizon has applied, where it is
+/// exact. Duplicate cycles stay refused by the ledger and office
+/// watermarks, which no sweep touches.
 pub fn archived_fiscal_record(
     state: &FiscalState,
     store: &dyn FiscalArchiveStore,
     key: &FiscalArchiveKeyV1,
-) -> Result<Option<FiscalArchivedRecordV1>, FiscalArchiveError> {
+) -> Result<ArchivedRecordV1<FiscalArchivedRecordV1>, FiscalArchiveError> {
+    let miss = || match &state.archive.horizon {
+        Some(horizon) => ArchivedRecordV1::BehindHorizon(ArchiveBehindHorizonV1::new(
+            horizon.before,
+            horizon.base_revision,
+        )),
+        None => ArchivedRecordV1::Absent,
+    };
     let Some(root) = &state.archive.directory_root else {
-        return Ok(None);
+        return Ok(miss());
     };
     let directory = load_directory(store, root)?;
     let Some(entry) = canwu_resource::find_resource_archive_lookup_entry(
@@ -1992,7 +2536,7 @@ pub fn archived_fiscal_record(
     )
     .map_err(lookup_error)?
     else {
-        return Ok(None);
+        return Ok(miss());
     };
     let blob: FiscalArchiveBlobV1 =
         load_encoded(store, FISCAL_ARCHIVE_BLOB_NAMESPACE, &entry.blob_id)?
@@ -2027,7 +2571,7 @@ pub fn archived_fiscal_record(
             "fiscal archive lookup entry differs from its record",
         ));
     }
-    Ok(Some(record))
+    Ok(ArchivedRecordV1::Found(record))
 }
 
 /// The lookup pages a live run reads: those reachable from the index of the
@@ -2064,16 +2608,47 @@ pub fn live_fiscal_archive_lookup_pages<'a>(
 /// before them, for an offline collection's mark set. The index of each root
 /// in `complete_roots` must be whole; any other index is marked as far as the
 /// store still holds it.
+///
+/// Under an archive horizon (G-138) a walk ends at a horizon base in
+/// `stops`, and a walk from a root under an applied horizon marks the
+/// lookup index of that root only: the commits after it give up their
+/// restore points (only the latest save lineage restores after a sweep), so
+/// their cumulative indexes leave. `roots` says for each root whether it is
+/// under an applied horizon: `Some(true)` or `Some(false)` from the fiscal
+/// archive head that names it, `None` for a queued commit the head does not
+/// name, which is under one when its directory carries a horizon whose base
+/// is in `stops` (an ordinary commit queued under the applied horizon), and
+/// not when it is a first or moved horizon commit not yet applied. Walks
+/// from roots not under a horizon run first, so a directory both kinds of
+/// walk reach always has its index marked, whatever the order of directory
+/// ids (review C7): a run without a horizon marks as before, a queued
+/// horizon commit included.
 pub(crate) fn reachable_fiscal_archive_objects(
     store: &dyn FiscalArchiveStore,
-    mut roots: BTreeSet<String>,
+    roots: &BTreeMap<String, Option<bool>>,
     complete_roots: &BTreeSet<String>,
+    stops: &BTreeSet<String>,
     directory_bound: usize,
 ) -> Result<BTreeMap<&'static str, BTreeSet<String>>, FiscalArchiveError> {
     let mut objects = BTreeMap::<&'static str, BTreeSet<String>>::new();
     let mut lookup_roots = Vec::new();
     let mut visited = BTreeSet::new();
-    while let Some(root) = roots.pop_first() {
+    let mut flagged = Vec::with_capacity(roots.len());
+    for (root, under) in roots {
+        let under = match under {
+            Some(under) => *under,
+            None => load_directory(store, root)?
+                .horizon
+                .is_some_and(|horizon| stops.contains(&horizon.base_root)),
+        };
+        flagged.push((root.clone(), under));
+    }
+    // The stack pops from the end: roots under a horizon go first so that
+    // they are walked last, and each kind keeps id order. Each pending walk
+    // names its directory and whether its root is under a horizon.
+    flagged.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
+    let mut pending = flagged;
+    while let Some((root, under_horizon)) = pending.pop() {
         if !visited.insert(root.clone()) {
             continue;
         }
@@ -2083,10 +2658,12 @@ pub(crate) fn reachable_fiscal_archive_objects(
             ));
         }
         let directory = load_directory(store, &root)?;
-        lookup_roots.push((
-            !complete_roots.contains(&root),
-            directory.lookup_root.clone(),
-        ));
+        if !under_horizon || roots.contains_key(&root) {
+            lookup_roots.push((
+                !complete_roots.contains(&root),
+                directory.lookup_root.clone(),
+            ));
+        }
         objects
             .entry(FISCAL_ARCHIVE_BLOB_NAMESPACE)
             .or_default()
@@ -2099,12 +2676,15 @@ pub(crate) fn reachable_fiscal_archive_objects(
             .entry(FISCAL_ARCHIVE_TEMPORAL_PAGE_NAMESPACE)
             .or_default()
             .extend(directory.temporal_pages.iter().cloned());
+        let at_base = stops.contains(&root);
         objects
             .entry(FISCAL_ARCHIVE_INDEX_DIRECTORY_NAMESPACE)
             .or_default()
             .insert(root);
-        if let Some(previous) = directory.previous_root {
-            roots.insert(previous);
+        if let Some(previous) = directory.previous_root
+            && !at_base
+        {
+            pending.push((previous, under_horizon));
         }
     }
     // Complete indexes first: a page they share with another index is then
@@ -2123,4 +2703,31 @@ pub(crate) fn reachable_fiscal_archive_objects(
     }
     objects.insert(FISCAL_ARCHIVE_LOOKUP_PAGE_NAMESPACE, lookup_pages);
     Ok(objects)
+}
+
+impl FiscalArchiveRetentionHandleV1 {
+    /// This handle as an archive sweep sees it (G-138), for
+    /// [`canwu_api::archive_sweep_keep_set`].
+    #[must_use]
+    pub fn sweep_handle(&self) -> canwu_api::ArchiveSweepHandle {
+        canwu_api::ArchiveSweepHandle {
+            phase: match self.phase {
+                FiscalArchiveRetentionPhaseV1::Prepared => {
+                    canwu_api::ArchiveSweepHandlePhase::Prepared
+                }
+                FiscalArchiveRetentionPhaseV1::Verified => {
+                    canwu_api::ArchiveSweepHandlePhase::Verified
+                }
+                FiscalArchiveRetentionPhaseV1::DurableIngress => {
+                    canwu_api::ArchiveSweepHandlePhase::DurableIngress
+                }
+                FiscalArchiveRetentionPhaseV1::Committed
+                | FiscalArchiveRetentionPhaseV1::RejectedStale
+                | FiscalArchiveRetentionPhaseV1::Abandoned => {
+                    canwu_api::ArchiveSweepHandlePhase::Settled
+                }
+            },
+            objects: self.object_ids.clone(),
+        }
+    }
 }

@@ -2653,6 +2653,48 @@ impl CompactedSimulation {
         self.simulation.checkpoint()
     }
 
+    /// The mark set for offline archive garbage collection of this run, as
+    /// [`Simulation::archive_reachability_manifest`] builds it, on a sealed
+    /// or a released run alike.
+    ///
+    /// It covers every archive commit the run has queued and not yet
+    /// settled. A queued commit is a pending ingress record carrying
+    /// `archive_retention`, and the manifest marks the retention of every
+    /// pending record it finds among the retained and pinned ingress. A seal
+    /// and a release both replace the pinned evidence with the continuation
+    /// closure, which pins every pending ingress record and refuses the seal
+    /// or the release (`ArchiveNotReady`) when one is unavailable, so on any
+    /// run every queued commit's record is retained or pinned. A commit that
+    /// settled and waits for its acknowledgement is a retention handle in its
+    /// plugin's root, which the plugin's reachability participant reads from
+    /// state; a queued decision archive commit is pending maintenance
+    /// ingress, and an applied one is in the decision state.
+    ///
+    /// The providers must serve what the walk reads: `plugin_provider` every
+    /// object each participant marks (for an archive such as the resource
+    /// archive, every directory, blob, page, and lookup page from the head
+    /// back to its first commit, or for the production and fiscal archives
+    /// under a horizon back to the horizon's base, and those of every
+    /// handle and queued commit; the run
+    /// itself serves its installed archive provider), and
+    /// `decision_provider` one bucket page per bucket the decision state
+    /// names (`&()` when the run archives no decisions). A continuation-only
+    /// host passes no retained checkpoints and an empty page ledger.
+    pub fn archive_reachability_manifest(
+        &self,
+        retained_checkpoints: &[SimulationCheckpoint],
+        page_retention: &StatePageRetentionLedger,
+        decision_provider: &dyn DecisionArchiveProvider,
+        plugin_provider: &dyn super::PluginArchiveObjectProvider,
+    ) -> Result<ArchiveReachabilityManifest, CanwuError> {
+        self.simulation.archive_reachability_manifest(
+            retained_checkpoints,
+            page_retention,
+            decision_provider,
+            plugin_provider,
+        )
+    }
+
     /// Builds the continuation checkpoint of this run at its settled cut and
     /// returns it with its continuation hash, which the host stores as the
     /// trust anchor for [`Self::from_continuation_checkpoint_verified`].
@@ -2844,12 +2886,7 @@ impl CompactedSimulation {
         &self,
         keys: &[DecisionHistoryKey],
     ) -> Result<PreparedDecisionArchive, CanwuError> {
-        self.simulation
-            .state
-            .current
-            .decisions
-            .prepare_decision_archive(keys)
-            .map_err(super::decision::decision_error)
+        self.simulation.prepare_decision_archive(keys)
     }
 
     /// Verifies stored terminal decision payloads and queues the compact
@@ -2861,16 +2898,16 @@ impl CompactedSimulation {
         prepared: &PreparedDecisionArchive,
         provider: &dyn DecisionArchiveProvider,
     ) -> Result<IngressReceipt, CanwuError> {
-        let verified = self
-            .simulation
-            .state
-            .current
-            .decisions
-            .verify_decision_archive(prepared, provider)
-            .map_err(super::decision::decision_error)?;
-        let at = self.simulation.time();
-        self.simulation
-            .enqueue_decision_archive_commit(at, 0, verified)
+        self.simulation.commit_decision_archive(prepared, provider)
+    }
+
+    /// See [`Simulation::load_decision_history`].
+    pub fn load_decision_history(
+        &self,
+        key: &DecisionHistoryKey,
+        provider: &dyn DecisionArchiveProvider,
+    ) -> Result<Option<super::DecisionArchiveRecord>, CanwuError> {
+        self.simulation.load_decision_history(key, provider)
     }
 
     /// Seals and drops the settled part of the retained evidence.
@@ -4012,6 +4049,7 @@ impl Simulation {
         let kept_from = self.request_outcomes_kept_from();
         let evidence = &mut self.state.evidence;
         evidence.archived_boundary_head = evidence.boundary_head_hash().map(str::to_owned);
+        evidence.archived_maintenance_root = evidence.maintenance_head_root().map(str::to_owned);
         evidence.archived_legacy_commands |= legacy;
         evidence.archived_tracked_attempts |= tracked;
         evidence.archived_unqueued_command_history |= unqueued;

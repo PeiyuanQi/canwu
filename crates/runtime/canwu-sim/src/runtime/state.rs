@@ -18,6 +18,10 @@ use std::sync::Arc;
 pub(super) struct RuntimeEvidence {
     pub(super) archived: EvidenceCursor,
     pub(super) archived_boundary_head: Option<String>,
+    /// The maintenance terminal root of the last boundary below the archived
+    /// cut, which the next boundary's root chains from once a seal or a
+    /// release dropped that boundary.
+    pub(super) archived_maintenance_root: Option<String>,
     pub(super) archived_legacy_commands: bool,
     pub(super) archived_tracked_attempts: bool,
     pub(super) archived_unqueued_command_history: bool,
@@ -841,6 +845,15 @@ impl RuntimeEvidence {
             .map(|record| record.hash.as_str())
             .or(self.archived_boundary_head.as_deref())
     }
+
+    /// The maintenance terminal root of the last boundary, retained or
+    /// archived, which the next boundary's root chains from.
+    pub(super) fn maintenance_head_root(&self) -> Option<&str> {
+        match self.boundaries.last() {
+            Some(record) => record.maintenance_terminal_root.as_deref(),
+            None => self.archived_maintenance_root.as_deref(),
+        }
+    }
 }
 
 /// The canonical hash of one append-only journal, `canonical_hash(domain,
@@ -1302,6 +1315,11 @@ pub(super) struct RuntimeScheduler {
     /// Maintained at boundary commit, rebuilt from the full journal on
     /// restore, and kept across a seal.
     pub(super) settled_boundaries: PersistentList<std::sync::Arc<super::BoundarySummary>>,
+    /// Derived per-kind index of the domain-record changes of the run's
+    /// record change window (gap G-129). Maintained at boundary commit,
+    /// rebuilt from the full journal on restore, carried by the continuation
+    /// checkpoint, and kept across a seal.
+    pub(super) record_changes: super::record_changes::RecordChangeIndex,
 }
 
 impl RuntimeScheduler {

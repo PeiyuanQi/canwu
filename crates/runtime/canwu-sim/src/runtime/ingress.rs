@@ -1793,6 +1793,59 @@ impl Simulation {
         }
     }
 
+    /// Records the nested command of a refused decision as a rejected
+    /// attempt, so that the decision takes one revision whether or not it is
+    /// admitted (G-121). The error is the first that admission's own ingress
+    /// checks would give the command (its authority, its run policy and
+    /// revision, its time), which is what snapshot validation re-derives, and
+    /// otherwise `refusal`, the decision's. The command never runs.
+    pub(super) fn refuse_decision_command(
+        &mut self,
+        request: CommandRequest,
+        refusal: CanwuError,
+    ) -> Result<CommandOutcome, CanwuError> {
+        let CommandRequest {
+            request_id,
+            expected_revision,
+            envelope,
+        } = request;
+        let admission = CommandAdmission {
+            request_id: Some(request_id),
+            expected_revision: Some(expected_revision),
+            expected_time: envelope.expected_time,
+            revision_before: self.revision(),
+            ingress: CommandIngress::LiveRequest,
+        };
+        let (value, _) = claim_counter(
+            self.state.counters.next_command_attempt_id,
+            "command attempt ID",
+        )?;
+        let error = match resolve_command_authority(&envelope) {
+            Err(error) => error,
+            Ok(authority) => {
+                match self.validate_command_ingress(&envelope.issuer, &authority, admission) {
+                    Err(error) => error,
+                    Ok(()) => match envelope.expected_time {
+                        Some(expected_time) if expected_time != self.state.scheduler.now => {
+                            CanwuError::new(
+                                ErrorCode::SimulationTimeConflict,
+                                format!(
+                                    "command expected time {expected_time}, but simulation is at {}",
+                                    self.state.scheduler.now
+                                ),
+                            )
+                        }
+                        _ => refusal,
+                    },
+                }
+            }
+        };
+        if !is_expected_command_rejection(&error.code) {
+            return Err(error);
+        }
+        self.record_command_rejection(CommandAttemptId::new(value), admission, envelope, error)
+    }
+
     fn record_command_rejection(
         &mut self,
         attempt_id: CommandAttemptId,
