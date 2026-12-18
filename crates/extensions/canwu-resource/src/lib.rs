@@ -19,6 +19,11 @@
 )]
 
 mod archive;
+mod filter;
+mod horizon;
+mod horizon_step;
+#[cfg(test)]
+mod horizon_tests;
 mod lease;
 mod model;
 mod plugin;
@@ -28,6 +33,14 @@ mod runtime;
 mod skip;
 
 pub use archive::*;
+pub use filter::{
+    MAX_RESOURCE_ARCHIVE_FILTER_DEPTH, MAX_RESOURCE_ARCHIVE_FILTER_LEAF_ENTRIES,
+    MAX_RESOURCE_ARCHIVE_FILTER_PAGE_BYTES, PreparedResourceArchiveFilterV1,
+    RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, ResourceArchiveFilterInteriorV1,
+    ResourceArchiveFilterLeafV1, ResourceArchiveFilterPageV1, extend_resource_archive_filter,
+    resource_archive_filter_entry,
+};
+pub use horizon::*;
 pub use lease::*;
 pub use model::*;
 pub use plugin::*;

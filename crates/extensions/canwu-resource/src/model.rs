@@ -68,6 +68,12 @@ pub struct ResourceLimitsV1 {
     pub max_dirty_demands: usize,
     pub max_due_entries: usize,
     pub max_state_bytes: usize,
+    /// The archive horizon (G-140), or `None` for a root whose archive keeps
+    /// every commit. Fixed at activation, so only a new campaign opts in.
+    /// Omitted from the canonical encoding while `None`, so a root without
+    /// it encodes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_horizon: Option<crate::ResourceArchiveHorizonLimitsV1>,
 }
 
 impl ResourceLimitsV1 {
@@ -149,6 +155,7 @@ impl ResourceLimitsV1 {
             max_dirty_demands: 2_048,
             max_due_entries: Self::HARD_ACTIVE_PER_SHARD * Self::MAX_SHARDS,
             max_state_bytes: Self::MAX_AUTHORITATIVE_STATE_BYTES,
+            archive_horizon: None,
         }
     }
 
@@ -169,6 +176,9 @@ impl ResourceLimitsV1 {
     }
 
     pub fn validate(self) -> Result<(), ResourceError> {
+        if let Some(horizon) = self.archive_horizon {
+            horizon.validate()?;
+        }
         if self.max_definitions == 0
             || self.max_definitions > Self::MAX_DEFINITIONS
             || self.max_unit_revisions == 0
@@ -1577,6 +1587,13 @@ pub struct ResourceState {
     /// them. Never persisted; see [`Self::partition`].
     #[serde(skip)]
     pub(crate) partition_probes: crate::root::PartitionProbes,
+    /// The archive horizon's state (G-140): absent until the first archive
+    /// commit applied under [`ResourceLimitsV1::archive_horizon`], and always
+    /// absent without that limit. Omitted from the canonical encoding while
+    /// `None`. Constant in size, but for an open advance's kept carry set
+    /// ([`crate::ResourceArchiveCarryV1`]), which places every pinned key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_horizon: Option<crate::ResourceArchiveHorizonStateV1>,
 }
 
 // A holder is not a JSON object key: persist the index as entries in
@@ -1867,6 +1884,10 @@ pub enum ResourceError {
     InvalidLifecycle(String),
     IdempotencyConflict(String),
     Overflow,
+    /// The record or archive object is behind the archive horizon: swept, or
+    /// never kept past the cut (G-140). A host maps it to
+    /// [`canwu_api::ErrorCode::ArchiveBehindHorizon`].
+    ArchiveBehindHorizon(String),
 }
 
 impl ResourceError {
@@ -1887,6 +1908,7 @@ impl ResourceError {
             Self::InvalidLifecycle(_) => "invalid_lifecycle",
             Self::IdempotencyConflict(_) => "idempotency_conflict",
             Self::Overflow => "numeric_overflow",
+            Self::ArchiveBehindHorizon(_) => "archive_behind_horizon",
         }
     }
 }
@@ -1907,7 +1929,8 @@ impl Display for ResourceError {
             | Self::MinimumUseful(message)
             | Self::ProtectedFloor(message)
             | Self::InvalidLifecycle(message)
-            | Self::IdempotencyConflict(message) => formatter.write_str(message),
+            | Self::IdempotencyConflict(message)
+            | Self::ArchiveBehindHorizon(message) => formatter.write_str(message),
         }
     }
 }
@@ -1950,5 +1973,8 @@ pub(crate) fn holder_entity(holder: &KnowledgeHolderRef) -> EntityRef {
 
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn resource_canwu_error(error: ResourceError) -> canwu_api::CanwuError {
+    if let ResourceError::ArchiveBehindHorizon(message) = error {
+        return canwu_api::CanwuError::new(canwu_api::ErrorCode::ArchiveBehindHorizon, message);
+    }
     canwu_api::CanwuError::new(canwu_api::ErrorCode::InvalidDomainRecord, error.to_string())
 }

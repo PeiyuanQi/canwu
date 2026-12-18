@@ -1801,9 +1801,44 @@ fn start_execution(
     evidence: Vec<ProductionEvidenceBinding>,
     allocation_state: CapacityAllocationState,
 ) -> Result<ProductionExecutionId, canwu_api::CanwuError> {
-    let at = SimTime::from_minutes(
+    let process = state.processes[&state.work_orders[order_id].process].clone();
+    start_execution_bound(
+        state,
+        holder,
+        facility_id,
+        order_id,
+        execution_suffix,
+        local_target_id,
+        evidence,
+        technology_binding(process.adoption_required),
+        resource_input(&process, execution_suffix),
+        allocation_state,
+    )
+}
+
+/// The time [`start_execution`] starts the next execution in `state` at.
+fn next_execution_start(state: &ProductionState) -> SimTime {
+    SimTime::from_minutes(
         i64::try_from(state.completion_acquisitions.len()).expect("test completion time"),
-    );
+    )
+}
+
+/// [`start_execution`] bound to the given `technology` and resource `input`
+/// in place of the stand-ins.
+#[allow(clippy::too_many_arguments)]
+fn start_execution_bound(
+    state: &mut ProductionState,
+    holder: &KnowledgeHolderRef,
+    facility_id: &FacilityAssetId,
+    order_id: &WorkOrderId,
+    execution_suffix: &str,
+    local_target_id: &str,
+    evidence: Vec<ProductionEvidenceBinding>,
+    technology: TechnologyEvidenceBinding,
+    input: ResourceInputBinding,
+    allocation_state: CapacityAllocationState,
+) -> Result<ProductionExecutionId, canwu_api::CanwuError> {
+    let at = next_execution_start(state);
     let order = state.work_orders[order_id].clone();
     let process = state.processes[&order.process].clone();
     let execution_id =
@@ -1814,7 +1849,6 @@ fn start_execution(
             .expect("allocation ID");
     let output_key = ResourceOperationKey::new(format!("resource:output-key:{execution_suffix}"))
         .expect("resource ID");
-    let input = resource_input(&process, execution_suffix);
     let output_requests = process
         .outputs
         .iter()
@@ -2005,7 +2039,7 @@ fn start_execution(
         started_at: at,
         completed_at: None,
         evidence,
-        technology: technology_binding(process.adoption_required),
+        technology,
         inputs: vec![input],
         output_requests,
         output_outcomes: Vec::new(),
@@ -2590,29 +2624,7 @@ fn resource_state_for_execution(
     let input = &execution.inputs[0];
     resource.allocation_legs.insert(
         input.allocation_leg.id.clone(),
-        ResourceAllocationLeg {
-            id: input.allocation_leg.id.clone(),
-            revision: input.allocation_leg.revision,
-            demand: ResourceDemandId::new("resource:production-output-demand")
-                .expect("output demand ID"),
-            demand_revision: ResourceRevision::INITIAL,
-            reservation: ResourceReservationId::new("resource:production-output-reservation")
-                .expect("output reservation ID"),
-            account: input.allocation_leg.account.clone(),
-            account_revision: input.allocation_leg.account_revision,
-            resource_revision: input.allocation_leg.resource_revision.clone(),
-            unit_revision: input.allocation_leg.unit_revision.clone(),
-            quantity: input.allocation_leg.quantity,
-            status: AllocationLegStatus::Consumed,
-            priority: 0,
-            due_at: execution.started_at,
-            tie_break: ResourceTieBreakKey::new("resource:production-output-tie")
-                .expect("output tie break"),
-            admitted_sequence: 1,
-            operation_key: ResourceOperationKey::new("resource:production-output-allocation")
-                .expect("output allocation operation"),
-            semantic_digest: input.allocation_leg.semantic_digest.clone(),
-        },
+        execution_input_leg(input, execution.started_at),
     );
     let coordinator_source = version::<ProductionRuntimeRecord>(PRODUCTION_RUNTIME_ID);
     let mirrored = &production.completion_participant_grants[&acquisition.id]
@@ -2692,6 +2704,34 @@ fn resource_state_for_execution(
     );
     resource.report_dirty_grants.clear();
     resource
+}
+
+/// The consumed allocation leg [`resource_state_for_execution`] holds for
+/// `input` of an execution started at `started_at`.
+fn execution_input_leg(input: &ResourceInputBinding, started_at: SimTime) -> ResourceAllocationLeg {
+    ResourceAllocationLeg {
+        id: input.allocation_leg.id.clone(),
+        revision: input.allocation_leg.revision,
+        demand: ResourceDemandId::new("resource:production-output-demand")
+            .expect("output demand ID"),
+        demand_revision: ResourceRevision::INITIAL,
+        reservation: ResourceReservationId::new("resource:production-output-reservation")
+            .expect("output reservation ID"),
+        account: input.allocation_leg.account.clone(),
+        account_revision: input.allocation_leg.account_revision,
+        resource_revision: input.allocation_leg.resource_revision.clone(),
+        unit_revision: input.allocation_leg.unit_revision.clone(),
+        quantity: input.allocation_leg.quantity,
+        status: AllocationLegStatus::Consumed,
+        priority: 0,
+        due_at: started_at,
+        tie_break: ResourceTieBreakKey::new("resource:production-output-tie")
+            .expect("output tie break"),
+        admitted_sequence: 1,
+        operation_key: ResourceOperationKey::new("resource:production-output-allocation")
+            .expect("output allocation operation"),
+        semantic_digest: input.allocation_leg.semantic_digest.clone(),
+    }
 }
 
 fn enqueue_tracked_production_operation(
@@ -2831,6 +2871,8 @@ fn archive_resource_input_with(
         archived_record_count: record_count,
         lookup_root: lookup.root.clone(),
         semantic_digest: String::new(),
+        horizon: None,
+        carried: None,
     };
     directory.semantic_digest =
         canwu_resource::canonical_digest("canwu.resource.archive-directory.v1", &directory)
@@ -5188,6 +5230,8 @@ fn active_production_continuation_resolves_compacted_resource_evidence_from_arch
         archived_record_count: 2,
         lookup_root: lookup.root.clone(),
         semantic_digest: String::new(),
+        horizon: None,
+        carried: None,
     };
     directory.semantic_digest =
         canwu_resource::canonical_digest("canwu.resource.archive-directory.v1", &directory)
@@ -5881,6 +5925,7 @@ fn a_held_input_whose_consumed_leg_was_archived_restores_from_the_resource_archi
     // archive with the consumed leg is accepted.
     let archived = canwu_resource::archived_resource_terminal_record(&after, &store, &leg_key)
         .expect("archived leg lookup")
+        .found()
         .expect("archived leg");
     let canwu_resource::ResourceTerminalArchivePayloadV1::AllocationLeg(archived_leg) =
         archived.payload
@@ -6704,6 +6749,39 @@ struct LiveCompletionFixture {
 }
 
 fn live_completion_fixture() -> LiveCompletionFixture {
+    let (production, holder, facility, order_id) = live_completion_order();
+    let process = production.processes[&production.work_orders[&order_id].process].clone();
+    live_completion_fixture_bound(
+        production,
+        holder,
+        &facility,
+        &order_id,
+        vec![
+            evidence(
+                ProductionRequirementKind::LaborCapability,
+                "customary-hand-milling",
+                1,
+            ),
+            evidence(
+                ProductionRequirementKind::Authorization,
+                "household-authority",
+                1,
+            ),
+        ],
+        technology_binding(process.adoption_required),
+        resource_input(&process, "live-completion"),
+    )
+}
+
+/// The base state with the household work order of
+/// [`live_completion_fixture`] created and authorized: the state, its
+/// holder, the facility and the order.
+fn live_completion_order() -> (
+    ProductionState,
+    KnowledgeHolderRef,
+    FacilityAssetId,
+    WorkOrderId,
+) {
     let (mut production, holder, _site, facility) = base_state();
     let process_id = ProcessRevisionId::new("production:household-process:v1").expect("process ID");
     let order = work_order(
@@ -6732,25 +6810,30 @@ fn live_completion_fixture() -> LiveCompletionFixture {
             )
             .expect("prepare live-completion order");
     }
-    let execution = start_execution(
+    (production, holder, facility, order_id)
+}
+
+/// [`live_completion_fixture`] whose execution of `order_id` binds
+/// `evidence`, `technology` and `input`.
+fn live_completion_fixture_bound(
+    mut production: ProductionState,
+    holder: KnowledgeHolderRef,
+    facility: &FacilityAssetId,
+    order_id: &WorkOrderId,
+    evidence: Vec<ProductionEvidenceBinding>,
+    technology: TechnologyEvidenceBinding,
+    input: ResourceInputBinding,
+) -> LiveCompletionFixture {
+    let execution = start_execution_bound(
         &mut production,
         &holder,
-        &facility,
-        &order_id,
+        facility,
+        order_id,
         "live-completion",
         PRODUCTION_RUNTIME_ID,
-        vec![
-            evidence(
-                ProductionRequirementKind::LaborCapability,
-                "customary-hand-milling",
-                1,
-            ),
-            evidence(
-                ProductionRequirementKind::Authorization,
-                "household-authority",
-                1,
-            ),
-        ],
+        evidence,
+        technology,
+        input,
         CapacityAllocationState::Reserved,
     )
     .expect("start live-completion execution");
@@ -6818,6 +6901,193 @@ fn live_completion_fixture() -> LiveCompletionFixture {
         execution,
         acquisition,
         locked_production,
+    }
+}
+
+/// [`live_completion_fixture`] whose execution a restore check accepts
+/// whole: what the archive store `store` holds and the technology records
+/// `records` the scenario must hold.
+struct RestorableCompletionFixture {
+    live: LiveCompletionFixture,
+    store: TestProductionArchiveStore,
+    records: Vec<canwu_api::DomainRecord>,
+}
+
+/// [`live_completion_fixture`] with real bodies behind every binding, so
+/// that a restore check reads all of them:
+///
+/// - the two provider evidence bindings name a capability qualification
+///   (`customary-hand-milling`) and an asset binding
+///   (`household-authority`) of the holder at the site, each with the
+///   provider-evidence digest of its exact record;
+/// - the technology binding is [`restorable_project_technology`]'s, whose
+///   qualification authorizes this holder, site and revision;
+/// - the input is bound as in `held_leg_project`: its consumed leg is
+///   sealed, hot and an archive candidate, and its consumption and consume
+///   outcome are in a hand-built archive commit (revision 1) in `store`.
+fn restorable_live_completion_fixture() -> RestorableCompletionFixture {
+    let (production, holder, facility, order_id) = live_completion_order();
+    let order = &production.work_orders[&order_id];
+    let process = production.processes[&order.process].clone();
+    let place = production.sites[&order.site].place.clone();
+    let (technology, technology_records) = restorable_project_technology(&holder);
+    let (evidence, evidence_records) =
+        restorable_execution_evidence(&holder, &place, &technology.technique_revision);
+
+    // Seal the leg the resource root will hold for this input, then bind the
+    // input to it.
+    let mut input = resource_input(&process, "live-completion");
+    let mut leg = execution_input_leg(&input, next_execution_start(&production));
+    seal_allocation_leg(&mut leg);
+    input.allocation_leg = ResourceAllocationLegVersionV1::from(&leg);
+    canonicalize_archived_resource_input(&mut input);
+
+    let mut live = live_completion_fixture_bound(
+        production,
+        holder,
+        &facility,
+        &order_id,
+        evidence,
+        technology,
+        input.clone(),
+    );
+    assert_eq!(
+        live.resource.allocation_legs.get(&leg.id),
+        Some(&leg),
+        "the resource root holds the sealed consumed leg"
+    );
+    let sequence = live.resource.next_admitted_sequence;
+    live.resource.next_admitted_sequence = sequence + 1;
+    live.resource.terminal_archive_candidates.insert(
+        sequence,
+        canwu_resource::ResourceTerminalRecordKeyV1::AllocationLeg(leg.id),
+    );
+    live.resource
+        .refresh_hot_terminal_ledger()
+        .expect("hot terminal ledger with the consumed leg");
+    let store = TestProductionArchiveStore::default();
+    archive_resource_input(&mut live.resource, &store, &input);
+    live.resource
+        .validate()
+        .expect("resource root with the archived input");
+    RestorableCompletionFixture {
+        live,
+        store,
+        records: technology_records
+            .into_iter()
+            .chain(evidence_records)
+            .collect(),
+    }
+}
+
+/// Real provider evidence for the household process's two requirements, as
+/// the authoritative start check admits it: a capability qualification of
+/// `holder` at `place` for `customary-hand-milling` under
+/// `technique_revision`, and an asset binding of `holder` at `place` with
+/// the `household-authority` capability. Returns the bindings, each with
+/// the provider-evidence digest of its exact record, and the two records
+/// the scenario must hold.
+fn restorable_execution_evidence(
+    holder: &KnowledgeHolderRef,
+    place: &EntityRef,
+    technique_revision: &DomainRecordVersionRef,
+) -> (Vec<ProductionEvidenceBinding>, [canwu_api::DomainRecord; 2]) {
+    let qualification_id = "technology:canonical-execution-hand-milling";
+    let asset_id = "technology:canonical-execution-household-authority";
+    let qualification = restorable_technology_record::<canwu_technology::CapabilityQualification>(
+        qualification_id,
+        &canwu_technology::CapabilityQualificationPayload {
+            holder: holder.clone(),
+            operator: Some(EntityRef::Person(PersonId::new(1))),
+            site: place.clone(),
+            revision: technique_revision.clone(),
+            operation: "customary-hand-milling".to_owned(),
+            reliability_per_mille: 1_000,
+            attempts: Vec::new(),
+            last_practiced_at: SimTime::EPOCH,
+            valid_from: SimTime::EPOCH,
+            valid_until: None,
+            active: true,
+        },
+        vec![canwu_api::DomainReference {
+            role: "domain".to_owned(),
+            target: canwu_api::DomainReferenceTarget::Domain(technique_revision.record.clone()),
+        }],
+    );
+    let asset = restorable_technology_record::<canwu_technology::AssetBinding>(
+        asset_id,
+        &canwu_technology::AssetBindingPayload {
+            owner: holder.clone(),
+            site: place.clone(),
+            provider_asset: EvidenceRef::DomainRecordVersion(technique_revision.clone()),
+            capabilities: vec!["household-authority".to_owned()],
+            condition_per_mille: 1_000,
+            active: true,
+        },
+        Vec::new(),
+    );
+    let binding = |kind: ProductionRequirementKind,
+                   capability: &str,
+                   version: DomainRecordVersionRef,
+                   record: &canwu_api::DomainRecord| {
+        ProductionEvidenceBinding {
+            kind,
+            capability: capability.to_owned(),
+            version,
+            semantic_digest: canwu_api::canonical_hash(
+                "canwu.production.provider-evidence.v1",
+                record,
+            )
+            .expect("provider evidence digest"),
+            available_quantity: 1,
+        }
+    };
+    (
+        vec![
+            binding(
+                ProductionRequirementKind::LaborCapability,
+                "customary-hand-milling",
+                version::<canwu_technology::CapabilityQualification>(qualification_id),
+                &qualification,
+            ),
+            binding(
+                ProductionRequirementKind::Authorization,
+                "household-authority",
+                version::<canwu_technology::AssetBinding>(asset_id),
+                &asset,
+            ),
+        ],
+        [qualification, asset],
+    )
+}
+
+/// The initial scenario record `id` of technology kind `T` with `payload`
+/// and `references`, its payload continuation completed.
+fn restorable_technology_record<T: DomainRecordType>(
+    id: &str,
+    payload: &T::Payload,
+    references: Vec<canwu_api::DomainReference>,
+) -> canwu_api::DomainRecord
+where
+    T::Payload: serde::Serialize,
+{
+    let mut payload = serde_json::to_value(payload).expect("technology record payload");
+    payload
+        .as_object_mut()
+        .expect("technology record payload object")
+        .insert(
+            canwu_api::PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD.to_owned(),
+            serde_json::to_value(canwu_api::PayloadRequiredEvidenceContinuationV1::completed())
+                .expect("technology record continuation"),
+        );
+    canwu_api::DomainRecord {
+        reference: TypedDomainRecordRef::<T>::new(id).into_untyped(),
+        owner: canwu_technology::PLUGIN_NAME.to_owned(),
+        class: canwu_api::DomainRecordClass::Record,
+        version: 1,
+        lifecycle: canwu_api::DomainRecordLifecycle::Active,
+        payload,
+        references,
     }
 }
 
@@ -9629,4 +9899,844 @@ fn gap_g110_expansion_raises_an_operational_assets_capacity() {
     leveled
         .validate()
         .expect("a hot completed project accepts a later generation of its asset");
+}
+
+/// G-140 (resource archive horizon), design §11 tests 14, 18 and 19 (P):
+/// the production pin participant keeps every archived resource record a
+/// live project or execution reads reachable across horizon advances, sweeps
+/// and restores.
+///
+/// The design names `tests/gap_g140_production_pins.rs`; these tests sit
+/// here instead because they build on this file's private fixtures (the
+/// `e-prd-leg` project of
+/// `a_held_input_whose_consumed_leg_was_archived_restores_from_the_resource_archive`,
+/// and the live completion fixture). They drive a `Canwu`, as those
+/// fixtures do, not a `CompactedCanwu`. None of them has been run by its
+/// author (the package rules allow compiling only).
+///
+/// Each run sets a ten-minute horizon limit (`H`) and opens one advance
+/// every 20 minutes, so every commit is older than `H` and the line is the
+/// head each time. A record leaves when its revision is below the cut, and
+/// the cut of an advance is the previous advance's line, so a held record
+/// is carried every few advances.
+///
+/// Why each fails on a wrong build:
+/// - without the production pin participant, or with one that leaves out a
+///   key, the advance that moves the cut past that key's record either
+///   refuses its closing commit with `PinNotCarried` (the step assertion
+///   fails) or, with no pin at all, does not carry it, so the carried count
+///   never reaches two and the sweep deletes the only copy, and the restore
+///   that reads it fails;
+/// - a production restore that walks the resource archive chain past the
+///   cut, or does not accept a witness behind the cut by its record count,
+///   fails on the swept store;
+/// - a horizon step that ignored the pins would carry nothing, and the
+///   forged pin set of test 18 would not be refused.
+mod gap_g140_production_pins {
+    use super::*;
+    use canwu_resource::{
+        RESOURCE_ARCHIVE_PIN_ARCHIVE, ResourceArchiveHorizonLimitsV1,
+        ResourceArchiveHorizonRefusalV1, ResourceArchiveHorizonStateV1,
+        ResourceArchiveMaintenanceDispositionV1, ResourceArchiveMaintenanceReceiptV1,
+        ResourceArchiveStepBudgetV1, ResourceTerminalRecordKeyV1 as Key,
+    };
+
+    /// The horizon limit `H` of every run here.
+    const MIN_AGE_MINUTES: i64 = 10;
+    /// The minutes between two advances; more than `H`.
+    const ADVANCE_EVERY_MINUTES: i64 = 20;
+    /// The most advances a run opens before it gives up.
+    const MAX_ADVANCES: usize = 12;
+    /// The most steps one advance takes before it gives up.
+    const MAX_STEPS: usize = 64;
+    /// The resource archive namespaces a sweep deletes from, the horizon's
+    /// filter pages included.
+    const RESOURCE_NAMESPACES: [&str; 6] = [
+        canwu_resource::RESOURCE_ARCHIVE_BLOB_NAMESPACE,
+        canwu_resource::RESOURCE_ARCHIVE_MEMBERSHIP_PAGE_NAMESPACE,
+        canwu_resource::RESOURCE_ARCHIVE_TEMPORAL_PAGE_NAMESPACE,
+        canwu_resource::RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE,
+        canwu_resource::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
+        canwu_resource::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
+    ];
+
+    fn horizon_limits() -> ResourceArchiveHorizonLimitsV1 {
+        ResourceArchiveHorizonLimitsV1 {
+            min_age: canwu_api::SimDuration::minutes(MIN_AGE_MINUTES),
+        }
+    }
+
+    fn resource_root(canwu: &Canwu) -> ResourceState {
+        canwu_resource::resource_state(canwu)
+            .expect("resource state query")
+            .expect("resource state")
+            .1
+    }
+
+    fn horizon(canwu: &Canwu) -> ResourceArchiveHorizonStateV1 {
+        canwu_resource::resource_archive_horizon(canwu)
+            .expect("resource archive horizon query")
+            .expect("the first commit under the limit starts the horizon")
+    }
+
+    fn pin_key(key: &Key) -> String {
+        canwu_resource::resource_archive_pin_key(key).expect("resource archive pin key")
+    }
+
+    /// Asserts that the production participant pins `key` for the live
+    /// object labelled `<kind>:<id>`.
+    fn assert_pinned_by(canwu: &Canwu, key: &Key, kind: &str, id: &str) {
+        let pins = canwu
+            .archive_pins(RESOURCE_ARCHIVE_PIN_ARCHIVE)
+            .expect("resource archive pins");
+        let label = format!("{kind}:{id}");
+        assert!(
+            pins.pins.get(&pin_key(key)).is_some_and(|holders| holders
+                .iter()
+                .any(|holder| holder.plugin == canwu_production::PLUGIN_NAME
+                    && holder.holder.ends_with(&label))),
+            "production pins {key:?} for {label}"
+        );
+    }
+
+    /// Asserts that `key` is hot in `root` or found in its archive.
+    fn assert_readable(root: &ResourceState, store: &TestProductionArchiveStore, key: &Key) {
+        let hot = root
+            .terminal_archive_candidates
+            .values()
+            .any(|candidate| candidate == key)
+            || matches!(key, Key::ExternalCompletionParticipant(acquisition)
+                if root.external_completion_participants.participant(acquisition).is_some());
+        let found = canwu_resource::archived_resource_terminal_record(root, store, key)
+            .expect("resource archive lookup")
+            .as_found()
+            .is_some();
+        assert!(hot || found, "{key:?} is hot or found in the archive");
+    }
+
+    /// Settles a boundary at each pending ingress due before `at`, oldest
+    /// first, then one at `at`: G-122's contract for a host that steps with
+    /// raw boundaries (no boundary may step past earlier canonical ingress,
+    /// such as a demand's expiry wake).
+    fn settle_at(canwu: &mut Canwu, at: SimTime, what: &str) {
+        let mut settled: Option<SimTime> = None;
+        while let Some(due) = canwu
+            .pending_ingress()
+            .map(|record| record.due_at)
+            .filter(|due| *due < at)
+            .min()
+        {
+            // Still due at a time already settled: the boundary at `at`
+            // reports it.
+            if settled.is_some_and(|last| due <= last) {
+                break;
+            }
+            canwu
+                .settle_boundary(BoundaryRequest::at(due))
+                .unwrap_or_else(|error| panic!("{what}: the boundary at an earlier wake: {error}"));
+            settled = Some(due);
+        }
+        canwu
+            .settle_boundary(BoundaryRequest::at(at))
+            .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+    }
+
+    /// Enqueues `prepared`, settles it at `at`, acknowledges its retention
+    /// and returns its receipt.
+    fn settle_commit(
+        canwu: &mut Canwu,
+        store: &TestProductionArchiveStore,
+        prepared: &canwu_resource::PreparedResourceArchiveBatchV1,
+        at: SimTime,
+    ) -> ResourceArchiveMaintenanceReceiptV1 {
+        let ingress = canwu_resource::enqueue_resource_archive(canwu, prepared, store)
+            .expect("enqueue the resource archive commit");
+        canwu
+            .settle_boundary(BoundaryRequest::at(at))
+            .expect("resource archive commit boundary");
+        let receipt = resource_root(canwu)
+            .archive_maintenance_receipts
+            .values()
+            .find(|receipt| receipt.retention_handle_id == ingress.retention_handle_id)
+            .cloned()
+            .expect("the commit's receipt");
+        canwu_resource::finalize_resource_archive_retention(canwu, store, &ingress)
+            .expect("acknowledge the commit's retention");
+        canwu
+            .settle_boundary(BoundaryRequest::at(at))
+            .expect("retention acknowledgement boundary");
+        receipt
+    }
+
+    /// One ordinary resource archive commit of every hot candidate at `at`;
+    /// it must apply.
+    fn ordinary_commit(
+        canwu: &mut Canwu,
+        store: &TestProductionArchiveStore,
+        at: SimTime,
+    ) -> ResourceArchiveMaintenanceReceiptV1 {
+        settle_at(canwu, at, "advance to the commit time");
+        let root = resource_root(canwu);
+        let limit = root
+            .terminal_archive_candidates
+            .len()
+            .min(root.limits.max_archive_candidates);
+        let prepared = root
+            .prepare_resource_archive(limit, store)
+            .expect("prepare an ordinary resource archive commit");
+        let receipt = settle_commit(canwu, store, &prepared, at);
+        assert_eq!(
+            receipt.disposition,
+            ResourceArchiveMaintenanceDispositionV1::Applied,
+            "the ordinary commit applies"
+        );
+        receipt
+    }
+
+    /// Prepares the next horizon step at `at` against `pins`.
+    fn prepare_step(
+        canwu: &Canwu,
+        store: &TestProductionArchiveStore,
+        at: SimTime,
+        open: bool,
+        pins: &canwu_api::ArchivePinSet,
+    ) -> Option<canwu_resource::PreparedResourceArchiveBatchV1> {
+        let root = resource_root(canwu);
+        root.prepare_resource_archive_horizon(
+            root.limits.max_archive_candidates,
+            ResourceArchiveStepBudgetV1::default(),
+            open,
+            store,
+            at,
+            None,
+            pins,
+        )
+        .expect("prepare a horizon step")
+    }
+
+    /// Opens one advance at `at` and steps it, with the run's own pins,
+    /// until nothing is due. Every step applies with no refusal. Returns
+    /// every key the advance carried.
+    fn advance(canwu: &mut Canwu, store: &TestProductionArchiveStore, at: SimTime) -> Vec<Key> {
+        settle_at(canwu, at, "advance to the horizon time");
+        let mut carried = Vec::new();
+        let mut open = true;
+        for step in 0..MAX_STEPS {
+            let pins = canwu
+                .archive_pins(RESOURCE_ARCHIVE_PIN_ARCHIVE)
+                .expect("resource archive pins");
+            let Some(prepared) = prepare_step(canwu, store, at, open, &pins) else {
+                return carried;
+            };
+            open = false;
+            carried.extend(prepared.carried.iter().cloned());
+            let receipt = settle_commit(canwu, store, &prepared, at);
+            assert_eq!(
+                (receipt.disposition, receipt.horizon_refusal),
+                (ResourceArchiveMaintenanceDispositionV1::Applied, None),
+                "horizon step {step} applies with no refusal"
+            );
+        }
+        panic!("a horizon advance did not finish in {MAX_STEPS} steps");
+    }
+
+    /// Deletes every resource archive object the run's reachability
+    /// manifest does not keep, as a host's sweep does; returns how many.
+    fn sweep(canwu: &Canwu, store: &TestProductionArchiveStore) -> usize {
+        let manifest = canwu
+            .archive_reachability_manifest(
+                &[],
+                &canwu_api::StatePageRetentionLedger::default(),
+                &(),
+                store,
+            )
+            .expect("archive reachability manifest");
+        let keep = canwu_api::archive_sweep_keep_set(&manifest, &[]).expect("sweep keep set");
+        let mut objects = store.objects.write().unwrap();
+        let before = objects.len();
+        objects.retain(|(namespace, id), _| {
+            !RESOURCE_NAMESPACES.contains(&namespace.as_str())
+                || keep.get(namespace).is_some_and(|ids| ids.contains(id))
+        });
+        before - objects.len()
+    }
+
+    /// Restores the run's snapshot from the swept store through the
+    /// production archive checks, runs the resource restore check against
+    /// the run's floor, and asserts the production root came back exactly.
+    fn assert_restores(
+        canwu: &Canwu,
+        store: &TestProductionArchiveStore,
+        plugins: &[&dyn canwu_api::SimulationPlugin],
+    ) -> Canwu {
+        let floor = canwu_resource::resource_archive_sweep_floor(canwu).expect("sweep floor");
+        let restored = from_production_snapshot_json_with_archives(
+            &canwu.snapshot_json().expect("snapshot"),
+            plugins,
+            Arc::new(store.clone()),
+            Arc::new(store.clone()),
+        )
+        .expect("the run restores from the swept store");
+        canwu_resource::check_resource_archive_restore(&restored, store, &floor)
+            .expect("the restore check passes");
+        assert_eq!(production_state(&restored), production_state(canwu));
+        restored
+    }
+
+    /// Opens advances every [`ADVANCE_EVERY_MINUTES`] after `from_minutes`,
+    /// sweeping and restoring after each, until the cut has moved at least
+    /// three times (three horizons) and every key of `carried` was carried
+    /// at least twice. Every key of `held` stays hot or found throughout.
+    /// Returns the minute of the last advance.
+    fn advance_until_carried_twice(
+        canwu: &mut Canwu,
+        store: &TestProductionArchiveStore,
+        plugins: &[&dyn canwu_api::SimulationPlugin],
+        held: &BTreeSet<Key>,
+        carried: &BTreeSet<Key>,
+        from_minutes: i64,
+    ) -> i64 {
+        let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut cut_moves = 0_usize;
+        let mut minutes = from_minutes;
+        for _ in 0..MAX_ADVANCES {
+            minutes += ADVANCE_EVERY_MINUTES;
+            let cut_before = horizon(canwu).cut_revision();
+            for key in advance(canwu, store, SimTime::from_minutes(minutes)) {
+                *counts.entry(key).or_default() += 1;
+            }
+            if horizon(canwu).cut_revision() > cut_before {
+                cut_moves += 1;
+            }
+            sweep(canwu, store);
+            let root = resource_root(canwu);
+            for key in held {
+                assert_readable(&root, store, key);
+            }
+            assert_restores(canwu, store, plugins);
+            if cut_moves >= 3
+                && carried
+                    .iter()
+                    .all(|key| counts.get(key).copied().unwrap_or(0) >= 2)
+            {
+                return minutes;
+            }
+        }
+        panic!(
+            "after {MAX_ADVANCES} advances the cut moved {cut_moves} times and the carried counts \
+             are {counts:?}"
+        );
+    }
+
+    /// The `e-prd-leg` project under the horizon limit: its input's
+    /// consumption and outcome are in a hand-built archive commit (revision
+    /// 1, written before the limit, so its entries read as `F − 1`), and its
+    /// consumed leg is hot and an archive candidate. The run reads the store
+    /// through its archive provider.
+    fn held_leg_project(
+        label: &str,
+    ) -> (
+        Canwu,
+        TestProductionArchiveStore,
+        FacilityProjectId,
+        ResourceInputBinding,
+    ) {
+        held_leg_project_in(label, false)
+    }
+
+    /// [`held_leg_project`] with the plugins registered production first, or,
+    /// when `reversed`, production last.
+    fn held_leg_project_in(
+        label: &str,
+        reversed: bool,
+    ) -> (
+        Canwu,
+        TestProductionArchiveStore,
+        FacilityProjectId,
+        ResourceInputBinding,
+    ) {
+        let (mut production, holder, site_id, facility_id) = base_state();
+        production
+            .facilities
+            .get_mut(&facility_id)
+            .expect("facility")
+            .lifecycle = FacilityLifecycle::Planned;
+        let process_id =
+            ProcessRevisionId::new("production:household-process:v1").expect("process");
+        production
+            .processes
+            .get_mut(&process_id)
+            .expect("process")
+            .requirements
+            .clear();
+        let mut project = facility_project(
+            &mut production,
+            &holder,
+            &site_id,
+            &facility_id,
+            &process_id,
+            label,
+            FacilityProjectKind::Construction,
+            SimTime::EPOCH,
+        );
+        project.evidence.clear();
+        let (technology, technology_records) = restorable_project_technology(&holder);
+        project.technology = technology;
+
+        let mut resource = resource_state_for_project(&production, &project);
+        resource.limits.archive_horizon = Some(horizon_limits());
+        let leg_id = project.inputs[0].allocation_leg.id.clone();
+        let mut leg = resource
+            .allocation_legs
+            .get(&leg_id)
+            .cloned()
+            .expect("consumed input leg");
+        seal_allocation_leg(&mut leg);
+        resource.allocation_legs.insert(leg_id.clone(), leg.clone());
+        project.inputs[0].allocation_leg = ResourceAllocationLegVersionV1::from(&leg);
+        canonicalize_archived_resource_input(&mut project.inputs[0]);
+        let sequence = resource.next_admitted_sequence;
+        resource.next_admitted_sequence = sequence + 1;
+        resource
+            .terminal_archive_candidates
+            .insert(sequence, Key::AllocationLeg(leg_id));
+        resource
+            .refresh_hot_terminal_ledger()
+            .expect("hot terminal ledger with the consumed leg");
+        let store = TestProductionArchiveStore::default();
+        archive_resource_input(&mut resource, &store, &project.inputs[0]);
+        resource
+            .validate()
+            .expect("resource root under the horizon limit");
+
+        let project_id = project.id.clone();
+        let input = project.inputs[0].clone();
+        for (step, operation) in [
+            (
+                "create",
+                ProductionOperation::CreateFacilityProject {
+                    project: project.clone(),
+                },
+            ),
+            (
+                "authorize",
+                ProductionOperation::AuthorizeFacilityProject {
+                    project: project_id.clone(),
+                },
+            ),
+        ] {
+            production
+                .apply_operation(
+                    &command(
+                        &production,
+                        &holder,
+                        &format!("production:{label}:{step}"),
+                        operation,
+                    ),
+                    SimTime::EPOCH,
+                )
+                .expect("held leg project fixture");
+        }
+        let mut scenario = scenario_with_production(production);
+        scenario
+            .domain_records
+            .extend(resource.into_records().expect("resource root"));
+        scenario.domain_records.extend(technology_records);
+        let production_plugin = ProductionPlugin;
+        let resource_plugin = ResourcePlugin::default();
+        let technology_plugin = canwu_technology::TechnologyPlugin;
+        let plugins: [&dyn canwu_api::SimulationPlugin; 3] = if reversed {
+            [&technology_plugin, &resource_plugin, &production_plugin]
+        } else {
+            [&production_plugin, &resource_plugin, &technology_plugin]
+        };
+        let mut canwu =
+            Canwu::new_with_plugins(240, scenario, &plugins).expect("held leg project runtime");
+        canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+        (canwu, store, project_id, input)
+    }
+
+    /// The input keys a project holds: consumption, consume outcome, leg.
+    fn input_keys(input: &ResourceInputBinding) -> [Key; 3] {
+        [
+            Key::Consumption(input.consumption.id.clone()),
+            Key::Outcome(input.consumption_outcome.operation_key.clone()),
+            Key::AllocationLeg(input.allocation_leg.id.clone()),
+        ]
+    }
+
+    /// Test 14. A long facility project keeps its witness, its inputs (the
+    /// leg included) and its participant acknowledgement readable across
+    /// three horizons, each followed by a sweep and a restore; every held
+    /// input key that leaves the window is carried, twice.
+    ///
+    /// The witness names the archive head of revision 3; once the cut has
+    /// passed it, its directory may be swept, and the restore accepts it by
+    /// its record count (N3). The participant's record stays hot while the
+    /// project runs, so it is pinned but never carried.
+    ///
+    /// It fails if the production participant does not pin a project's
+    /// inputs (a step refuses or the swept restore cannot read an input), or
+    /// if the restore walks the chain past the cut or refuses a witness
+    /// behind it.
+    #[test]
+    fn a_long_facility_project_restores_across_sweeps() {
+        let (mut canwu, store, project_id, input) = held_leg_project("g140-long-project");
+        let production_plugin = ProductionPlugin;
+        let resource_plugin = ResourcePlugin::default();
+        let technology_plugin = canwu_technology::TechnologyPlugin;
+        let plugins: [&dyn canwu_api::SimulationPlugin; 3] =
+            [&production_plugin, &resource_plugin, &technology_plugin];
+
+        // Revision 2 takes the leg and starts the horizon (F = 2); revision
+        // 3 takes revision 2's receipt, so a line can be drawn at 3.
+        ordinary_commit(&mut canwu, &store, SimTime::from_minutes(1));
+        assert_eq!(horizon(&canwu).first_limited_revision, 2);
+        ordinary_commit(&mut canwu, &store, SimTime::from_minutes(2));
+
+        let participant = Key::ExternalCompletionParticipant(
+            production_state(&canwu).facility_projects[&project_id]
+                .completion_certificate
+                .acquisition
+                .clone(),
+        );
+        enqueue_production_resource_continuation(&mut canwu, &project_id, &store)
+            .expect("the continuation witness ingress");
+        settle_at(
+            &mut canwu,
+            SimTime::from_minutes(3),
+            "continuation witness boundary",
+        );
+        let witness = production_state(&canwu).resource_continuation_witnesses[&project_id].clone();
+
+        let inputs: BTreeSet<Key> = input_keys(&input).into_iter().collect();
+        let mut held = inputs.clone();
+        held.insert(participant);
+        for key in &held {
+            assert_pinned_by(&canwu, key, "project", project_id.as_str());
+        }
+        advance_until_carried_twice(&mut canwu, &store, &plugins, &held, &inputs, 3);
+
+        let cut = horizon(&canwu).cut.expect("a cut in force");
+        assert!(
+            witness.resource_archive_record_count <= cut.behind_record_count,
+            "the witness names a head behind the cut"
+        );
+        let restored = assert_restores(&canwu, &store, &plugins);
+        assert_eq!(
+            production_state(&restored).resource_continuation_witnesses[&project_id],
+            witness,
+            "the witness behind the cut is kept and accepted by its count"
+        );
+        validate_production_resource_continuation(&resource_root(&restored), &store, &input)
+            .expect("the restored project reads its carried inputs");
+    }
+
+    /// Test 18 (S9), on top of `e-prd-leg`. A project's input leg is
+    /// archived by an ordinary commit, carried across a cut, swept behind
+    /// (its first commit's directory is deleted), and the project restores
+    /// from the carried copy. A forged pin set that leaves the leg out makes
+    /// the closing step a `RejectedStale` commit with `PinNotCarried`
+    /// naming the leg's pin key and the production holder.
+    ///
+    /// It assumes the advance that moves the cut past the leg opens and
+    /// closes in one step, which it does at the default step budget for
+    /// this handful of records.
+    ///
+    /// It fails if the boundary does not check the closing step's carry
+    /// against the pins, if the production participant does not pin the
+    /// leg, or if the restore cannot read the leg once its first commit is
+    /// swept.
+    #[test]
+    fn a_held_input_leg_carried_across_a_cut_restores() {
+        let (mut canwu, store, project_id, input) = held_leg_project("g140-held-leg");
+        let production_plugin = ProductionPlugin;
+        let resource_plugin = ResourcePlugin::default();
+        let technology_plugin = canwu_technology::TechnologyPlugin;
+        let plugins: [&dyn canwu_api::SimulationPlugin; 3] =
+            [&production_plugin, &resource_plugin, &technology_plugin];
+        let leg_key = Key::AllocationLeg(input.allocation_leg.id.clone());
+        let leg_pin = pin_key(&leg_key);
+
+        let first = ordinary_commit(&mut canwu, &store, SimTime::from_minutes(1));
+        assert!(
+            !resource_root(&canwu)
+                .allocation_legs
+                .contains_key(&input.allocation_leg.id),
+            "the ordinary commit took the consumed leg out of the hot root"
+        );
+        ordinary_commit(&mut canwu, &store, SimTime::from_minutes(2));
+        assert_pinned_by(&canwu, &leg_key, "project", project_id.as_str());
+
+        // The first advance draws a line and cuts nothing.
+        let at = SimTime::from_minutes(20);
+        assert!(advance(&mut canwu, &store, at).is_empty());
+        assert_eq!(horizon(&canwu).cut_revision(), 1);
+
+        // The second cuts at the first line, past the leg's commit. With
+        // the leg's pin taken out, the step leaves it behind and the
+        // boundary refuses the closing commit.
+        let at = SimTime::from_minutes(40);
+        canwu
+            .settle_boundary(BoundaryRequest::at(at))
+            .expect("advance to the second horizon");
+        let mut forged = canwu
+            .archive_pins(RESOURCE_ARCHIVE_PIN_ARCHIVE)
+            .expect("resource archive pins");
+        assert!(forged.pins.remove(&leg_pin).is_some(), "the leg is pinned");
+        let prepared =
+            prepare_step(&canwu, &store, at, true, &forged).expect("the second advance opens");
+        assert!(!prepared.carried.contains(&leg_key));
+        let refused = settle_commit(&mut canwu, &store, &prepared, at);
+        assert_eq!(
+            refused.disposition,
+            ResourceArchiveMaintenanceDispositionV1::RejectedStale
+        );
+        match refused.horizon_refusal {
+            Some(ResourceArchiveHorizonRefusalV1::PinNotCarried { key, holder }) => {
+                assert_eq!(key, leg_pin);
+                assert_eq!(holder.plugin, canwu_production::PLUGIN_NAME);
+                assert!(
+                    holder
+                        .holder
+                        .ends_with(&format!("project:{}", project_id.as_str()))
+                );
+            }
+            other => panic!("the forged closing step is refused for the leg: {other:?}"),
+        }
+        assert_eq!(
+            horizon(&canwu).cut_revision(),
+            1,
+            "the refusal moved nothing"
+        );
+
+        // The same advance with the run's own pins carries the leg.
+        let carried = advance(&mut canwu, &store, at);
+        assert!(carried.contains(&leg_key), "the leg is carried");
+        assert!(
+            horizon(&canwu).cut_revision() > 2,
+            "the cut passed the leg's commit"
+        );
+
+        sweep(&canwu, &store);
+        assert!(
+            !store.objects.read().unwrap().contains_key(&(
+                canwu_resource::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE.to_owned(),
+                first.directory_root.clone(),
+            )),
+            "the leg's first commit is swept"
+        );
+        let restored = assert_restores(&canwu, &store, &plugins);
+        validate_production_resource_continuation(&resource_root(&restored), &store, &input)
+            .expect("the restored project reads its carried leg");
+        assert!(
+            production_state(&restored)
+                .facility_projects
+                .contains_key(&project_id)
+        );
+    }
+
+    /// Test 19 (B1). A settled execution the production root keeps holds its
+    /// output outcomes and its resource participant. Under the horizon
+    /// limit an ordinary commit archives them, and across three horizons
+    /// each is carried, twice, with a sweep and a restore after every
+    /// advance.
+    ///
+    /// It fails if the production participant does not pin an execution's
+    /// output outcomes or its participant: the closing step that leaves one
+    /// behind is refused, or the swept restore cannot read it.
+    ///
+    /// Every binding of the execution has a real body (the restorable
+    /// fixture), so each restore reads the whole execution: its evidence
+    /// and technology records, its inputs (consumption and outcome in the
+    /// fixture's pre-limit commit, the leg in the first limited one), its
+    /// outputs and its participant.
+    #[test]
+    fn a_settled_execution_kept_in_the_root_restores_across_three_horizons() {
+        let RestorableCompletionFixture {
+            live:
+                LiveCompletionFixture {
+                    production,
+                    mut resource,
+                    holder,
+                    execution,
+                    acquisition,
+                    ..
+                },
+            store,
+            records,
+        } = restorable_live_completion_fixture();
+        resource.limits.archive_horizon = Some(horizon_limits());
+        let mut scenario = scenario_with_production(production);
+        scenario
+            .domain_records
+            .extend(resource.into_records().expect("resource output root"));
+        scenario.domain_records.extend(records);
+        let production_plugin = ProductionPlugin;
+        let resource_plugin = ResourcePlugin::default();
+        let technology_plugin = canwu_technology::TechnologyPlugin;
+        let plugins: [&dyn canwu_api::SimulationPlugin; 3] =
+            [&production_plugin, &resource_plugin, &technology_plugin];
+        let mut canwu =
+            Canwu::new_with_plugins(241, scenario, &plugins).expect("live-completion runtime");
+        canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+        let later = SimTime::from_minutes(30);
+        complete_live_execution(&mut canwu, &holder, &execution, later);
+        for boundary in 0..12 {
+            canwu
+                .settle_boundary(BoundaryRequest::at(later))
+                .unwrap_or_else(|error| panic!("live completion boundary {boundary}: {error}"));
+            if production_state(&canwu).completion_acquisitions[&acquisition].state
+                == canwu_resource::CompletionLeaseAcquisitionStateV1::Released
+            {
+                break;
+            }
+        }
+        let settled = production_state(&canwu).executions[&execution].clone();
+        assert_eq!(settled.lifecycle, WorkOrderLifecycle::Settled);
+
+        // The first commit under the limit takes the outputs, the completed
+        // participant and the consumed leg (F = 2: revision 1 is the
+        // fixture's pre-limit commit of the input's consumption and outcome).
+        ordinary_commit(&mut canwu, &store, SimTime::from_minutes(31));
+        assert_eq!(horizon(&canwu).first_limited_revision, 2);
+        // Revision 1 has no maintenance receipt, so no line can be drawn at
+        // revision 2 (the line's previous commit must have one). Revision 3
+        // takes revision 2's receipt, so a line can be drawn at 3, as in
+        // `a_long_facility_project_restores_across_sweeps`.
+        ordinary_commit(&mut canwu, &store, SimTime::from_minutes(32));
+        let mut carried: BTreeSet<Key> = settled
+            .output_requests
+            .iter()
+            .map(|request| Key::Outcome(request.operation_key.clone()))
+            .collect();
+        assert!(!carried.is_empty(), "the execution has output outcomes");
+        carried.insert(Key::ExternalCompletionParticipant(acquisition.clone()));
+        for key in &carried {
+            assert_pinned_by(&canwu, key, "execution", execution.as_str());
+        }
+        advance_until_carried_twice(&mut canwu, &store, &plugins, &carried, &carried, 32);
+        assert!(
+            production_state(&canwu).executions.contains_key(&execution),
+            "the settled execution stays in the production root"
+        );
+        let root = resource_root(&canwu);
+        for key in &carried {
+            assert!(
+                canwu_resource::archived_resource_terminal_record(&root, &store, key)
+                    .expect("resource archive lookup")
+                    .as_found()
+                    .is_some(),
+                "{key:?} is found in the window"
+            );
+        }
+    }
+
+    /// B6 and S17 with the real plugins (r1b R13). The production plugin,
+    /// a pin participant of the resource archive, activates without the
+    /// resource plugin that owns it, settles a boundary, and restores from a
+    /// snapshot and from a continuation checkpoint; each run lists
+    /// `(canwu-production, <resource archive>)` as its one unowned target,
+    /// and asking it for the archive's pins fails with `InvalidInput` naming
+    /// the archive. A kernel that refuses a participant without its owner,
+    /// or one that hands back an empty pin set, fails here.
+    #[test]
+    fn the_production_participant_runs_without_the_resource_owner() {
+        let (production, ..) = base_state();
+        let production_plugin = ProductionPlugin;
+        let plugins: [&dyn canwu_api::SimulationPlugin; 1] = [&production_plugin];
+        let mut canwu =
+            Canwu::new_with_plugins(242, scenario_with_production(production), &plugins)
+                .expect("production activates without the archive's owner");
+        canwu
+            .settle_boundary(BoundaryRequest::at(SimTime::from_minutes(1)))
+            .expect("a boundary settles without the owner");
+        let unowned = BTreeSet::from([(
+            canwu_production::PLUGIN_NAME.to_owned(),
+            RESOURCE_ARCHIVE_PIN_ARCHIVE.to_owned(),
+        )]);
+        assert_eq!(canwu.unowned_archive_pin_targets(), unowned);
+        let error = canwu
+            .archive_pins(RESOURCE_ARCHIVE_PIN_ARCHIVE)
+            .expect_err("no owner, no pins");
+        assert_eq!(error.code, canwu_api::ErrorCode::InvalidInput);
+        assert!(
+            error.message.contains(RESOURCE_ARCHIVE_PIN_ARCHIVE),
+            "{error:?}"
+        );
+
+        let restored = Canwu::from_snapshot_json_with_plugins(
+            &canwu.snapshot_json().expect("snapshot"),
+            &plugins,
+        )
+        .expect("the run restores from a snapshot without the owner");
+        assert_eq!(restored.unowned_archive_pin_targets(), unowned);
+        assert_eq!(production_state(&restored), production_state(&canwu));
+        let (checkpoint, hash) = canwu
+            .continuation_checkpoint()
+            .expect("continuation checkpoint");
+        let continued = canwu_api::CompactedCanwu::from_continuation_checkpoint_verified(
+            checkpoint, &hash, &plugins,
+        )
+        .expect("the run continues from a checkpoint without the owner");
+        assert_eq!(continued.unowned_archive_pin_targets(), unowned);
+        assert_eq!(
+            continued
+                .archive_pins(RESOURCE_ARCHIVE_PIN_ARCHIVE)
+                .expect_err("no owner, no pins")
+                .code,
+            canwu_api::ErrorCode::InvalidInput
+        );
+    }
+
+    /// S17 with the real plugins (r1b R13). With production and resource
+    /// registered in either order, nothing is unowned, the production
+    /// participant pins a project's input leg, and the boundary collects that
+    /// pin at a close: a closing step prepared with the leg's pin removed is
+    /// a `RejectedStale` commit with `PinNotCarried` naming production as the
+    /// holder, and the same advance with the run's pins carries the leg. A
+    /// kernel whose collection depends on the registration order leaves the
+    /// leg behind in one of the orders, so it fails.
+    #[test]
+    fn production_pins_are_collected_at_a_close_in_either_registration_order() {
+        for reversed in [false, true] {
+            let (mut canwu, store, project_id, input) = held_leg_project_in("g140-order", reversed);
+            assert!(
+                canwu.unowned_archive_pin_targets().is_empty(),
+                "reversed {reversed}: every pin target is owned"
+            );
+            let leg_key = Key::AllocationLeg(input.allocation_leg.id.clone());
+            let leg_pin = pin_key(&leg_key);
+            ordinary_commit(&mut canwu, &store, SimTime::from_minutes(1));
+            ordinary_commit(&mut canwu, &store, SimTime::from_minutes(2));
+            assert_pinned_by(&canwu, &leg_key, "project", project_id.as_str());
+            assert!(advance(&mut canwu, &store, SimTime::from_minutes(20)).is_empty());
+
+            let at = SimTime::from_minutes(40);
+            canwu
+                .settle_boundary(BoundaryRequest::at(at))
+                .expect("advance to the second horizon");
+            let mut forged = canwu
+                .archive_pins(RESOURCE_ARCHIVE_PIN_ARCHIVE)
+                .expect("resource archive pins");
+            assert!(forged.pins.remove(&leg_pin).is_some(), "the leg is pinned");
+            let prepared =
+                prepare_step(&canwu, &store, at, true, &forged).expect("the advance opens");
+            let refused = settle_commit(&mut canwu, &store, &prepared, at);
+            assert_eq!(
+                refused.disposition,
+                ResourceArchiveMaintenanceDispositionV1::RejectedStale,
+                "reversed {reversed}"
+            );
+            match refused.horizon_refusal {
+                Some(ResourceArchiveHorizonRefusalV1::PinNotCarried { key, holder }) => {
+                    assert_eq!(key, leg_pin);
+                    assert_eq!(holder.plugin, canwu_production::PLUGIN_NAME);
+                }
+                other => panic!("reversed {reversed}: the close is refused for the leg: {other:?}"),
+            }
+            let carried = advance(&mut canwu, &store, at);
+            assert!(carried.contains(&leg_key), "reversed {reversed}");
+        }
+    }
 }

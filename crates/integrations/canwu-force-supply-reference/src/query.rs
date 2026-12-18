@@ -4,7 +4,7 @@ use crate::{
     invalid,
 };
 use canwu_api::{
-    Canwu, CanwuError, DomainRecordVersionRef, KnowledgeHolderRef, SimDuration, SimTime,
+    Canwu, CanwuError, DomainRecordVersionRef, ErrorCode, KnowledgeHolderRef, SimDuration, SimTime,
     canonical_hash,
 };
 use serde::{Deserialize, Serialize};
@@ -323,13 +323,33 @@ fn check_resource_outcome(
             return Err(invalid(unavailable));
         }
         None if outcomes == ResourceOutcomes::Hot => return Ok(()),
-        None => canwu_resource::archived_resource_operation_outcome(
+        // Under the resource archive horizon (G-140, site 10): force-supply
+        // pins every outcome its intents and receipts cite, so a cited
+        // outcome behind the cut, or a chain object missing under the limit,
+        // means the store was swept past this save: `ArchiveBehindHorizon`.
+        None => match canwu_resource::archived_resource_operation_outcome(
             resource,
             &HostResourceArchive(canwu),
             &expected.operation_key,
         )
-        .map_err(|error| invalid(format!("resource archive lookup failed: {error}")))?
-        .ok_or_else(|| invalid(unavailable))?,
+        .map_err(|error| match error {
+            canwu_resource::ResourceError::ArchiveBehindHorizon(message) => CanwuError::new(
+                ErrorCode::ArchiveBehindHorizon,
+                format!("resource archive lookup failed: {message}"),
+            ),
+            error => invalid(format!("resource archive lookup failed: {error}")),
+        })? {
+            canwu_api::ArchivedRecordV1::Found(outcome) => outcome,
+            canwu_api::ArchivedRecordV1::BehindHorizon(_) => {
+                return Err(CanwuError::new(
+                    ErrorCode::ArchiveBehindHorizon,
+                    format!(
+                        "{unavailable}: the cited resource outcome is behind the resource archive horizon"
+                    ),
+                ));
+            }
+            canwu_api::ArchivedRecordV1::Absent => return Err(invalid(unavailable)),
+        },
     };
     if canwu_resource::ResourceOperationOutcomeVersionV1::from(&exact) != *expected {
         return Err(invalid(differs));

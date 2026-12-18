@@ -34,7 +34,12 @@
 //! The shadow has its own archive provider: it answers from what the run
 //! loaded in the same call, and from the run's provider only for an object
 //! the run did not load, so a test that counts provider loads sees the
-//! shadow only when the two read differently. An exact replay of the run
+//! shadow only when the two read differently. Attaching that provider gives
+//! the shadow its own archive attachment, and so its own cold object cache
+//! at the default cap (`Canwu::set_archive_object_cache_bytes` sets only the
+//! run's): an object the run serves from its warm cache, such as a resource
+//! filter page, the shadow misses and loads through the host's provider, so
+//! provider counts under the feature include those loads. An exact replay of the run
 //! answers from everything the run has loaded, and from the run's provider
 //! only for an object the run never loaded. A test that deliberately
 //! declares evidence the shadow cannot hold yet leaves the shadow unable to

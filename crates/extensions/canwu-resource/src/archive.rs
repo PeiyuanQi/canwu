@@ -173,6 +173,15 @@ pub struct ResourceArchiveIndexDirectoryV1 {
     /// here, so its cost does not depend on how many commits came before.
     pub lookup_root: String,
     pub semantic_digest: String,
+    /// The archive horizon in force after this commit (G-140): present on
+    /// every directory from the first horizon on. A walk that starts here
+    /// stops at its cut. Omitted while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<crate::ResourceArchiveDirectoryHorizonV1>,
+    /// The archived records a horizon step carried forward into blobs of
+    /// their own (G-140). Omitted while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<crate::ResourceArchiveCarriedV1>,
 }
 
 /// Where one archived terminal record lives: the entry a cold lookup ends at.
@@ -187,6 +196,13 @@ pub struct ResourceArchiveLookupEntryV1 {
     /// Position of the record in that blob.
     #[serde(rename = "o")]
     pub ordinal: u16,
+    /// The revision of the commit whose blob holds the record (G-140):
+    /// written by every resource archive commit applied under an archive
+    /// horizon, and `None` otherwise. Production's and fiscal's indexes
+    /// leave it `None`. Omitted while `None`, so an index without a horizon
+    /// encodes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<u64>,
 }
 
 /// One content-addressed page of the cumulative lookup index: a 16-way trie
@@ -334,6 +350,30 @@ pub struct ResourceArchiveMaintenanceReceiptV1 {
     pub disposition: ResourceArchiveMaintenanceDispositionV1,
     pub archived_records: u32,
     pub semantic_digest: String,
+    /// The archive head revision after the commit: on every commit applied
+    /// under an archive horizon (G-140). Omitted while absent, as are the
+    /// fields below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// The instant of the boundary that applied the commit, under an
+    /// archive horizon: the commit's date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<canwu_api::SimTime>,
+    /// The records the selections of every commit up to and including this
+    /// one archived, under an archive horizon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_record_count: Option<u64>,
+    /// The chunk number of an applied horizon step in its advance, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_chunk: Option<u32>,
+    /// On the closing step of an advance: the pins whose keys were in no
+    /// window entry and not hot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dangling_pins: Option<u64>,
+    /// Why a horizon step that met its own root was refused. A refused step
+    /// is a stale commit that carries only this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_refusal: Option<crate::ResourceArchiveHorizonRefusalV1>,
 }
 
 /// One blob of a prepared archive batch with its membership and temporal
@@ -379,9 +419,44 @@ pub struct PreparedResourceArchiveBatchV1 {
     /// application that needs any of those keeps the pages.
     /// [`live_resource_archive_lookup_pages`] recomputes what a live run
     /// reads when a list was lost.
+    ///
+    /// Pages are content-addressed, so a later commit can write a listed
+    /// page again: under the archive horizon a prune that folds a page into
+    /// its parent lists the untouched siblings it folded, and a later split
+    /// writes them again with the same ids. A host application that holds
+    /// drops across commits deletes a listed page only if no applied commit
+    /// since this one wrote it ([`Self::lookup_pages`], and
+    /// [`Self::filter_pages`] for [`Self::superseded_filter_pages`]).
     pub superseded_lookup_pages: BTreeSet<String>,
     pub directory: ResourceArchiveIndexDirectoryV1,
     pub retention: ResourceArchiveRetentionHandleV1,
+    /// The commit revision every lookup entry the batch writes carries
+    /// ([`ResourceArchiveLookupEntryV1::r`]): the next head revision under
+    /// an archive horizon, otherwise `None`. Omitted while `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_revision: Option<u64>,
+    /// The archived records a horizon step carries, in source order
+    /// (G-140). Empty on an ordinary commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried: Vec<ResourceTerminalRecordKeyV1>,
+    /// The blobs that hold the carried copies, in order, at most
+    /// [`MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES`] records each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried_blobs: Vec<ResourceArchiveBlobV1>,
+    /// New pages of the horizon filter the step's build writes, by id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filter_pages: BTreeMap<String, crate::ResourceArchiveFilterPageV1>,
+    /// Staged filter pages an earlier step of the same advance wrote that
+    /// this step's build replaced (G-140). The same retention rule as
+    /// [`Self::superseded_lookup_pages`] applies. Pages of the filter in
+    /// force that a build replaces are listed nowhere: they stay marked
+    /// until the advance closes, and the next sweep removes them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub superseded_filter_pages: BTreeSet<String>,
+    /// The horizon step's extension (G-140), or `None` for an ordinary
+    /// commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<crate::ResourceArchiveHorizonCommitV1>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -391,6 +466,13 @@ pub struct VerifiedResourceArchiveCommitV1 {
     pub directory_root: String,
     pub retention: ResourceArchiveRetentionHandleV1,
     pub archived_records: u32,
+    /// The archived records a horizon step carries (G-140). Omitted while
+    /// empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carried: Vec<ResourceTerminalRecordKeyV1>,
+    /// The horizon step's extension (G-140). Omitted while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<crate::ResourceArchiveHorizonCommitV1>,
 }
 
 impl VerifiedResourceArchiveCommitV1 {
@@ -406,6 +488,9 @@ impl VerifiedResourceArchiveCommitV1 {
         if self.selected.is_empty()
             || self.selected.len() > MAX_RESOURCE_ARCHIVE_COMMIT_RECORDS
             || self.selected.iter().any(|key| !unique.insert(key))
+            || self.carried.len() > crate::MAX_RESOURCE_ARCHIVE_CARRY_RECORDS
+            || self.carried.iter().any(|key| !unique.insert(key))
+            || (!self.carried.is_empty() && self.horizon.is_none())
             || self.archived_records != selected_count
             || self.expected_source_root.len() != 64
             || self.directory_root.len() != 64
@@ -560,8 +645,24 @@ impl PreparedResourceArchiveBatchV1 {
                 temporal_page,
             )?;
         }
+        for blob in &self.carried_blobs {
+            store_encoded(
+                store,
+                RESOURCE_ARCHIVE_BLOB_NAMESPACE,
+                &blob.content_id,
+                blob,
+            )?;
+        }
         for (id, page) in &self.lookup_pages {
             store_encoded(store, RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE, id, page)?;
+        }
+        for (id, page) in &self.filter_pages {
+            store_encoded(
+                store,
+                crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
+                id,
+                page,
+            )?;
         }
         store_encoded(
             store,
@@ -590,11 +691,15 @@ impl PreparedResourceArchiveBatchV1 {
                     key_digest: resource_archive_lookup_key_digest(&key)?,
                     blob_id,
                     ordinal,
+                    r: self.lookup_revision,
                 })
             })
             .collect::<Result<Vec<_>, ResourceError>>()?;
         expected.sort();
         verify_resource_archive_lookup_entries(store, &loaded.lookup_root, "", &expected)?;
+        for (id, page) in &self.filter_pages {
+            crate::filter::load_filter_page(store, id, page.prefix())?;
+        }
         let mut retention = self.retention.clone();
         retention.phase = ResourceArchiveRetentionPhaseV1::Verified;
         retention.semantic_digest.clear();
@@ -608,6 +713,8 @@ impl PreparedResourceArchiveBatchV1 {
             retention,
             archived_records: u32::try_from(self.selected.len())
                 .map_err(|_| ResourceError::Overflow)?,
+            carried: self.carried.clone(),
+            horizon: self.horizon.clone(),
         })
     }
 
@@ -635,10 +742,32 @@ impl PreparedResourceArchiveBatchV1 {
             membership_page_ids.push(membership_page.id.clone());
             temporal_page_ids.push(temporal_page.id.clone());
         }
+        let mut carried_keys = Vec::with_capacity(self.carried.len());
+        let mut carried_blob_ids = Vec::with_capacity(self.carried_blobs.len());
+        for blob in &self.carried_blobs {
+            for record in &blob.records {
+                validate_resource_terminal_archive_record(record)?;
+                carried_keys.push(record.key.clone());
+            }
+            validate_archived_consumption_links(&blob.records)?;
+            pages_bind_their_blobs &= !blob.records.is_empty()
+                && blob.records.len() <= MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES
+                && blob.expected_source_root == self.expected_source_root;
+            carried_blob_ids.push(blob.content_id.clone());
+        }
+        let expected_carried =
+            (!carried_blob_ids.is_empty()).then(|| crate::ResourceArchiveCarriedV1 {
+                record_count: carried_keys.len() as u64,
+                blobs: carried_blob_ids.clone(),
+            });
         let expected_object_ids = BTreeMap::from([
             (
                 RESOURCE_ARCHIVE_BLOB_NAMESPACE.to_owned(),
-                blob_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                blob_ids
+                    .iter()
+                    .chain(&carried_blob_ids)
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
             ),
             (
                 RESOURCE_ARCHIVE_MEMBERSHIP_PAGE_NAMESPACE.to_owned(),
@@ -662,6 +791,10 @@ impl PreparedResourceArchiveBatchV1 {
             || self.directory.membership_pages != membership_page_ids
             || self.directory.temporal_pages != temporal_page_ids
             || self.directory.blob_ids != blob_ids
+            || self.carried != carried_keys
+            || carried_blob_ids.len() > MAX_RESOURCE_ARCHIVE_COMMIT_PAGES
+            || self.directory.carried != expected_carried
+            || (!self.carried.is_empty() && self.horizon.is_none())
             || !self.lookup_pages.contains_key(&self.directory.lookup_root)
             || self.retention.phase != ResourceArchiveRetentionPhaseV1::Prepared
             || self.retention.expected_source_root != self.expected_source_root
@@ -676,6 +809,22 @@ impl PreparedResourceArchiveBatchV1 {
             if &page.id()? != id {
                 return Err(ResourceError::InvalidDefinition(
                     "prepared resource archive lookup page is forged".to_owned(),
+                ));
+            }
+        }
+        for (id, page) in &self.filter_pages {
+            if &page.id()? != id {
+                return Err(ResourceError::InvalidDefinition(
+                    "prepared resource archive filter page is forged".to_owned(),
+                ));
+            }
+        }
+        for blob in &self.carried_blobs {
+            let mut detached = blob.clone();
+            detached.content_id.clear();
+            if blob.content_id != canonical_digest("canwu.resource.archive-blob.v1", &detached)? {
+                return Err(ResourceError::InvalidDefinition(
+                    "prepared resource archive carried blob is forged".to_owned(),
                 ));
             }
         }
@@ -758,10 +907,44 @@ impl ResourceState {
                 "resource archive has no eligible terminal candidates".to_owned(),
             ));
         }
+        let extras = BatchExtras {
+            directory_horizon: self
+                .archive_horizon
+                .as_ref()
+                .filter(|horizon| horizon.line.is_some())
+                .map(crate::horizon_step::directory_horizon_of),
+            ..BatchExtras::default()
+        };
+        self.build_archive_batch(selected_entries, store, extras)
+    }
+
+    /// Builds one archive commit from `selected_entries` (terminal sequence
+    /// and key, in sequence order) and a horizon step's `extras`.
+    pub(crate) fn build_archive_batch(
+        &self,
+        selected_entries: Vec<(u64, ResourceTerminalRecordKeyV1)>,
+        store: &dyn ResourceArchiveStore,
+        extras: BatchExtras,
+    ) -> Result<PreparedResourceArchiveBatchV1, ResourceError> {
+        if selected_entries.is_empty() {
+            return Err(ResourceError::NotFound(
+                "resource archive has no eligible terminal candidates".to_owned(),
+            ));
+        }
         let selected: Vec<_> = selected_entries
             .iter()
             .map(|(_, key)| key.clone())
             .collect();
+        let lookup_revision = if self.limits.archive_horizon.is_some() {
+            Some(
+                self.archive_head
+                    .revision
+                    .checked_add(1)
+                    .ok_or(ResourceError::Overflow)?,
+            )
+        } else {
+            None
+        };
         let expected_source_root = self.archive_source_root()?;
         let mut pages = Vec::with_capacity(
             selected_entries
@@ -841,13 +1024,51 @@ impl ResourceState {
             }
             None => None,
         };
-        let lookup = prepare_resource_archive_lookup(
-            store,
-            previous_lookup_root.as_deref(),
-            pages
-                .iter()
-                .flat_map(|page| &page.membership_page.memberships),
-        )?;
+        let mut carried_blobs = Vec::new();
+        for records in extras.carried.chunks(MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES) {
+            let mut blob = ResourceArchiveBlobV1 {
+                format_version: 1,
+                expected_source_root: expected_source_root.clone(),
+                records: records.to_vec(),
+                content_id: String::new(),
+            };
+            blob.content_id = canonical_digest("canwu.resource.archive-blob.v1", &blob)?;
+            carried_blobs.push(blob);
+        }
+        let mut entries = pages
+            .iter()
+            .flat_map(|page| &page.membership_page.memberships)
+            .map(|membership| {
+                Ok(ResourceArchiveLookupEntryV1 {
+                    key_digest: resource_archive_lookup_key_digest(&membership.key)?,
+                    blob_id: membership.blob_id.clone(),
+                    ordinal: membership.ordinal,
+                    r: lookup_revision,
+                })
+            })
+            .collect::<Result<Vec<_>, ResourceError>>()?;
+        for blob in &carried_blobs {
+            for (ordinal, record) in blob.records.iter().enumerate() {
+                entries.push(ResourceArchiveLookupEntryV1 {
+                    key_digest: resource_archive_lookup_key_digest(&record.key)?,
+                    blob_id: blob.content_id.clone(),
+                    ordinal: u16::try_from(ordinal).map_err(|_| ResourceError::Overflow)?,
+                    r: lookup_revision,
+                });
+            }
+        }
+        let lookup = if extras.pruned.is_empty() {
+            prepare_resource_archive_lookup_entries(
+                store,
+                previous_lookup_root.as_deref(),
+                entries,
+            )?
+        } else {
+            let mut edit = LookupEdit::new(store, previous_lookup_root.as_deref());
+            edit.prune(&extras.pruned)?;
+            edit.insert(entries)?;
+            edit.finish()?
+        };
         let mut directory = ResourceArchiveIndexDirectoryV1 {
             id: String::new(),
             previous_root: self.archive_head.directory_root.clone(),
@@ -870,6 +1091,14 @@ impl ResourceState {
                 .ok_or(ResourceError::Overflow)?,
             lookup_root: lookup.root,
             semantic_digest: String::new(),
+            horizon: extras.directory_horizon,
+            carried: (!carried_blobs.is_empty()).then(|| crate::ResourceArchiveCarriedV1 {
+                record_count: extras.carried.len() as u64,
+                blobs: carried_blobs
+                    .iter()
+                    .map(|blob| blob.content_id.clone())
+                    .collect(),
+            }),
         };
         directory.semantic_digest =
             canonical_digest("canwu.resource.archive-directory.v1", &directory)?;
@@ -886,7 +1115,12 @@ impl ResourceState {
             object_ids: BTreeMap::from([
                 (
                     RESOURCE_ARCHIVE_BLOB_NAMESPACE.to_owned(),
-                    directory.blob_ids.iter().cloned().collect(),
+                    directory
+                        .blob_ids
+                        .iter()
+                        .chain(carried_blobs.iter().map(|blob| &blob.content_id))
+                        .cloned()
+                        .collect(),
                 ),
                 (
                     RESOURCE_ARCHIVE_MEMBERSHIP_PAGE_NAMESPACE.to_owned(),
@@ -922,6 +1156,16 @@ impl ResourceState {
             superseded_lookup_pages: lookup.superseded,
             directory,
             retention,
+            lookup_revision,
+            carried: extras
+                .carried
+                .iter()
+                .map(|record| record.key.clone())
+                .collect(),
+            carried_blobs,
+            filter_pages: extras.filter_pages,
+            superseded_filter_pages: extras.superseded_filter_pages,
+            horizon: extras.horizon,
         })
     }
 
@@ -944,6 +1188,7 @@ impl ResourceState {
         &mut self,
         commit: &VerifiedResourceArchiveCommitV1,
         applied: bool,
+        dating: crate::horizon_step::ReceiptDating,
     ) -> Result<ResourceArchiveMaintenanceReceiptV1, ResourceError> {
         let disposition = if applied {
             self.archive_head.revision = self
@@ -975,7 +1220,40 @@ impl ResourceState {
             disposition,
             archived_records: if applied { commit.archived_records } else { 0 },
             semantic_digest: String::new(),
+            revision: None,
+            applied_at: None,
+            head_record_count: None,
+            carry_chunk: None,
+            dangling_pins: None,
+            horizon_refusal: None,
         };
+        // Under the horizon limit an applied commit is dated in its receipt;
+        // the first one dates the chain and starts the horizon state (G-140).
+        if let Some(applied_at) = dating
+            .applied_at
+            .filter(|_| self.limits.archive_horizon.is_some())
+        {
+            if applied {
+                receipt.revision = Some(self.archive_head.revision);
+                receipt.applied_at = Some(applied_at);
+                receipt.head_record_count = Some(self.archive_head.archived_record_count);
+                receipt.dangling_pins = dating.dangling_pins;
+                if self.archive_horizon.is_none() {
+                    self.archive_horizon = Some(crate::ResourceArchiveHorizonStateV1 {
+                        dated_from: applied_at,
+                        line: None,
+                        cut: None,
+                        advance: None,
+                        filter_root: None,
+                        filter_count: 0,
+                        first_limited_revision: self.archive_head.revision,
+                        prune: None,
+                    });
+                }
+            } else {
+                receipt.horizon_refusal = dating.horizon_refusal;
+            }
+        }
         receipt.semantic_digest =
             canonical_digest("canwu.resource.archive-maintenance-receipt.v1", &receipt)?;
         self.archive_maintenance_receipts
@@ -1002,6 +1280,26 @@ impl ResourceState {
         }
         self.refresh_continuation();
         Ok(receipt)
+    }
+
+    /// Sets the chunk number of an applied horizon step's receipt and
+    /// re-digests it.
+    pub(crate) fn set_receipt_chunk(
+        &mut self,
+        sequence: u64,
+        chunk: u32,
+    ) -> Result<(), ResourceError> {
+        let receipt = self
+            .archive_maintenance_receipts
+            .get_mut(&sequence)
+            .ok_or_else(|| {
+                ResourceError::NotFound("resource archive receipt is missing".to_owned())
+            })?;
+        receipt.carry_chunk = Some(chunk);
+        receipt.semantic_digest.clear();
+        receipt.semantic_digest =
+            canonical_digest("canwu.resource.archive-maintenance-receipt.v1", &*receipt)?;
+        Ok(())
     }
 
     /// Retires the recovery metadata of one settled archive commit after the
@@ -1437,7 +1735,7 @@ pub fn authenticate_resource_archive_directory(
 
 /// [`authenticate_resource_archive_directory`], returning every archived key
 /// of the commit with the blob and ordinal its membership binds.
-fn authenticate_resource_archive_directory_closure(
+pub(crate) fn authenticate_resource_archive_directory_closure(
     store: &dyn ResourceArchiveStore,
     directory: &ResourceArchiveIndexDirectoryV1,
 ) -> Result<Vec<(ResourceTerminalRecordKeyV1, String, u16)>, ResourceError> {
@@ -1505,6 +1803,57 @@ fn authenticate_resource_archive_directory_closure(
                 ));
             }
         }
+    }
+    let carried_blobs = directory
+        .carried
+        .as_ref()
+        .map(|carried| carried.blobs.as_slice())
+        .unwrap_or_default();
+    let mut carried_records = Vec::new();
+    let mut carried_keys = BTreeSet::new();
+    for blob_id in carried_blobs {
+        let blob: ResourceArchiveBlobV1 =
+            load_encoded(store, RESOURCE_ARCHIVE_BLOB_NAMESPACE, blob_id)?.ok_or_else(|| {
+                ResourceError::NotFound("resource archive carried blob is missing".to_owned())
+            })?;
+        let mut detached = blob.clone();
+        detached.content_id.clear();
+        if blob.content_id != *blob_id
+            || blob.content_id != canonical_digest("canwu.resource.archive-blob.v1", &detached)?
+            || blob.format_version != 1
+            || blob.records.is_empty()
+            || blob.records.len() > MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES
+            || unique_blobs.contains(&blob_id)
+        {
+            return Err(ResourceError::InvalidDefinition(
+                "resource archive carried blob is forged, unbounded, or repeated".to_owned(),
+            ));
+        }
+        validate_archived_consumption_links(&blob.records)?;
+        for (ordinal, record) in blob.records.iter().enumerate() {
+            validate_resource_terminal_archive_record(record)?;
+            if archived_records.contains_key(&record.key)
+                || !carried_keys.insert(record.key.clone())
+            {
+                return Err(ResourceError::InvalidDefinition(
+                    "resource archive carries a record twice or beside its selection".to_owned(),
+                ));
+            }
+            carried_records.push((
+                record.key.clone(),
+                blob_id.clone(),
+                u16::try_from(ordinal).map_err(|_| ResourceError::Overflow)?,
+            ));
+        }
+    }
+    if carried_blobs.len() > MAX_RESOURCE_ARCHIVE_COMMIT_PAGES
+        || directory.carried.as_ref().is_some_and(|carried| {
+            carried.blobs.is_empty() || carried.record_count != carried_records.len() as u64
+        })
+    {
+        return Err(ResourceError::InvalidDefinition(
+            "resource archive carried blob list is empty, unbounded, or miscounted".to_owned(),
+        ));
     }
     let mut membership_keys = BTreeSet::new();
     for page_id in &directory.membership_pages {
@@ -1600,6 +1949,7 @@ fn authenticate_resource_archive_directory_closure(
     Ok(archived_records
         .into_iter()
         .map(|(key, (blob_id, ordinal, _, _))| (key, blob_id, ordinal))
+        .chain(carried_records)
         .collect())
 }
 
@@ -1622,7 +1972,7 @@ fn authenticate_resource_archive_directory_identity(
 
 /// Loads one directory by id and authenticates its identity only: the single
 /// directory read of a cold lookup and of an archive preparation.
-fn load_resource_archive_directory(
+pub(crate) fn load_resource_archive_directory(
     store: &dyn ResourceArchiveStore,
     root: &str,
 ) -> Result<ResourceArchiveIndexDirectoryV1, ResourceError> {
@@ -1653,13 +2003,18 @@ fn is_lookup_digest_prefix(value: &str) -> bool {
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn is_lookup_digest(value: &str) -> bool {
+pub(crate) fn is_lookup_digest(value: &str) -> bool {
     value.len() == 64 && is_lookup_digest_prefix(value)
+}
+
+/// Whether `value` is a 64-character lowercase hexadecimal object id.
+pub(crate) fn is_object_digest(value: &str) -> bool {
+    is_lookup_digest(value)
 }
 
 /// Loads one lookup page by id and authenticates it: bounded size, the id is
 /// the digest of the page, and the page is well formed at `prefix`.
-fn load_resource_archive_lookup_page(
+pub(crate) fn load_resource_archive_lookup_page(
     store: &dyn ResourceArchiveStore,
     id: &str,
     prefix: &str,
@@ -1674,6 +2029,15 @@ fn find_resource_archive_lookup_page(
     id: &str,
     prefix: &str,
 ) -> Result<Option<ResourceArchiveLookupPageV1>, ResourceError> {
+    Ok(find_resource_archive_lookup_page_sized(store, id, prefix)?.map(|(page, _)| page))
+}
+
+/// [`find_resource_archive_lookup_page`] with the page's encoded size.
+fn find_resource_archive_lookup_page_sized(
+    store: &dyn ResourceArchiveStore,
+    id: &str,
+    prefix: &str,
+) -> Result<Option<(ResourceArchiveLookupPageV1, usize)>, ResourceError> {
     let Some(bytes) =
         store.load_resource_archive_object(RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE, id)?
     else {
@@ -1695,7 +2059,7 @@ fn find_resource_archive_lookup_page(
         ));
     }
     page.validate_at(prefix)?;
-    Ok(Some(page))
+    Ok(Some((page, bytes.len())))
 }
 
 /// Extends the cumulative lookup index `previous_root` with one commit's
@@ -1719,6 +2083,7 @@ pub fn prepare_resource_archive_lookup<'a>(
                 key_digest: resource_archive_lookup_key_digest(&membership.key)?,
                 blob_id: membership.blob_id.clone(),
                 ordinal: membership.ordinal,
+                r: None,
             })
         })
         .collect::<Result<Vec<_>, ResourceError>>()?;
@@ -1755,11 +2120,7 @@ pub fn prepare_resource_archive_lookup_entries(
                 .to_owned(),
         ));
     }
-    let mut extension = ResourceArchiveLookupExtension {
-        store,
-        pages: BTreeMap::new(),
-        replaced: BTreeSet::new(),
-    };
+    let mut extension = ResourceArchiveLookupExtension::new(store);
     let root = extension.insert(previous_root, "", &entries)?;
     let ResourceArchiveLookupExtension {
         pages,
@@ -1778,9 +2139,148 @@ struct ResourceArchiveLookupExtension<'a> {
     store: &'a dyn ResourceArchiveStore,
     pages: BTreeMap<String, ResourceArchiveLookupPageV1>,
     replaced: BTreeSet<String>,
+    /// Bytes of stored pages read.
+    read_bytes: u64,
 }
 
-impl ResourceArchiveLookupExtension<'_> {
+/// What deleting keys under one page leaves: at most
+/// [`MAX_RESOURCE_ARCHIVE_LOOKUP_LEAF_ENTRIES`] entries, which the parent may
+/// fold into its own leaf, or an interior page over more keys.
+enum PrunedLookupPage {
+    Small(Vec<ResourceArchiveLookupEntryV1>),
+    Big(String),
+}
+
+impl<'a> ResourceArchiveLookupExtension<'a> {
+    fn new(store: &'a dyn ResourceArchiveStore) -> Self {
+        Self {
+            store,
+            pages: BTreeMap::new(),
+            replaced: BTreeSet::new(),
+            read_bytes: 0,
+        }
+    }
+
+    /// The page `id` at `prefix`: one this extension wrote, or the stored
+    /// one.
+    fn load(
+        &mut self,
+        id: &str,
+        prefix: &str,
+    ) -> Result<ResourceArchiveLookupPageV1, ResourceError> {
+        if let Some(page) = self.pages.get(id) {
+            return Ok(page.clone());
+        }
+        let (page, bytes) = find_resource_archive_lookup_page_sized(self.store, id, prefix)?
+            .ok_or_else(|| {
+                ResourceError::NotFound("resource archive lookup page is missing".to_owned())
+            })?;
+        self.read_bytes += bytes as u64;
+        Ok(page)
+    }
+
+    /// Removes `keys`, all under `prefix` and ordered, from the page
+    /// `page_id`, leaving the canonical index of the remaining entries: a
+    /// page whose subtree keeps at most
+    /// [`MAX_RESOURCE_ARCHIVE_LOOKUP_LEAF_ENTRIES`] keys collapses into one
+    /// leaf. Untouched siblings of a changed page are read only to decide
+    /// that, and only while a collapse is still possible.
+    fn delete(
+        &mut self,
+        page_id: &str,
+        prefix: &str,
+        keys: &[String],
+    ) -> Result<PrunedLookupPage, ResourceError> {
+        self.replaced.insert(page_id.to_owned());
+        let page = self.load(page_id, prefix)?;
+        if page.children.is_empty() {
+            return Ok(PrunedLookupPage::Small(
+                page.entries
+                    .into_iter()
+                    .filter(|entry| keys.binary_search(&entry.key_digest).is_err())
+                    .collect(),
+            ));
+        }
+        let depth = prefix.len();
+        let mut changed = BTreeMap::new();
+        for group in keys.chunk_by(|left, right| left.as_bytes()[depth] == right.as_bytes()[depth])
+        {
+            let nibble = group[0][depth..=depth].to_owned();
+            if let Some(child) = page.children.get(&nibble) {
+                let result = self.delete(child, &format!("{prefix}{nibble}"), group)?;
+                changed.insert(nibble, result);
+            }
+        }
+        let mut small = 0_usize;
+        let mut collapse = true;
+        for result in changed.values() {
+            match result {
+                PrunedLookupPage::Small(entries) => small += entries.len(),
+                PrunedLookupPage::Big(_) => collapse = false,
+            }
+        }
+        collapse &= small <= MAX_RESOURCE_ARCHIVE_LOOKUP_LEAF_ENTRIES;
+        let mut kept_leaves = Vec::new();
+        if collapse {
+            for (nibble, child) in &page.children {
+                if changed.contains_key(nibble) {
+                    continue;
+                }
+                let sibling = self.load(child, &format!("{prefix}{nibble}"))?;
+                if !sibling.children.is_empty() {
+                    collapse = false;
+                    break;
+                }
+                small += sibling.entries.len();
+                if small > MAX_RESOURCE_ARCHIVE_LOOKUP_LEAF_ENTRIES {
+                    collapse = false;
+                    break;
+                }
+                kept_leaves.push((child.clone(), sibling.entries));
+            }
+        }
+        if collapse {
+            let mut entries = Vec::with_capacity(small);
+            for (child, leaf) in kept_leaves {
+                self.replaced.insert(child);
+                entries.extend(leaf);
+            }
+            for result in changed.into_values() {
+                if let PrunedLookupPage::Small(leaf) = result {
+                    entries.extend(leaf);
+                }
+            }
+            entries.sort();
+            return Ok(PrunedLookupPage::Small(entries));
+        }
+        let mut children = page.children;
+        for (nibble, result) in changed {
+            match result {
+                PrunedLookupPage::Small(entries) if entries.is_empty() => {
+                    children.remove(&nibble);
+                }
+                PrunedLookupPage::Small(entries) => {
+                    let id = self.emit(ResourceArchiveLookupPageV1 {
+                        prefix: format!("{prefix}{nibble}"),
+                        entries,
+                        children: BTreeMap::new(),
+                    })?;
+                    children.insert(nibble, id);
+                }
+                PrunedLookupPage::Big(id) => {
+                    children.insert(nibble, id);
+                }
+            }
+        }
+        Ok(PrunedLookupPage::Big(self.emit(
+            ResourceArchiveLookupPageV1 {
+                prefix: prefix.to_owned(),
+                entries: Vec::new(),
+                children,
+            },
+        )?))
+    }
+
     /// Adds `entries`, all under `prefix` and ordered by key digest, to the
     /// page `page_id` (or to nothing) and returns the id of its replacement.
     fn insert(
@@ -1792,7 +2292,7 @@ impl ResourceArchiveLookupExtension<'_> {
         let page = match page_id {
             Some(id) => {
                 self.replaced.insert(id.to_owned());
-                Some(load_resource_archive_lookup_page(self.store, id, prefix)?)
+                Some(self.load(id, prefix)?)
             }
             None => None,
         };
@@ -1855,6 +2355,146 @@ impl ResourceArchiveLookupExtension<'_> {
         self.pages.insert(id.clone(), page);
         Ok(id)
     }
+}
+
+/// An edit of the cumulative lookup index by one horizon step (G-140): the
+/// stale entries its prune removes, then the entries its selection and carry
+/// add. The result is the canonical index of the remaining and added
+/// entries.
+pub(crate) struct LookupEdit<'a> {
+    extension: ResourceArchiveLookupExtension<'a>,
+    root: Option<String>,
+    emitted: BTreeSet<String>,
+}
+
+impl<'a> LookupEdit<'a> {
+    pub(crate) fn new(store: &'a dyn ResourceArchiveStore, root: Option<&str>) -> Self {
+        Self {
+            extension: ResourceArchiveLookupExtension::new(store),
+            root: root.map(str::to_owned),
+            emitted: BTreeSet::new(),
+        }
+    }
+
+    /// Removes `keys` (64-character key digests the index holds), canonically.
+    pub(crate) fn prune(&mut self, keys: &[String]) -> Result<(), ResourceError> {
+        let Some(root) = self.root.clone() else {
+            return Ok(());
+        };
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut keys = keys.to_vec();
+        keys.sort();
+        keys.dedup();
+        self.root = match self.extension.delete(&root, "", &keys)? {
+            PrunedLookupPage::Small(entries) if entries.is_empty() => None,
+            PrunedLookupPage::Small(entries) => {
+                Some(self.extension.emit(ResourceArchiveLookupPageV1 {
+                    prefix: String::new(),
+                    entries,
+                    children: BTreeMap::new(),
+                })?)
+            }
+            PrunedLookupPage::Big(id) => Some(id),
+        };
+        self.emitted.extend(self.extension.pages.keys().cloned());
+        Ok(())
+    }
+
+    /// Adds `entries`, each a new key or the newer entry of an indexed key.
+    pub(crate) fn insert(
+        &mut self,
+        mut entries: Vec<ResourceArchiveLookupEntryV1>,
+    ) -> Result<(), ResourceError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        entries.sort();
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].key_digest == pair[1].key_digest)
+            || entries.iter().any(|entry| {
+                !is_lookup_digest(&entry.key_digest) || !is_lookup_digest(&entry.blob_id)
+            })
+        {
+            return Err(ResourceError::InvalidDefinition(
+                "resource archive lookup extension repeats a key or names no blob".to_owned(),
+            ));
+        }
+        let root = self.root.clone();
+        self.root = Some(self.extension.insert(root.as_deref(), "", &entries)?);
+        self.emitted.extend(self.extension.pages.keys().cloned());
+        Ok(())
+    }
+
+    /// The new root, the pages it reaches that this edit wrote, and the
+    /// stored pages it no longer reaches.
+    pub(crate) fn finish(self) -> Result<PreparedResourceArchiveLookupV1, ResourceError> {
+        let root = self.root.ok_or_else(|| {
+            ResourceError::InvalidDefinition(
+                "a resource archive lookup index is never empty".to_owned(),
+            )
+        })?;
+        let mut written = self.extension.pages;
+        let mut reachable = BTreeMap::new();
+        let mut queue = vec![root.clone()];
+        while let Some(id) = queue.pop() {
+            if let Some(page) = written.remove(&id) {
+                queue.extend(page.children.values().cloned());
+                reachable.insert(id, page);
+            }
+        }
+        let superseded = self
+            .extension
+            .replaced
+            .into_iter()
+            .filter(|id| !self.emitted.contains(id) && !reachable.contains_key(id))
+            .collect();
+        Ok(PreparedResourceArchiveLookupV1 {
+            root,
+            pages: reachable,
+            superseded,
+        })
+    }
+}
+
+/// Visits, in key-digest order, every leaf of the lookup index at `root`
+/// that may hold a key after `from`, with its encoded size, until `visit`
+/// returns `false`. Returns whether the walk reached the end of the key
+/// space.
+pub(crate) fn walk_lookup_leaves(
+    store: &dyn ResourceArchiveStore,
+    root: &str,
+    from: Option<&str>,
+    visit: &mut dyn FnMut(&ResourceArchiveLookupPageV1, usize) -> Result<bool, ResourceError>,
+) -> Result<bool, ResourceError> {
+    let mut stack = vec![(root.to_owned(), String::new())];
+    while let Some((id, prefix)) = stack.pop() {
+        let (page, bytes) = find_resource_archive_lookup_page_sized(store, &id, &prefix)?
+            .ok_or_else(|| {
+                ResourceError::NotFound("resource archive lookup page is missing".to_owned())
+            })?;
+        if page.children.is_empty() {
+            if !visit(&page, bytes)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        for (nibble, child) in page.children.iter().rev() {
+            let child_prefix = format!("{prefix}{nibble}");
+            // A child whose whole range lies at or before `from` was passed.
+            // Compared by bytes, so that no `from` can panic the walk (code
+            // review r2, m3); for a key digest this is the string order.
+            if from.is_some_and(|from| {
+                from.as_bytes()[..child_prefix.len().min(from.len())] > *child_prefix.as_bytes()
+            }) {
+                continue;
+            }
+            stack.push((child.clone(), child_prefix));
+        }
+    }
+    Ok(true)
 }
 
 /// Splits entries ordered by key digest into runs that share the nibble at
@@ -1984,6 +2624,7 @@ pub struct ResourceArchiveAuditEntry {
     key_digest: [u8; 32],
     blob: u32,
     ordinal: u16,
+    r: Option<u64>,
 }
 
 impl ResourceArchiveAuditEntry {
@@ -2003,7 +2644,16 @@ impl ResourceArchiveAuditEntry {
             key_digest: *key_digest.as_bytes(),
             blob,
             ordinal,
+            r: None,
         })
+    }
+
+    /// The entry with the commit revision its index entry carries
+    /// ([`ResourceArchiveLookupEntryV1::r`]).
+    #[must_use]
+    pub fn with_revision(mut self, r: Option<u64>) -> Self {
+        self.r = r;
+        self
     }
 
     fn nibble(&self, depth: usize) -> u8 {
@@ -2022,7 +2672,7 @@ impl ResourceArchiveAuditEntry {
 ///
 /// Because the index is a function of its key set, a stored index agrees
 /// with the directory chain exactly when this reaches the head's lookup root.
-fn audit_resource_archive_lookup_page(
+pub(crate) fn audit_resource_archive_lookup_page(
     store: &dyn ResourceArchiveStore,
     blob_ids: &[String],
     prefix: &mut String,
@@ -2042,6 +2692,7 @@ fn audit_resource_archive_lookup_page(
                     .to_string(),
                 blob_id: blob_ids[entry.blob as usize].clone(),
                 ordinal: entry.ordinal,
+                r: entry.r,
             })
             .collect();
     } else {
@@ -2175,7 +2826,7 @@ fn validate_archived_consumption_links(
     Ok(())
 }
 
-fn validate_resource_terminal_archive_record(
+pub(crate) fn validate_resource_terminal_archive_record(
     record: &ResourceTerminalArchiveRecordV1,
 ) -> Result<(), ResourceError> {
     match (&record.key, &record.payload) {
@@ -2567,10 +3218,34 @@ pub fn live_resource_archive_lookup_pages<'a>(
 /// its boundary and is never taken for a miss. The cost is proportional to
 /// the archive, and the audit holds about 40 bytes per archived record while
 /// it runs, so this is a restore and audit step, never part of a boundary.
+///
+/// Under an archive horizon (G-140, §7) the walk stops at the cut in force:
+/// it counts the commits from the cut, checks the cut's behind count, and
+/// rebuilds the index with each entry's commit revision (`r`, from the
+/// first commit under the limit). Its index check is stale-aware: entries
+/// below the cut are allowed only beyond an open prune pass's cursor, and
+/// the stored index must be the canonical index of the window's newest
+/// entries plus those. A missing chain object under the limit is
+/// [`ResourceError::ArchiveBehindHorizon`].
 pub fn validate_resource_archive_store(
     state: &ResourceState,
     store: &dyn ResourceArchiveStore,
 ) -> Result<(), ResourceError> {
+    validate_resource_archive_store_inner(state, store)
+        .map_err(|error| crate::horizon::host_missing_is_behind(state, error))
+}
+
+fn validate_resource_archive_store_inner(
+    state: &ResourceState,
+    store: &dyn ResourceArchiveStore,
+) -> Result<(), ResourceError> {
+    let horizon = state.archive_horizon.as_ref();
+    let cut = horizon.and_then(|horizon| horizon.cut.as_ref());
+    let first_limited = horizon.map(|horizon| horizon.first_limited_revision);
+    let commits_in_window = cut.map_or(state.archive_head.revision, |cut| {
+        state.archive_head.revision.saturating_sub(cut.revision) + 1
+    });
+    let mut revision = state.archive_head.revision;
     let mut next = state.archive_head.directory_root.clone();
     let mut expected_count = state.archive_head.archived_record_count;
     let mut seen = BTreeSet::new();
@@ -2587,7 +3262,7 @@ pub fn validate_resource_archive_store(
         directory_count = directory_count
             .checked_add(1)
             .ok_or(ResourceError::Overflow)?;
-        if directory_count > state.archive_head.revision {
+        if directory_count > commits_in_window {
             return Err(ResourceError::LimitExceeded(
                 "resource archive directory chain exceeds the committed head revision".to_owned(),
             ));
@@ -2607,12 +3282,19 @@ pub fn validate_resource_archive_store(
         // Newest commit first, so the first entry kept for a key is the one
         // the index must name.
         let first_blob = blob_ids.len();
-        blob_ids.extend(directory.blob_ids.iter().cloned());
+        let directory_blobs: Vec<&String> = directory
+            .blob_ids
+            .iter()
+            .chain(directory.carried.iter().flat_map(|carried| &carried.blobs))
+            .collect();
+        blob_ids.extend(directory_blobs.iter().map(|id| (*id).clone()));
+        let r = first_limited
+            .filter(|first| revision >= *first)
+            .map(|_| revision);
         for (key, blob_id, ordinal) in records {
-            let blob = directory
-                .blob_ids
+            let blob = directory_blobs
                 .iter()
-                .position(|candidate| candidate == &blob_id)
+                .position(|candidate| *candidate == &blob_id)
                 .and_then(|offset| first_blob.checked_add(offset))
                 .and_then(|index| u32::try_from(index).ok())
                 .ok_or(ResourceError::Overflow)?;
@@ -2622,8 +3304,22 @@ pub fn validate_resource_archive_store(
                 key_digest: *key_digest.as_bytes(),
                 blob,
                 ordinal,
+                r,
             });
         }
+        if let Some(cut) = cut.filter(|cut| cut.directory_root == root) {
+            // The walk stops at the cut: what lies behind it may be swept.
+            if revision != cut.revision
+                || cut.behind_record_count >= directory.archived_record_count
+            {
+                return Err(ResourceError::InvalidDefinition(
+                    "resource archive cut differs from its directory".to_owned(),
+                ));
+            }
+            next = None;
+            continue;
+        }
+        revision = revision.saturating_sub(1);
         next = directory.previous_root.clone();
         if let Some(previous) = &next {
             let prior: ResourceArchiveIndexDirectoryV1 =
@@ -2641,7 +3337,7 @@ pub fn validate_resource_archive_store(
             expected_count = prior.archived_record_count;
         }
     }
-    if directory_count != state.archive_head.revision
+    if directory_count != commits_in_window
         || (state.archive_head.revision == 0) != (state.archive_head.directory_root.is_none())
     {
         return Err(ResourceError::InvalidDefinition(
@@ -2649,6 +3345,47 @@ pub fn validate_resource_archive_store(
         ));
     }
     if let Some(lookup_root) = &lookup_root {
+        if let (Some(horizon), Some(cut)) = (horizon, cut) {
+            // The stale set: index entries below the cut, allowed only beyond
+            // an open prune pass's cursor (S36).
+            let pass_cursor = horizon.prune.as_ref().map(|pass| pass.cursor.clone());
+            let mut below_cut = Vec::new();
+            crate::walk_lookup_leaves(store, lookup_root, None, &mut |page, _| {
+                for entry in &page.entries {
+                    if horizon.entry_revision(entry.r) >= cut.revision {
+                        continue;
+                    }
+                    let beyond = match &pass_cursor {
+                        Some(None) => true,
+                        Some(Some(cursor)) => &entry.key_digest > cursor,
+                        None => false,
+                    };
+                    if !beyond {
+                        return Err(ResourceError::InvalidDefinition(
+                            "resource archive lookup index holds an entry behind the cut that its prune passed"
+                                .to_owned(),
+                        ));
+                    }
+                    below_cut.push(entry.clone());
+                }
+                Ok(true)
+            })?;
+            for entry in below_cut {
+                let found = blob_ids.iter().position(|id| id == &entry.blob_id);
+                let blob = found.unwrap_or_else(|| {
+                    blob_ids.push(entry.blob_id.clone());
+                    blob_ids.len() - 1
+                });
+                let key_digest = blake3::Hash::from_hex(&entry.key_digest)
+                    .map_err(|error| ResourceError::InvalidDefinition(error.to_string()))?;
+                archived.push(ResourceArchiveAuditEntry {
+                    key_digest: *key_digest.as_bytes(),
+                    blob: u32::try_from(blob).map_err(|_| ResourceError::Overflow)?,
+                    ordinal: entry.ordinal,
+                    r: entry.r,
+                });
+            }
+        }
         archived.sort_by_key(|entry| entry.key_digest);
         archived.dedup_by(|later, earlier| later.key_digest == earlier.key_digest);
         let rebuilt =
@@ -2691,11 +3428,25 @@ pub fn authenticate_reachable_resource_archive_directory(
     archived_record_count: u64,
 ) -> Result<(), ResourceError> {
     validate_resource_archive_store(state, store)?;
+    // Under an archive horizon (G-140, N3) a witness behind the cut is
+    // accepted by its count alone; the walk stops at the cut.
+    let cut = state
+        .archive_horizon
+        .as_ref()
+        .and_then(|horizon| horizon.cut.as_ref());
+    if cut.is_some_and(|cut| archived_record_count <= cut.behind_record_count) {
+        return Ok(());
+    }
     let mut next = state.archive_head.directory_root.clone();
     while let Some(root) = next {
         let directory: ResourceArchiveIndexDirectoryV1 =
             load_encoded(store, RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE, &root)?.ok_or_else(
-                || ResourceError::NotFound("resource archive directory is missing".to_owned()),
+                || {
+                    crate::horizon::host_missing_is_behind(
+                        state,
+                        ResourceError::NotFound("resource archive directory is missing".to_owned()),
+                    )
+                },
             )?;
         if root == directory_root {
             if directory.archived_record_count != archived_record_count {
@@ -2706,7 +3457,11 @@ pub fn authenticate_reachable_resource_archive_directory(
             }
             return Ok(());
         }
-        next = directory.previous_root;
+        next = if cut.is_some_and(|cut| cut.directory_root == root) {
+            None
+        } else {
+            directory.previous_root
+        };
     }
     Err(ResourceError::InvalidDefinition(
         "resource archive witness directory is not reachable from the current head".to_owned(),
@@ -2733,6 +3488,16 @@ pub fn authenticate_reachable_resource_archive_directory(
 /// none is a property of persisted state, so a boundary system fails its
 /// boundary on one and never records it as a durable rejection.
 ///
+/// Under an archive horizon (G-140) the answer is the record when it is in
+/// the window (`Found`). Behind the cut, an `Outcome` or `Loss` key answers
+/// from the horizon filter (`BehindHorizon(Filtered)`), another kind
+/// `BehindHorizon(NotInWindow)`; `Absent` is exact: no cut has applied, or an
+/// `Outcome` or `Loss` key is in neither the window nor the filter. A chain
+/// object missing under the horizon limit is
+/// [`ResourceError::ArchiveBehindHorizon`]: the run may have been swept past
+/// it. This host form reads every page through `store`, never through the
+/// run's object cache.
+///
 /// The lookup trusts the head directory to name an index that holds every
 /// archived key. [`crate::enqueue_resource_archive`] establishes that for
 /// each commit it queues, and [`validate_resource_archive_store`] checks it
@@ -2742,72 +3507,51 @@ pub fn archived_resource_terminal_record(
     state: &ResourceState,
     store: &dyn ResourceArchiveStore,
     key: &ResourceTerminalRecordKeyV1,
-) -> Result<Option<ResourceTerminalArchiveRecordV1>, ResourceError> {
-    let Some(root) = &state.archive_head.directory_root else {
-        return Ok(None);
-    };
-    let directory = load_resource_archive_directory(store, root)?;
-    let key_digest = resource_archive_lookup_key_digest(key)?;
-    let Some(entry) =
-        find_resource_archive_lookup_entry(store, &directory.lookup_root, &key_digest)?
-    else {
-        return Ok(None);
-    };
-    let blob: ResourceArchiveBlobV1 =
-        load_encoded(store, RESOURCE_ARCHIVE_BLOB_NAMESPACE, &entry.blob_id)?.ok_or_else(|| {
-            ResourceError::NotFound("resource archive lookup blob is missing".to_owned())
-        })?;
-    let mut detached = blob.clone();
-    detached.content_id.clear();
-    if blob.content_id != entry.blob_id
-        || blob.content_id != canonical_digest("canwu.resource.archive-blob.v1", &detached)?
-        || blob.format_version != 1
-        || blob.records.len() > MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES
-    {
-        return Err(ResourceError::InvalidDefinition(
-            "resource archive lookup blob is forged or unbounded".to_owned(),
-        ));
-    }
-    let record = blob
-        .records
-        .into_iter()
-        .nth(usize::from(entry.ordinal))
-        .ok_or_else(|| {
-            ResourceError::InvalidDefinition(
-                "resource archive lookup ordinal is outside its blob".to_owned(),
-            )
-        })?;
-    if &record.key != key {
-        return Err(ResourceError::InvalidDefinition(
-            "resource archive lookup entry differs from its typed record".to_owned(),
-        ));
-    }
-    validate_resource_terminal_archive_record(&record)?;
-    Ok(Some(record))
+) -> Result<crate::ResourceArchivedRecordV1<ResourceTerminalArchiveRecordV1>, ResourceError> {
+    crate::horizon::lookup_terminal_record(
+        state,
+        store,
+        &crate::filter::StoreFilterPages(store),
+        key,
+    )
+    .map_err(|error| crate::horizon::host_missing_is_behind(state, error))
 }
 
 /// Resolves the archived outcome of one operation key, if that key was ever
-/// archived. See [`archived_resource_terminal_record`] for the read bound.
+/// archived. See [`archived_resource_terminal_record`] for the read bound
+/// and the answer.
 pub fn archived_resource_operation_outcome(
     state: &ResourceState,
     store: &dyn ResourceArchiveStore,
     operation_key: &ResourceOperationKey,
-) -> Result<Option<crate::ResourceOperationOutcome>, ResourceError> {
-    archived_resource_terminal_record(
+) -> Result<crate::ResourceArchivedRecordV1<crate::ResourceOperationOutcome>, ResourceError> {
+    outcome_answer(archived_resource_terminal_record(
         state,
         store,
         &ResourceTerminalRecordKeyV1::Outcome(operation_key.clone()),
-    )?
-    .map(|record| match record.payload {
-        ResourceTerminalArchivePayloadV1::Outcome(outcome) => Ok(outcome),
-        _ => Err(ResourceError::InvalidDefinition(
-            "resource archived operation membership has the wrong typed payload".to_owned(),
-        )),
-    })
-    .transpose()
+    )?)
 }
 
-fn store_encoded<T: Serialize>(
+/// An `Outcome` key's answer with its typed outcome.
+pub(crate) fn outcome_answer(
+    answer: crate::ResourceArchivedRecordV1<ResourceTerminalArchiveRecordV1>,
+) -> Result<crate::ResourceArchivedRecordV1<crate::ResourceOperationOutcome>, ResourceError> {
+    use canwu_api::ArchivedRecordV1 as Answer;
+    Ok(match answer {
+        Answer::Found(record) => match record.payload {
+            ResourceTerminalArchivePayloadV1::Outcome(outcome) => Answer::Found(outcome),
+            _ => {
+                return Err(ResourceError::InvalidDefinition(
+                    "resource archived operation membership has the wrong typed payload".to_owned(),
+                ));
+            }
+        },
+        Answer::BehindHorizon(behind) => Answer::BehindHorizon(behind),
+        Answer::Absent => Answer::Absent,
+    })
+}
+
+pub(crate) fn store_encoded<T: Serialize>(
     store: &dyn ResourceArchiveStore,
     namespace: &str,
     id: &str,
@@ -2819,7 +3563,7 @@ fn store_encoded<T: Serialize>(
     store.store_resource_archive_object(namespace, id, &bytes)
 }
 
-fn load_encoded<T: serde::de::DeserializeOwned>(
+pub(crate) fn load_encoded<T: serde::de::DeserializeOwned>(
     store: &dyn ResourceArchiveStore,
     namespace: &str,
     id: &str,
@@ -2834,4 +3578,17 @@ fn load_encoded<T: serde::de::DeserializeOwned>(
             })
         })
         .transpose()
+}
+
+/// What a horizon step adds to an archive batch (G-140).
+#[derive(Default)]
+pub(crate) struct BatchExtras {
+    /// Carried copies, in source order.
+    pub(crate) carried: Vec<ResourceTerminalArchiveRecordV1>,
+    /// Stale index entries the step prunes, by key digest.
+    pub(crate) pruned: Vec<String>,
+    pub(crate) filter_pages: BTreeMap<String, crate::ResourceArchiveFilterPageV1>,
+    pub(crate) superseded_filter_pages: BTreeSet<String>,
+    pub(crate) directory_horizon: Option<crate::ResourceArchiveDirectoryHorizonV1>,
+    pub(crate) horizon: Option<crate::ResourceArchiveHorizonCommitV1>,
 }

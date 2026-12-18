@@ -2463,8 +2463,8 @@ impl CompactedSimulation {
     /// Copies the compact runtime, sharing persistent structures, with
     /// profiling off. The copy keeps the seal tokens already committed, so it
     /// treats a repeated commit of one of them as the original does. It
-    /// shares the attached plugin archive provider and may move to another
-    /// thread.
+    /// shares the attached plugin archive provider and its object cache, and
+    /// may move to another thread.
     #[must_use]
     pub fn fork(&self) -> Self {
         Self {
@@ -2482,6 +2482,32 @@ impl CompactedSimulation {
         provider: std::sync::Arc<dyn super::PluginArchiveObjectProvider + Send + Sync>,
     ) {
         self.simulation.set_plugin_archive_object_provider(provider);
+    }
+
+    /// A handle on the attached store's object cache and provider, or `None`
+    /// with no store attached; see [`Simulation::archive_object_cache`].
+    #[must_use]
+    pub fn archive_object_cache(&self) -> Option<super::ArchiveObjectCacheHandle> {
+        self.simulation.archive_object_cache()
+    }
+
+    /// Sets the cap of the attachment's object cache, shared with forks; see
+    /// [`Simulation::set_archive_object_cache_bytes`].
+    pub fn set_archive_object_cache_bytes(&mut self, cap: u64) {
+        self.simulation.set_archive_object_cache_bytes(cap);
+    }
+
+    /// The pins of `archive` at the committed cut; see
+    /// [`Simulation::archive_pins`].
+    pub fn archive_pins(&self, archive: &str) -> Result<super::ArchivePinSet, CanwuError> {
+        self.simulation.archive_pins(archive)
+    }
+
+    /// The archive pin targets whose owner plugin is not registered; see
+    /// [`Simulation::unowned_archive_pin_targets`].
+    #[must_use]
+    pub fn unowned_archive_pin_targets(&self) -> std::collections::BTreeSet<(String, String)> {
+        self.simulation.unowned_archive_pin_targets()
     }
 
     /// Loads one package-owned archive object from the attached provider.
@@ -4972,7 +4998,7 @@ impl Simulation {
                 .filter_map(|(state, owner)| (owner == plugin).then_some(state.clone()))
                 .collect::<Vec<_>>();
             let reader = format!("{plugin}.archive_reachability");
-            let view = self.plugin_view(&reader, &reads);
+            let view = self.owner_plugin_view(plugin, &reader, &reads);
             participant(&view, plugin_provider, &mut manifest)?;
         }
         Ok(manifest)

@@ -495,6 +495,11 @@ sweeps due demands in every boundary it runs in, before and after the
 boundary's operations, and wakes itself at the earliest expiry instant;
 while the archive room cannot hold a due demand's closure, the demand stays
 open and the boundary of the resource write that frees room expires it.
+Since 0.32.0 a root activated with an archive horizon limit bounds its
+archive as well:
+host-driven, budgeted horizon steps carry the archived records that live
+objects still read past a cut, keep the duplicate checks of what left in a
+filter, and let the host sweep the rest.
 Since 0.16.0 no packet a host or a
 holder can send fails a resource boundary: a packet whose result has no room,
 whose operation key another request holds, or that fails its settlement

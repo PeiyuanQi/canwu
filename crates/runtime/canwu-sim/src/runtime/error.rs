@@ -75,6 +75,9 @@ pub enum ErrorCode {
     /// far behind re-reads the records it waits on.
     RecordChangeWindowExceeded,
     InteractionReadOnly,
+    /// A host read named something the run does not have, such as an
+    /// archive no active plugin owns ([`crate::Simulation::archive_pins`]).
+    InvalidInput,
     InvalidPayload,
     InvalidPluginRegistration,
     InvalidRandomDraw,
@@ -225,6 +228,7 @@ const fn error_code_name(code: &ErrorCode) -> &'static str {
         ErrorCode::RequestOutcomeRetired => "request_outcome_retired",
         ErrorCode::RecordChangeWindowExceeded => "record_change_window_exceeded",
         ErrorCode::InteractionReadOnly => "interaction_read_only",
+        ErrorCode::InvalidInput => "invalid_input",
         ErrorCode::InvalidPayload => "invalid_payload",
         ErrorCode::InvalidPluginRegistration => "invalid_plugin_registration",
         ErrorCode::InvalidRandomDraw => "invalid_random_draw",

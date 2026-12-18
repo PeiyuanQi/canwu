@@ -699,7 +699,11 @@ impl Simulation {
             let handler_started = self.boundary_profiler.handler_started();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 (registered.handler)(
-                    &self.plugin_view(&reader, &registered.contract.reads),
+                    &self.owner_plugin_view(
+                        &registered.plugin,
+                        &reader,
+                        &registered.contract.reads,
+                    ),
                     &event,
                 )
             }));
@@ -989,10 +993,29 @@ impl Simulation {
             allocations: None,
             allowed_reservations: None,
             random_session: None,
-            plugin_archive_provider: self.plugin_archive_provider.as_ref(),
+            plugin: None,
+            archive_pin_owners: &self.plugins.archive_pin_owners,
+            archive_pin_participants: &self.plugins.archive_pin_participants,
+            archive_attachment: self.archive_attachment.as_ref(),
+            archive_scope_slot: None,
+            own_archive_scope_slot: super::ArchiveScopeSlot::default(),
             transitions: None,
             current_boundary: None,
             boundary_schedule_horizon: SimDuration::ZERO,
         }
+    }
+
+    /// A [`Self::plugin_view`] that is `plugin`'s own: its command, event
+    /// system, or callback. It owns a fresh scope slot, and may collect the
+    /// pins of an archive `plugin` owns.
+    pub(super) fn owner_plugin_view<'a>(
+        &'a self,
+        plugin: &'a str,
+        reader: &'a str,
+        reads: &'a [StateKey],
+    ) -> SimulationView<'a> {
+        let mut view = self.plugin_view(reader, reads);
+        view.plugin = Some(plugin);
+        view
     }
 }

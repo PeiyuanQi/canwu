@@ -2516,7 +2516,8 @@ fn archived_operation_identity_controls_exact_retry_after_target_retirement() {
             store.as_ref(),
             &request.operation_key(),
         )
-        .expect("authenticated cold lookup"),
+        .expect("authenticated cold lookup")
+        .found(),
         Some(expected_outcome)
     );
     let restart_scenario = Scenario::new(SimTime::EPOCH, vec![EntityRef::Person(PersonId::new(1))])
@@ -4677,6 +4678,7 @@ fn ended_external_participants_archive_like_completed_ones() {
         );
         let record = archived_resource_terminal_record(&archived_state, &store, key)
             .expect("archive lookup")
+            .found()
             .expect("the ended participant is archived");
         assert_eq!(
             record.payload,
@@ -4713,6 +4715,7 @@ fn ended_external_participants_archive_like_completed_ones() {
         );
         let record = archived_resource_terminal_record(&restored_state, &store, key)
             .expect("restored archive lookup")
+            .found()
             .expect("the ended participant is archived after restore");
         assert_eq!(
             record.payload,

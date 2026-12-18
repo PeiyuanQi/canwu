@@ -188,7 +188,11 @@ impl Simulation {
                 .map(records::DomainRecordSchema::state_key)
                 .collect::<Vec<_>>();
             let proposal = catch_unwind(AssertUnwindSafe(|| {
-                handler(&self.plugin_view(plugin, &reads), &request, role)
+                handler(
+                    &self.owner_plugin_view(plugin, plugin, &reads),
+                    &request,
+                    role,
+                )
             }))
             .map_err(|_| {
                 CanwuError::new(

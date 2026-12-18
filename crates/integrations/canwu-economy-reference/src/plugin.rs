@@ -35,10 +35,15 @@ pub const ECONOMY_COMMAND_INGRESS: &str = "economy_reference_operation_v1";
 pub const ECONOMY_ARCHIVE_COMMIT_INGRESS: &str = "economy_archive_commit_v1";
 pub const ECONOMY_ARCHIVE_RETENTION_ACK_INGRESS: &str = "economy_archive_retention_ack_v1";
 /// BLAKE3, lowercase hex, of `canwu-economy-reference 0.26.0 semantics: run
-/// budget partitions in ascending key order, run budget digest of its header`
-/// (one line, one space after each comma and colon).
+/// budget partitions in ascending key order, run budget digest of its header,
+/// it pins the archived resource outcome of each consumption intent it holds
+/// for the resource archive horizon, refuses a consumption intent whose
+/// operation key's outcome is archived behind the line and reads a resource
+/// record behind its cut as missing` (one line, one space after each comma
+/// and colon; G-140). Before G-140 it ended at "run budget digest of its
+/// header" (`036367795b30cb4717d33573d156add68bea1d172cec7b49032d5574c2b1420a`).
 pub const ECONOMY_SEMANTIC_HASH: &str =
-    "036367795b30cb4717d33573d156add68bea1d172cec7b49032d5574c2b1420a";
+    "c1b679b5bf2a567b9b9ec5831076e7ba9d577895dcb4f77f5e5b7a46dea0e508";
 /// The event of an operation skipped because the root had no room for its
 /// result; [`economy_operation_skip`] reads it back.
 pub const ECONOMY_OPERATION_SKIPPED_EVENT: &str = "canwu.economy-reference.operation_skipped.v1";
@@ -179,6 +184,56 @@ fn economy_archive_reachability(
     )
 }
 
+/// Economy's pin participant of the resource archive
+/// ([`canwu_resource::RESOURCE_ARCHIVE_PIN_ARCHIVE`], G-140 §4): for every
+/// authorized resource consumption intent economy holds, it pins
+/// `Outcome(operation_key)`, which retiring the intent reads. Holder labels
+/// are `consumption-intent:<id>`.
+///
+/// Economy's externality system also reads, for a force-supply externality
+/// intent economy has not answered, that externality's resource outcome,
+/// allocation leg and consumption. Force-supply holds that object, so
+/// force-supply's own participant pins those records, not this one.
+///
+/// An intent is authorized before its consumption settles, so economy pins
+/// its outcome from the time it is hot and never first holds an already
+/// archived record. It reads only the economy root, at the resource owner's
+/// cut, at O(held intents).
+fn economy_resource_archive_pins(
+    view: &SimulationView<'_>,
+    pins: &mut canwu_api::ArchivePins<'_>,
+) -> Result<(), CanwuError> {
+    let Some(record) = view.typed_domain_record(&economy_reference_runtime_reference())? else {
+        return Ok(());
+    };
+    let state = record.decode_payload::<EconomyReferenceRuntimeRecord>()?;
+    for (id, intent) in &state.resource_consumption_intents {
+        let label = format!("consumption-intent:{id}");
+        let holder = if label.len() <= 128 {
+            label
+        } else {
+            format!(
+                "consumption-intent#{}",
+                canonical_hash(
+                    "canwu.economy-reference.resource-archive-pin-holder.v1",
+                    &label
+                )?
+            )
+        };
+        let key = canwu_resource::resource_archive_pin_key(
+            &canwu_resource::ResourceTerminalRecordKeyV1::Outcome(intent.operation_key.clone()),
+        )
+        .map_err(|error| {
+            CanwuError::new(
+                ErrorCode::InvalidPayload,
+                format!("economy resource archive pin key failed: {error}"),
+            )
+        })?;
+        pins.pin(&key, &holder)?;
+    }
+    Ok(())
+}
+
 impl SimulationPlugin for EconomyReferencePlugin {
     fn name(&self) -> &'static str {
         PLUGIN_NAME
@@ -271,6 +326,10 @@ impl SimulationPlugin for EconomyReferencePlugin {
     #[allow(clippy::too_many_lines)]
     fn register(&self, registrar: &mut PluginRegistrar<'_>) -> Result<(), CanwuError> {
         registrar.register_archive_reachability_participant(economy_archive_reachability)?;
+        registrar.register_archive_pin_participant(
+            &[canwu_resource::RESOURCE_ARCHIVE_PIN_ARCHIVE],
+            economy_resource_archive_pins,
+        )?;
         registrar.register_record_schema(DomainRecordSchema::for_record::<
             EconomyReferenceRuntimeRecord,
         >())?;
@@ -882,6 +941,17 @@ fn apply_operation(
             {
                 return Err(invalid(
                     "economy resource consumption intent is invalid or duplicated",
+                ));
+            }
+            // The intent pins its key's outcome (G-140, §4; CM Design's D1):
+            // a key whose outcome the resource archive holds behind the line
+            // cannot be pinned, so the reused key is this command's recorded
+            // refusal, never a failed boundary.
+            if resource_outcome_archived_behind_line(view, &intent.operation_key)? {
+                return Err(CanwuError::new(
+                    ErrorCode::IdempotencyConflict,
+                    "economy resource consumption intent reuses an operation key whose resource \
+                     outcome is archived behind the resource archive line",
                 ));
             }
             state
@@ -1619,6 +1689,12 @@ impl canwu_resource::ResourceArchiveStore for ViewResourceArchive<'_> {
 /// archive once archiving has moved it out. The archive lookup is bounded and
 /// fails only when the archive cannot be read, which is a boundary error,
 /// never a durable rejection.
+///
+/// Under the resource archive horizon (G-140) only a record in the window is
+/// returned: one behind the cut (`BehindHorizon`) reads as missing, as an
+/// `Absent` one does, so the caller meets its recorded "missing" refusal.
+/// Every record a live object of economy or force-supply reads is pinned by
+/// its holder and carried, so a held record is never behind the cut.
 fn resource_terminal_record<T: Clone>(
     view: &SimulationView<'_>,
     state: &canwu_resource::ResourceState,
@@ -1630,13 +1706,43 @@ fn resource_terminal_record<T: Clone>(
         return Ok(Some(value.clone()));
     }
     canwu_resource::archived_resource_terminal_record(state, &ViewResourceArchive(view), key)
-        .map(|record| record.and_then(|record| archived(record.payload)))
+        .map(|record| record.found().and_then(|record| archived(record.payload)))
         .map_err(|error| {
             CanwuError::new(
                 ErrorCode::InvalidArchive,
                 format!("resource archive lookup failed: {error}"),
             )
         })
+}
+
+/// Whether the resource outcome of `operation_key` is archived where an
+/// economy pin may not reach it (G-140, §4): behind the archive line, or
+/// behind the cut. A key with no outcome anywhere, or one the resource root
+/// holds, is free to pin. Only an unreadable archive fails, as a boundary
+/// error.
+fn resource_outcome_archived_behind_line(
+    view: &SimulationView<'_>,
+    operation_key: &canwu_resource::ResourceOperationKey,
+) -> Result<bool, CanwuError> {
+    let key = canwu_resource::ResourceTerminalRecordKeyV1::Outcome(operation_key.clone());
+    if canwu_resource::resource_archive_pin_admissible_in_view(view, &key)? {
+        return Ok(false);
+    }
+    let Some((_, resource)) = canwu_resource::resource_root_in_view(view, [key.clone()])? else {
+        return Ok(false);
+    };
+    let answer = canwu_resource::archived_resource_terminal_record(
+        &resource,
+        &ViewResourceArchive(view),
+        &key,
+    )
+    .map_err(|error| {
+        CanwuError::new(
+            ErrorCode::InvalidArchive,
+            format!("resource archive lookup failed: {error}"),
+        )
+    })?;
+    Ok(!matches!(answer, canwu_api::ArchivedRecordV1::Absent))
 }
 
 fn resource_outcome(

@@ -6,9 +6,9 @@ use crate::model::{
 };
 use canwu_api::{
     Canwu, CanwuError, Command, DecisionAction, DecisionContext, DecisionOption,
-    DecisionTicketDraft, DecisionTicketId, DomainRecordVersionRef, EntityRef, EvidenceRef,
-    KnowledgeHolderRef, KnowledgeSubjectTarget, PluginArchiveObjectProvider, SimDuration, SimTime,
-    canonical_hash,
+    DecisionTicketDraft, DecisionTicketId, DomainRecordVersionRef, EntityRef, ErrorCode,
+    EvidenceRef, KnowledgeHolderRef, KnowledgeSubjectTarget, PluginArchiveObjectProvider,
+    SimDuration, SimTime, canonical_hash,
 };
 use std::sync::Arc;
 
@@ -155,9 +155,10 @@ fn validate_production_runtime_with_archive_providers(
                     .facility_projects
                     .get(project_id)
                     .ok_or_else(|| invalid("production continuation witness lost its project"))?;
-                if chain.get(&witness.resource_archive_directory_root)
-                    != Some(&witness.resource_archive_record_count)
-                {
+                if !chain.names(
+                    &witness.resource_archive_directory_root,
+                    witness.resource_archive_record_count,
+                ) {
                     return Err(invalid(
                         "production continuation witness names no commit of the resource archive chain",
                     ));
@@ -699,21 +700,41 @@ fn exact_resource_archive_record(
             "production continuation requires the resource archive provider after evidence compaction",
         )
     })?;
-    canwu_resource::archived_resource_terminal_record(resource_state, store, key)
+    // Under the resource archive horizon (G-140, §8): a record in the window
+    // is checked by the caller; one behind the cut is refused with
+    // `ArchiveBehindHorizon`, since production pins every record its live
+    // objects read and a pinned record is carried, never cut; an absent one
+    // keeps the refusal it had before the horizon.
+    match canwu_resource::archived_resource_terminal_record(resource_state, store, key)
         .map_err(|error| resource_archive_error(&error))?
-        .ok_or_else(|| {
-            invalid("exact production resource evidence is unavailable in hot or archive storage")
-        })
+    {
+        canwu_api::ArchivedRecordV1::Found(record) => Ok(record),
+        canwu_api::ArchivedRecordV1::BehindHorizon(_) => Err(CanwuError::new(
+            ErrorCode::ArchiveBehindHorizon,
+            "exact production resource evidence is behind the resource archive horizon",
+        )),
+        canwu_api::ArchivedRecordV1::Absent => Err(invalid(
+            "exact production resource evidence is unavailable in hot or archive storage",
+        )),
+    }
 }
 
-/// Every commit of the resource archive chain, by directory id, with the
-/// record count it closes. Walks the chain once, bounded by the head
-/// revision; the caller has audited it.
+/// The commits of the resource archive chain a witness may name, by
+/// directory id, with the record count each closes, and the cut the walk
+/// stopped at. Walks the chain once, bounded by the head revision; the
+/// caller has audited it.
+///
+/// Under the resource archive horizon (G-140, §7) the walk stops at the cut
+/// its starting (head) directory names: the commits behind it may be swept.
+/// A witness of a commit behind the cut is then accepted by its count alone
+/// (N3), against the returned cut's `behind_record_count`. A chain object
+/// missing on a root under the horizon limit is `ArchiveBehindHorizon`.
 fn resource_archive_chain_counts(
     resource_state: &canwu_resource::ResourceState,
     store: &dyn canwu_resource::ResourceArchiveStore,
-) -> Result<std::collections::BTreeMap<String, u64>, CanwuError> {
+) -> Result<ResourceArchiveChain, CanwuError> {
     let mut chain = std::collections::BTreeMap::new();
+    let mut cut: Option<canwu_resource::ResourceArchiveCommitPointV1> = None;
     let mut next = resource_state.archive_head.directory_root.clone();
     while let Some(root) = next {
         if u64::try_from(chain.len())
@@ -730,28 +751,79 @@ fn resource_archive_chain_counts(
                 &root,
             )
             .map_err(|error| resource_archive_error(&error))?
-            .ok_or_else(|| invalid("resource archive directory is unavailable"))?;
+            .ok_or_else(|| {
+                if resource_state.limits.archive_horizon.is_some() {
+                    CanwuError::new(
+                        ErrorCode::ArchiveBehindHorizon,
+                        "resource archive directory is unavailable behind the resource archive horizon",
+                    )
+                } else {
+                    invalid("resource archive directory is unavailable")
+                }
+            })?;
         let directory: canwu_resource::ResourceArchiveIndexDirectoryV1 =
             serde_json::from_slice(&bytes).map_err(|error| {
                 invalid(format!(
                     "resource archive directory could not decode: {error}"
                 ))
             })?;
+        if chain.is_empty() {
+            // The starting directory names the cut the walk stops at.
+            cut = directory
+                .horizon
+                .as_ref()
+                .and_then(|horizon| horizon.cut.clone());
+        }
         if directory.id != root
             || chain
-                .insert(root, directory.archived_record_count)
+                .insert(root.clone(), directory.archived_record_count)
                 .is_some()
         {
             return Err(invalid(
                 "resource archive directory chain is forged or cyclic",
             ));
         }
-        next = directory.previous_root;
+        next = if cut.as_ref().is_some_and(|cut| cut.directory_root == root) {
+            None
+        } else {
+            directory.previous_root
+        };
     }
-    Ok(chain)
+    Ok(ResourceArchiveChain { counts: chain, cut })
 }
 
+/// The resource archive chain a continuation witness is checked against:
+/// the commits from the cut on, by directory id, with their record counts,
+/// and the cut the walk stopped at (G-140).
+struct ResourceArchiveChain {
+    counts: std::collections::BTreeMap<String, u64>,
+    cut: Option<canwu_resource::ResourceArchiveCommitPointV1>,
+}
+
+impl ResourceArchiveChain {
+    /// Whether a witness names a commit of the chain: one in the window with
+    /// its exact count, or (N3) one behind the cut, accepted by its count
+    /// alone. Behind the cut the witness's directory root is no longer
+    /// authenticated; the exact input checks carry the safety.
+    fn names(&self, directory_root: &str, record_count: u64) -> bool {
+        self.counts.get(directory_root) == Some(&record_count)
+            || self
+                .cut
+                .as_ref()
+                .is_some_and(|cut| record_count <= cut.behind_record_count)
+    }
+}
+
+/// A resource archive error of a host read: `ArchiveBehindHorizon` keeps its
+/// code (the run may have been swept past the record); any other is an
+/// invalid record.
 fn resource_archive_error(error: &canwu_resource::ResourceError) -> CanwuError {
+    if let canwu_resource::ResourceError::ArchiveBehindHorizon(message) = error {
+        return CanwuError::new(
+            ErrorCode::ArchiveBehindHorizon,
+            format!("resource archive validation failed: {message}"),
+        );
+    }
     invalid(format!("resource archive validation failed: {error}"))
 }
 

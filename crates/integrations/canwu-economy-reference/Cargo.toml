@@ -22,9 +22,18 @@ canwu-technology.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[features]
+# Test-only `GrainHarness` builders (`GrainHarnessTestOptions`,
+# `with_test_options`, `resource_archive_store`, `sweep_resource_archive`).
+# Off by default, so no host can call them in a release build (G-140, CM
+# Design's D3); this crate's own tests turn it on below.
+test-support = []
+
 [dev-dependencies]
 # Checks every targeted resource read against the whole root in these tests.
 canwu-resource = { path = "../../extensions/canwu-resource", features = ["verify-targeted-reads"] }
+# This crate's own tests build with its test-only harness builders.
+canwu-economy-reference = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true

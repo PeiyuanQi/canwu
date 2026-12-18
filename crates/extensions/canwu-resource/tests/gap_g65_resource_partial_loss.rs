@@ -760,6 +760,7 @@ fn a_partial_loss_keeps_the_transfer_open_and_its_demand_is_credited_with_what_i
         &ResourceTerminalRecordKeyV1::Loss(loss_id.clone()),
     )
     .expect("archive lookup")
+    .found()
     .expect("archived loss");
     assert!(matches!(
         record.payload,

@@ -312,7 +312,8 @@ fn cold_lookup_reads_only_authenticated_index_pages_whatever_the_commit_count() 
     assert_eq!(state(&canwu), before_hit, "the re-send changed nothing");
     assert_eq!(
         archived_resource_operation_outcome(&before_hit, &archive, &first.operation_key)
-            .expect("authenticated cold lookup"),
+            .expect("authenticated cold lookup")
+            .found(),
         Some(first_outcome)
     );
 

@@ -33,12 +33,17 @@ const RESOURCE_DISPATCH_SYSTEM: &str = "force_supply_resource_dispatch_v1";
 const DUE_EVALUATION_SYSTEM: &str = "force_supply_due_evaluation_v1";
 const VALIDATE_SYSTEM: &str = "force_supply_lifecycle_validate_v1";
 /// BLAKE3, lowercase hex, of `canwu-force-supply-reference 0.28.0 semantics:
-/// an ended resource participant is acknowledged from its terminal record`
-/// (one line, one space after each comma and colon).
+/// an ended resource participant is acknowledged from its terminal record, it
+/// pins the archived resource records its intents, unanswered externalities
+/// and terminal receipts read for the resource archive horizon and refuses at
+/// restore a cited resource outcome behind its cut` (one line, one space after
+/// each comma and colon; G-140). Before G-140 it ended at "acknowledged from
+/// its terminal record"
+/// (`002a18a5eb4fc0d2c8fd1fb0236b0d78c3159229ccbbdd8df24737beec837c67`).
 /// 0.26.0 hashed `canwu-force-supply-reference 0.26.0 semantics: run budget
 /// partitions in ascending key order, run budget digest of its header`.
 pub const FORCE_SUPPLY_SEMANTIC_HASH: &str =
-    "002a18a5eb4fc0d2c8fd1fb0236b0d78c3159229ccbbdd8df24737beec837c67";
+    "f01735953000cc0b78390cb25dd9a896a3fe55f96594e3e427d107dd221c8b31";
 /// The event of an operation skipped because the root had no room for its
 /// result; [`force_operation_skip`] reads it back.
 pub const FORCE_OPERATION_SKIPPED_EVENT: &str = "canwu.force-supply.operation_skipped.v1";
@@ -92,6 +97,111 @@ fn force_archive_reachability(
         provider,
         manifest,
     )
+}
+
+/// Force-supply's pin participant of the resource archive
+/// ([`canwu_resource::RESOURCE_ARCHIVE_PIN_ARCHIVE`], G-140 §4). From the
+/// force-supply root it pins:
+///
+/// - for every externality intent whose saga has no
+///   `externality_outcome_source` (economy has not answered it):
+///   `Outcome(intent.operation_key)`, the `AllocationLeg` of its consumption
+///   intent's allocation, and the `Consumption` its `resource_outcome`'s
+///   `result_ref` names. Economy's externality system reads these
+///   (`canwu-economy-reference`); force-supply holds the object, so
+///   force-supply pins them, as economy's participant says too;
+/// - for every consumption intent: `ExternalCompletionParticipant` of its
+///   completion certificate's acquisition, and its `resource_outcome`'s
+///   `Outcome` once it has one;
+/// - for every terminal receipt: its `resource_outcome`'s `Outcome`.
+///
+/// Holder labels are `externality:<id>`, `intent:<id>` and
+/// `receipt:<sequence>`. Each object takes these keys while they are hot (a
+/// consumption intent's outcome and an externality's records are written in
+/// the settlement of the resource outcome), so force-supply never first
+/// holds an already archived record and needs no admission check. It reads
+/// only the force-supply root, at the resource owner's cut, at O(held
+/// objects).
+fn force_resource_archive_pins(
+    view: &SimulationView<'_>,
+    pins: &mut canwu_api::ArchivePins<'_>,
+) -> Result<(), CanwuError> {
+    use canwu_resource::ResourceTerminalRecordKeyV1 as Key;
+    let Some(record) = view.typed_domain_record(&force_supply_runtime_reference())? else {
+        return Ok(());
+    };
+    let state = record.decode_payload::<ForceSupplyRuntimeRecord>()?;
+    for externality in state.externality_intents.values() {
+        let saga = state.sagas.get(&externality.saga);
+        if saga.is_some_and(|saga| saga.externality_outcome_source.is_some()) {
+            continue;
+        }
+        let holder = force_pin_holder("externality", externality.id.as_str())?;
+        pin_force_resource_key(
+            pins,
+            &holder,
+            &Key::Outcome(externality.operation_key.clone()),
+        )?;
+        if let Some(intent) = saga.and_then(|saga| state.intents.get(&saga.intent)) {
+            pin_force_resource_key(
+                pins,
+                &holder,
+                &Key::AllocationLeg(intent.allocation.id.clone()),
+            )?;
+        }
+        if let Some(canwu_resource::ResourceRecordRefV1::Consumption(consumption)) =
+            &externality.resource_outcome.result_ref
+        {
+            pin_force_resource_key(pins, &holder, &Key::Consumption(consumption.clone()))?;
+        }
+    }
+    for intent in state.intents.values() {
+        let holder = force_pin_holder("intent", intent.id.as_str())?;
+        pin_force_resource_key(
+            pins,
+            &holder,
+            &Key::ExternalCompletionParticipant(intent.completion_certificate.acquisition.clone()),
+        )?;
+        if let Some(outcome) = &intent.resource_outcome {
+            pin_force_resource_key(pins, &holder, &Key::Outcome(outcome.operation_key.clone()))?;
+        }
+    }
+    for receipt in state.terminal_receipts.values() {
+        pin_force_resource_key(
+            pins,
+            &format!("receipt:{}", receipt.sequence),
+            &Key::Outcome(receipt.resource_outcome.operation_key.clone()),
+        )?;
+    }
+    Ok(())
+}
+
+/// Pins one resource terminal record key, by its resource archive pin key.
+fn pin_force_resource_key(
+    pins: &mut canwu_api::ArchivePins<'_>,
+    holder: &str,
+    key: &canwu_resource::ResourceTerminalRecordKeyV1,
+) -> Result<(), CanwuError> {
+    let key = canwu_resource::resource_archive_pin_key(key).map_err(|error| {
+        CanwuError::new(
+            ErrorCode::InvalidPayload,
+            format!("force-supply resource archive pin key failed: {error}"),
+        )
+    })?;
+    pins.pin(&key, holder)
+}
+
+/// The holder label of a force-supply object: `<kind>:<id>`, or, past the
+/// kernel's 128-byte label cap, `<kind>#<digest>` over that text.
+fn force_pin_holder(kind: &str, id: &str) -> Result<String, CanwuError> {
+    let label = format!("{kind}:{id}");
+    if label.len() <= 128 {
+        return Ok(label);
+    }
+    Ok(format!(
+        "{kind}#{}",
+        canonical_hash("canwu.force-supply.resource-archive-pin-holder.v1", &label)?
+    ))
 }
 
 /// The root declares identity-only dependencies: the earlier versions of
@@ -181,6 +291,10 @@ impl SimulationPlugin for ForceSupplyReferencePlugin {
 
     fn register(&self, registrar: &mut PluginRegistrar<'_>) -> Result<(), CanwuError> {
         registrar.register_archive_reachability_participant(force_archive_reachability)?;
+        registrar.register_archive_pin_participant(
+            &[canwu_resource::RESOURCE_ARCHIVE_PIN_ARCHIVE],
+            force_resource_archive_pins,
+        )?;
         registrar.register_record_schema(force_runtime_record_schema())?;
         registrar.register_command(force_supply_command_descriptor(), admit_force_operation)?;
         registrar.register_ingress(PluginIngressDescriptor {

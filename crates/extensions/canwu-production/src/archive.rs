@@ -420,6 +420,7 @@ impl PreparedProductionArchiveBatchV1 {
                     key_digest: production_archive_lookup_key_digest(&key)?,
                     blob_id,
                     ordinal,
+                    r: None,
                 })
             })
             .collect::<Result<Vec<_>, CanwuError>>()?;
@@ -839,6 +840,7 @@ impl ProductionState {
                     key_digest: production_archive_lookup_key_digest(&membership.key)?,
                     blob_id: membership.blob_id.clone(),
                     ordinal: membership.ordinal,
+                    r: None,
                 })
             })
             .collect::<Result<Vec<_>, CanwuError>>()?;
@@ -1840,6 +1842,7 @@ fn production_archive_commit_lookup_entries(
                 key_digest: production_archive_lookup_key_digest(&membership.key)?,
                 blob_id: membership.blob_id,
                 ordinal: membership.ordinal,
+                r: None,
             });
         }
     }

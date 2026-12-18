@@ -1,3 +1,5 @@
+mod archive_cache;
+mod archive_pins;
 mod boundary;
 mod boundary_window;
 mod continuation;
@@ -38,6 +40,14 @@ mod view;
 
 pub use hashing::{canonical_byte_hash, canonical_hash};
 
+pub use archive_cache::{
+    ArchiveAttachment, ArchiveObjectCache, ArchiveObjectCacheHandle, ArchiveObjectTier,
+    ArchiveScopeSlot, DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES,
+};
+pub use archive_pins::{
+    ARCHIVE_PIN_PARTICIPANT_ERROR_PREFIX, ArchivePin, ArchivePinHolder, ArchivePinSet, ArchivePins,
+    PluginArchivePinParticipant,
+};
 pub use boundary::{
     BoundaryChange, BoundaryContext, BoundaryDirective, BoundaryEmission, BoundaryEmissionKind,
     BoundaryIngressGeneration, BoundaryKnowledgeChange, BoundaryProposal, BoundaryReceipt,
@@ -1482,7 +1492,9 @@ pub struct Simulation {
     state: RuntimeState,
     schema: SchemaRegistry,
     plugins: PluginRegistry,
-    plugin_archive_provider: Arc<dyn PluginArchiveObjectProvider + Send + Sync>,
+    /// The host's archive provider and its object cache; host context,
+    /// shared by forks, never serialized.
+    archive_attachment: Arc<ArchiveAttachment>,
     sync_reaction_depth: usize,
     /// Host diagnostics outside the runtime state; see [`profile`].
     boundary_profiler: profile::BoundaryProfiler,
@@ -1778,7 +1790,7 @@ impl Simulation {
             },
             schema,
             plugins,
-            plugin_archive_provider: Arc::new(()),
+            archive_attachment: Arc::new(ArchiveAttachment::detached()),
             sync_reaction_depth: 0,
             boundary_profiler: profile::BoundaryProfiler::default(),
         };
@@ -3109,7 +3121,7 @@ impl Simulation {
             },
             schema: snapshot.schema,
             plugins,
-            plugin_archive_provider: Arc::new(()),
+            archive_attachment: Arc::new(ArchiveAttachment::detached()),
             sync_reaction_depth: 0,
             boundary_profiler: profile::BoundaryProfiler::default(),
         })
@@ -3141,8 +3153,9 @@ impl Simulation {
     }
 
     /// An independent copy of the run that shares the attached plugin archive
-    /// provider. The copy is `Send`, so a host may advance, checkpoint, or
-    /// save it on another thread.
+    /// provider and its object cache (one [`ArchiveAttachment`]). The copy is
+    /// `Send`, so a host may advance, checkpoint, or save it on another
+    /// thread.
     ///
     /// O(1): the copy shares current state and the retained journals with
     /// the run. While the fork and the original both hold the retained
@@ -3155,7 +3168,7 @@ impl Simulation {
             state: self.state.clone(),
             schema: self.schema.clone(),
             plugins: self.plugins.clone(),
-            plugin_archive_provider: Arc::clone(&self.plugin_archive_provider),
+            archive_attachment: Arc::clone(&self.archive_attachment),
             sync_reaction_depth: 0,
             boundary_profiler: profile::BoundaryProfiler::default(),
         }
@@ -3169,11 +3182,63 @@ impl Simulation {
     /// The provider must be `Send + Sync`: [`Simulation::fork`] shares it,
     /// and a fork may move to another thread and read it there while the
     /// original keeps reading it on its own thread.
+    ///
+    /// Each call makes a new [`ArchiveAttachment`]: the new provider gets a
+    /// new, empty [`ArchiveObjectCache`] at
+    /// [`DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES`], so a cache never answers for
+    /// another store. A cap set earlier with
+    /// [`Self::set_archive_object_cache_bytes`] does not carry over. Forks
+    /// made before the call keep the old attachment.
     pub fn set_plugin_archive_object_provider(
         &mut self,
         provider: Arc<dyn PluginArchiveObjectProvider + Send + Sync>,
     ) {
-        self.plugin_archive_provider = provider;
+        self.archive_attachment = Arc::new(ArchiveAttachment::attached(provider));
+    }
+
+    /// A handle on the attached store's object cache and provider, or `None`
+    /// with no store attached.
+    #[must_use]
+    pub fn archive_object_cache(&self) -> Option<ArchiveObjectCacheHandle> {
+        self.archive_attachment
+            .is_attached()
+            .then(|| ArchiveObjectCacheHandle::new(Arc::clone(&self.archive_attachment)))
+    }
+
+    /// Sets the cap of the attachment's object cache, evicting down to it
+    /// when it is lowered. The cap belongs to the attachment, so a fork's
+    /// call changes its parent's cap too. It changes no state and no answer.
+    pub fn set_archive_object_cache_bytes(&mut self, cap: u64) {
+        self.archive_attachment.set_cache_cap_bytes(cap);
+    }
+
+    /// The pins of `archive`, as the archive's owner would collect them from
+    /// a view of its own states at the run's committed cut, before anything
+    /// is staged (see [`SimulationView::archive_pins`]).
+    ///
+    /// Fails with [`ErrorCode::InvalidInput`], naming the archive, when no
+    /// active plugin owns it; a participant handler's error is returned as
+    /// it is.
+    pub fn archive_pins(&self, archive: &str) -> Result<ArchivePinSet, CanwuError> {
+        let Some(owner) = self.plugins.archive_pin_owners.get(archive) else {
+            return Err(CanwuError::new(
+                ErrorCode::InvalidInput,
+                format!("archive {archive} has no active owner plugin"),
+            ));
+        };
+        let reads = archive_pins::owned_state_reads(&self.plugins.state_owners, owner);
+        let reader = format!("{owner}.archive_pins");
+        self.owner_plugin_view(owner, &reader, &reads)
+            .archive_pins(archive)
+    }
+
+    /// Every (participant plugin, archive) pair whose archive's owner plugin
+    /// is not registered: targets that are accepted and never called. It is
+    /// computed from the registered descriptors when called; a misspelled
+    /// owner plugin name shows up here.
+    #[must_use]
+    pub fn unowned_archive_pin_targets(&self) -> BTreeSet<(String, String)> {
+        archive_pins::unowned_archive_pin_targets(&self.plugins.descriptors)
     }
 
     /// Loads one package-owned archive object from the currently attached host
@@ -3184,7 +3249,8 @@ impl Simulation {
         namespace: &str,
         object_id: &str,
     ) -> Result<Option<Vec<u8>>, CanwuError> {
-        self.plugin_archive_provider
+        self.archive_attachment
+            .provider()
             .load_plugin_archive_object(namespace, object_id)
     }
 
@@ -3402,7 +3468,7 @@ impl Simulation {
                 let handler_started = profile::handler_started(profile.as_deref_mut());
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     handler(
-                        &self.plugin_view(&reader, &descriptor.reads),
+                        &self.owner_plugin_view(plugin, &reader, &descriptor.reads),
                         context,
                         payload,
                     )

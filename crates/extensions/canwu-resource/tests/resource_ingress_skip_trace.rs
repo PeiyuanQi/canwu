@@ -438,6 +438,7 @@ fn digest_under(canwu: &Canwu, archive: &MemoryArchive, operation_key: &str) -> 
         || {
             archived_resource_operation_outcome(&root, archive, &key(operation_key))
                 .expect("archive lookup")
+                .found()
                 .expect("the key's outcome")
                 .request_digest
         },

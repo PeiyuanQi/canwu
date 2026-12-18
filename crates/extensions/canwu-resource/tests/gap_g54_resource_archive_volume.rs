@@ -249,7 +249,7 @@ fn one_archive_commit_carries_several_pages_under_a_budget_in_the_thousands() {
         assert_eq!(
             archived_resource_operation_outcome(&archived, &archive, &operation_key(index))
                 .expect("authenticated cold lookup")
-                .as_ref(),
+                .as_found(),
             Some(&outcomes[index])
         );
     }
@@ -341,7 +341,8 @@ fn a_run_passes_2048_archive_commits_and_still_resolves_its_first_operation() {
     assert!(current.outcomes.contains_key(&later.operation_key));
     assert_eq!(
         archived_resource_operation_outcome(&current, &archive, &first.operation_key)
-            .expect("authenticated cold lookup"),
+            .expect("authenticated cold lookup")
+            .found(),
         Some(first_outcome)
     );
 

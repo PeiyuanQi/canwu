@@ -61,8 +61,14 @@ const REPORT_SYSTEM: &str = "production_holder_report_publish_v1";
 const PRODUCTION_REPORT_KNOWLEDGE: &str = "holder_report";
 /// BLAKE3, lowercase hex, of `canwu-production 0.31.0 semantics: an archive
 /// horizon commit moves the archive base, archive walks stop at the base,
-/// applied archive commits are stamped while the horizon limit is set` (one
-/// line, one space after each comma and colon; G-138).
+/// applied archive commits are stamped while the horizon limit is set, it
+/// pins the archived resource records its executions and projects read for
+/// the resource archive horizon, treats an output key behind its cut as held,
+/// refuses at restore an exact resource record behind the cut, and accepts a
+/// continuation witness behind the cut by its record count` (one line, one
+/// space after each comma and colon; G-138, G-140). Before G-140 it ended at
+/// "while the horizon limit is set"
+/// (`ca46aef37a7f82776123f0f1721b15362799abeb1bd9fa81a035c0b4d512753c`).
 /// 0.28.0 hashed `canwu-production 0.28.0 semantics: an ended resource
 /// participant is acknowledged from its terminal record, a rejected resource
 /// participant is acknowledged like a released one`.
@@ -77,7 +83,7 @@ const PRODUCTION_REPORT_KNOWLEDGE: &str = "holder_report";
 /// and damaged facilities, expansion projects raise an operational facility's
 /// capacity`.
 pub const PRODUCTION_SEMANTIC_HASH: &str =
-    "ca46aef37a7f82776123f0f1721b15362799abeb1bd9fa81a035c0b4d512753c";
+    "3aee66c497f9ab6486a98965c9a2ef4ab0d805c8a30a3c12fd747672f96d570d";
 const REPORT_SCHEMA_HASH: &str = "2e84d66c85841a251a94aa15fa4fd477d29136ed31c8434c5dd61dc92156fdf8";
 static PRODUCTION_ARCHIVE_COMMIT_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
 static PRODUCTION_ARCHIVE_ACK_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
@@ -304,6 +310,10 @@ impl SimulationPlugin for ProductionPlugin {
         };
         registrar.register_knowledge_schema(report_schema.clone())?;
         registrar.register_archive_reachability_participant(production_archive_reachability)?;
+        registrar.register_archive_pin_participant(
+            &[canwu_resource::RESOURCE_ARCHIVE_PIN_ARCHIVE],
+            production_resource_archive_pins,
+        )?;
         registrar.register_command(production_command_descriptor(), admit_production_operation)?;
         registrar.register_command(
             production_batch_command_descriptor(),
@@ -2304,6 +2314,113 @@ fn production_roots_in_view(view: &SimulationView<'_>) -> Result<Vec<DomainRecor
     }
 }
 
+/// Production's pin participant of the resource archive
+/// ([`canwu_resource::RESOURCE_ARCHIVE_PIN_ARCHIVE`], G-140 §4): for every
+/// production execution and facility project any production root holds, in
+/// any lifecycle state, it pins the archived resource records production's
+/// systems, commands and restore checks read for that object:
+///
+/// - each input's `Consumption`, `Outcome` and `AllocationLeg`;
+/// - each output request's `Outcome(operation_key)` (executions);
+/// - `ExternalCompletionParticipant(completion_certificate.acquisition)`.
+///
+/// Holder labels are `execution:<id>` and `project:<id>`, prefixed
+/// `<scope>/` for a scoped root. It pins from the moment an object holds a
+/// key, hot or archived, until the object leaves its root, so a held record
+/// is carried across every cut, never cut. Production never first holds an
+/// already archived record: an object's inputs, outputs and participant are
+/// hot when it takes them, and witness creation adds no holding, so no
+/// production operation needs the admission check. It reads only the
+/// production roots, at the resource owner's cut, at O(held objects).
+fn production_resource_archive_pins(
+    view: &SimulationView<'_>,
+    pins: &mut canwu_api::ArchivePins<'_>,
+) -> Result<(), CanwuError> {
+    use canwu_resource::ResourceTerminalRecordKeyV1 as Key;
+    for record in production_roots_in_view(view)? {
+        let state = record.decode_payload::<ProductionRuntimeRecord>()?;
+        let scope = state.scope.as_ref().map(crate::ProductionScopeId::as_str);
+        for execution in state.executions.values() {
+            let holder = resource_pin_holder(scope, "execution", execution.id.as_str())?;
+            pin_resource_inputs(pins, &holder, &execution.inputs)?;
+            for request in &execution.output_requests {
+                pin_resource_key(pins, &holder, &Key::Outcome(request.operation_key.clone()))?;
+            }
+            pin_resource_key(
+                pins,
+                &holder,
+                &Key::ExternalCompletionParticipant(
+                    execution.completion_certificate.acquisition.clone(),
+                ),
+            )?;
+        }
+        for project in state.facility_projects.values() {
+            let holder = resource_pin_holder(scope, "project", project.id.as_str())?;
+            pin_resource_inputs(pins, &holder, &project.inputs)?;
+            pin_resource_key(
+                pins,
+                &holder,
+                &Key::ExternalCompletionParticipant(
+                    project.completion_certificate.acquisition.clone(),
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Pins each input's consumption, consume outcome and consumed allocation
+/// leg for `holder`.
+fn pin_resource_inputs(
+    pins: &mut canwu_api::ArchivePins<'_>,
+    holder: &str,
+    inputs: &[crate::ResourceInputBinding],
+) -> Result<(), CanwuError> {
+    use canwu_resource::ResourceTerminalRecordKeyV1 as Key;
+    for input in inputs {
+        for key in [
+            Key::Consumption(input.consumption.id.clone()),
+            Key::Outcome(input.consumption_outcome.operation_key.clone()),
+            Key::AllocationLeg(input.allocation_leg.id.clone()),
+        ] {
+            pin_resource_key(pins, holder, &key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pins one resource terminal record key, by its resource archive pin key.
+fn pin_resource_key(
+    pins: &mut canwu_api::ArchivePins<'_>,
+    holder: &str,
+    key: &canwu_resource::ResourceTerminalRecordKeyV1,
+) -> Result<(), CanwuError> {
+    let key = canwu_resource::resource_archive_pin_key(key).map_err(|error| {
+        CanwuError::new(
+            ErrorCode::InvalidPayload,
+            format!("production resource archive pin key failed: {error}"),
+        )
+    })?;
+    pins.pin(&key, holder)
+}
+
+/// The holder label of a production object: `<kind>:<id>`, prefixed
+/// `<scope>/` for a scoped root, or, past the kernel's 128-byte label cap,
+/// `<kind>#<digest>` over that text.
+fn resource_pin_holder(scope: Option<&str>, kind: &str, id: &str) -> Result<String, CanwuError> {
+    let label = match scope {
+        Some(scope) => format!("{scope}/{kind}:{id}"),
+        None => format!("{kind}:{id}"),
+    };
+    if label.len() <= 128 {
+        return Ok(label);
+    }
+    Ok(format!(
+        "{kind}#{}",
+        canonical_hash("canwu.production.resource-archive-pin-holder.v1", &label)?
+    ))
+}
+
 /// Marks every production archive object a restore, a replay, a fork, or a
 /// queued commit can still read: for every production root, the commits
 /// reachable from its archive head and from each unacknowledged retention
@@ -3078,19 +3195,24 @@ fn refuse_output_keys_held_by_resource(
     }
     let archive = ViewResourceArchive(view);
     for request in &execution.output_requests {
+        // An output key behind the resource archive horizon answers from its
+        // filter (G-140): `Found` and `BehindHorizon` both mean a resource
+        // outcome already holds the key; only `Absent` leaves it free.
         let held = resource.outcomes.contains_key(&request.operation_key)
-            || canwu_resource::archived_resource_operation_outcome(
-                &resource,
-                &archive,
-                &request.operation_key,
-            )
-            .map_err(|error| {
-                CanwuError::new(
-                    ErrorCode::InvalidArchive,
-                    format!("resource archive lookup of an output key failed: {error}"),
+            || !matches!(
+                canwu_resource::archived_resource_operation_outcome(
+                    &resource,
+                    &archive,
+                    &request.operation_key,
                 )
-            })?
-            .is_some();
+                .map_err(|error| {
+                    CanwuError::new(
+                        ErrorCode::InvalidArchive,
+                        format!("resource archive lookup of an output key failed: {error}"),
+                    )
+                })?,
+                canwu_api::ArchivedRecordV1::Absent
+            );
         if held {
             return Err(CanwuError::new(
                 ErrorCode::IdempotencyConflict,

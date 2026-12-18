@@ -135,6 +135,12 @@ pub use canwu_sim::{
     RetiredRequestRange, SettledCommandRequest, SettledDecisionRequest, SettledQueuedCommand,
     UnadmittedEvidence,
 };
+// The archive pin hook and the per-store archive object cache (G-140).
+pub use canwu_sim::{
+    ARCHIVE_PIN_PARTICIPANT_ERROR_PREFIX, ArchiveAttachment, ArchiveObjectCache,
+    ArchiveObjectCacheHandle, ArchiveObjectTier, ArchivePin, ArchivePinHolder, ArchivePinSet,
+    ArchivePins, ArchiveScopeSlot, DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES, PluginArchivePinParticipant,
+};
 // How long a tracked command request's exact outcome answers a retry (E-28).
 pub use canwu_sim::{DEFAULT_REQUEST_OUTCOME_RETENTION, MAX_REQUEST_OUTCOME_RETENTION};
 // Which domain records of a kind changed since a boundary, from the run's
@@ -1603,6 +1609,47 @@ impl Canwu {
         self.simulation.set_plugin_archive_object_provider(provider);
     }
 
+    /// A handle on the attached store's object cache and provider, or `None`
+    /// with no store attached. A host prefill reads through the handle's own
+    /// provider, so it reads only this run's store. See
+    /// [`ArchiveObjectCache`] for what may be cached.
+    #[must_use]
+    pub fn archive_object_cache(&self) -> Option<ArchiveObjectCacheHandle> {
+        self.simulation.archive_object_cache()
+    }
+
+    /// Sets the cap of the attached store's object cache (default
+    /// [`DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES`]), evicting down to it when it
+    /// is lowered. The cap belongs to the attachment, which forks share, so a
+    /// fork's call changes its parent's cap too. Attaching a provider later
+    /// starts a new cache at the default cap.
+    ///
+    /// It needs no continuation-gate wrapper: the cap changes no state and no
+    /// answer. Under the `continuation-gate` feature the shadow run keeps its
+    /// own attachment at the default cap.
+    pub fn set_archive_object_cache_bytes(&mut self, cap: u64) {
+        self.simulation.set_archive_object_cache_bytes(cap);
+    }
+
+    /// The pins of `archive`, as its owner plugin would collect them in a
+    /// boundary before anything is staged: every participant of the archive
+    /// runs against its own states at the committed cut.
+    ///
+    /// Fails with [`ErrorCode::InvalidInput`], naming the archive, when no
+    /// active plugin owns it.
+    pub fn archive_pins(&self, archive: &str) -> Result<ArchivePinSet, CanwuError> {
+        self.simulation.archive_pins(archive)
+    }
+
+    /// Every (participant plugin, archive) pair whose archive's owner plugin
+    /// is not registered, computed from the registered descriptors: targets
+    /// that are accepted and never called. An integration test that expects
+    /// every target owned asserts it is empty.
+    #[must_use]
+    pub fn unowned_archive_pin_targets(&self) -> BTreeSet<(String, String)> {
+        self.simulation.unowned_archive_pin_targets()
+    }
+
     /// Loads one opaque package archive object from the attached provider.
     /// Package integrations authenticate the bytes against their committed
     /// archive roots before use.
@@ -2615,6 +2662,43 @@ impl CompactedCanwu {
         provider: std::sync::Arc<dyn PluginArchiveObjectProvider + Send + Sync>,
     ) {
         self.simulation.set_plugin_archive_object_provider(provider);
+    }
+
+    /// A handle on the attached store's object cache and provider, or `None`
+    /// with no store attached. A host prefill reads through the handle's own
+    /// provider, so it reads only this run's store. See
+    /// [`ArchiveObjectCache`] for what may be cached.
+    #[must_use]
+    pub fn archive_object_cache(&self) -> Option<ArchiveObjectCacheHandle> {
+        self.simulation.archive_object_cache()
+    }
+
+    /// Sets the cap of the attached store's object cache (default
+    /// [`DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES`]), evicting down to it when it
+    /// is lowered. The cap belongs to the attachment, which forks share, so a
+    /// fork's call changes its parent's cap too. Attaching a provider later
+    /// starts a new cache at the default cap.
+    pub fn set_archive_object_cache_bytes(&mut self, cap: u64) {
+        self.simulation.set_archive_object_cache_bytes(cap);
+    }
+
+    /// The pins of `archive`, as its owner plugin would collect them in a
+    /// boundary before anything is staged: every participant of the archive
+    /// runs against its own states at the committed cut.
+    ///
+    /// Fails with [`ErrorCode::InvalidInput`], naming the archive, when no
+    /// active plugin owns it.
+    pub fn archive_pins(&self, archive: &str) -> Result<ArchivePinSet, CanwuError> {
+        self.simulation.archive_pins(archive)
+    }
+
+    /// Every (participant plugin, archive) pair whose archive's owner plugin
+    /// is not registered, computed from the registered descriptors: targets
+    /// that are accepted and never called. An integration test that expects
+    /// every target owned asserts it is empty.
+    #[must_use]
+    pub fn unowned_archive_pin_targets(&self) -> BTreeSet<(String, String)> {
+        self.simulation.unowned_archive_pin_targets()
     }
 
     /// Loads one opaque package archive object from the attached provider.

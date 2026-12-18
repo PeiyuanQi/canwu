@@ -86,7 +86,21 @@ pub struct SimulationView<'a> {
     pub(super) allocations: Option<&'a BTreeMap<ReservationRef, ReservationAllocation>>,
     pub(super) allowed_reservations: Option<&'a [ReservationRef]>,
     pub(super) random_session: Option<RefCell<random::RandomSession>>,
-    pub(super) plugin_archive_provider: &'a dyn super::PluginArchiveObjectProvider,
+    /// The plugin whose system, command, event system, or callback this view
+    /// is for; `None` for a view that is no plugin's. Only an archive's owner
+    /// plugin may collect its pins.
+    pub(super) plugin: Option<&'a str>,
+    /// Archive pin owners of the active plugins (archive to plugin).
+    pub(super) archive_pin_owners: &'a BTreeMap<String, String>,
+    /// Archive pin participants of the active plugins.
+    pub(super) archive_pin_participants: &'a super::archive_pins::ArchivePinParticipants,
+    /// The run's archive provider and object cache.
+    pub(super) archive_attachment: &'a super::ArchiveAttachment,
+    /// The scope slot this view borrows from its boundary; `None` for a view
+    /// that owns its own (`own_archive_scope_slot`).
+    pub(super) archive_scope_slot: Option<&'a super::ArchiveScopeSlot>,
+    /// This view's own scope slot, used when it borrows none.
+    pub(super) own_archive_scope_slot: super::ArchiveScopeSlot,
     pub(super) transitions: Option<&'a super::transitions::BoundaryTransitionLedger>,
     /// Summary of the boundary being settled, for boundary-system views.
     pub(super) current_boundary: Option<&'a super::BoundarySummary>,
@@ -104,8 +118,85 @@ impl SimulationView<'_> {
         namespace: &str,
         object_id: &str,
     ) -> Result<Option<Vec<u8>>, CanwuError> {
-        self.plugin_archive_provider
+        self.archive_attachment
+            .provider()
             .load_plugin_archive_object(namespace, object_id)
+    }
+
+    /// The attached store's object cache, or `None` with no store attached.
+    /// See [`super::ArchiveObjectCache`] for the contract of what may be
+    /// cached; [`Self::plugin_archive_object`] never reads through it.
+    #[must_use]
+    pub fn archive_object_cache(&self) -> Option<&super::ArchiveObjectCache> {
+        self.archive_attachment.cache()
+    }
+
+    /// This scope's slot: one per boundary (shared by every system view of
+    /// the boundary and by the archive pin participants they run), one per
+    /// host admission or command call, and one per detached view; never
+    /// shared between scopes, and never on the shared cache.
+    #[must_use]
+    pub fn archive_scope_slot(&self) -> &super::ArchiveScopeSlot {
+        self.archive_scope_slot
+            .unwrap_or(&self.own_archive_scope_slot)
+    }
+
+    /// The view an archive pin participant runs with: this view's state,
+    /// cut, overlays, and scope slot, scoped to `reads` (the participant's
+    /// own states), with no random session, ingress, reservations, change
+    /// reads, or pin collection of its own.
+    pub(super) fn archive_pin_participant_view<'b>(
+        &'b self,
+        plugin: &'b str,
+        reader: &'b str,
+        reads: &'b [StateKey],
+        slot: &'b super::ArchiveScopeSlot,
+    ) -> SimulationView<'b> {
+        let state = match &self.state {
+            SimulationViewState::Runtime(state) => SimulationViewState::Runtime(state),
+            SimulationViewState::Boundary {
+                current,
+                now,
+                runtime,
+            } => SimulationViewState::Boundary {
+                current,
+                now: *now,
+                runtime,
+            },
+        };
+        SimulationView {
+            state,
+            state_owners: self.state_owners,
+            record_schemas: self.record_schemas,
+            record_change_kinds: self.record_change_kinds,
+            allowed_change_reads: Some(&[]),
+            reader: Some(reader),
+            allowed_reads: Some(reads),
+            allowed_ingress: None,
+            ingress_plugin: None,
+            component_overlay: self.component_overlay,
+            proposed_components: self.proposed_components,
+            record_overlay: self.record_overlay,
+            proposed_records: self.proposed_records,
+            boundary_id: self.boundary_id,
+            proposal_evidence: self.proposal_evidence,
+            knowledge_overlay: self.knowledge_overlay,
+            knowledge_arrivals_overlay: self.knowledge_arrivals_overlay,
+            knowledge_schemas: self.knowledge_schemas,
+            knowledge_budget: self.knowledge_budget,
+            allocations: None,
+            allowed_reservations: None,
+            random_session: None,
+            plugin: Some(plugin),
+            archive_pin_owners: &super::archive_pins::NO_ARCHIVE_PIN_OWNERS,
+            archive_pin_participants: self.archive_pin_participants,
+            archive_attachment: self.archive_attachment,
+            archive_scope_slot: Some(slot),
+            own_archive_scope_slot: super::ArchiveScopeSlot::default(),
+            transitions: None,
+            current_boundary: self.current_boundary,
+            boundary_schedule_horizon: canwu_time::SimDuration::ZERO,
+        }
     }
 
     #[must_use]

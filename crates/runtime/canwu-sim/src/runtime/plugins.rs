@@ -1,3 +1,4 @@
+use super::archive_pins;
 use super::knowledge::{
     KnowledgeLimitsV1, KnowledgePublicationReservation, KnowledgePublicationReservations,
     PluginKnowledgeSchema, knowledge_publication_reservations_fit, validate_schema_set,
@@ -194,6 +195,16 @@ pub struct PluginDescriptor {
     /// wire, and so from the descriptor's bytes, when the plugin holds none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knowledge_publication_reservation: Option<KnowledgePublicationReservation>,
+    /// The archive this plugin owns for the archive pin hook
+    /// ([`PluginRegistrar::register_archive_pin_owner`]). Omitted from the
+    /// wire, and so from the descriptor's bytes, when the plugin owns none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_pin_owner: Option<String>,
+    /// The archives this plugin pins records of, sorted
+    /// ([`PluginRegistrar::register_archive_pin_participant`]). Omitted from
+    /// the wire when the plugin is no participant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive_pin_targets: Vec<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -247,6 +258,8 @@ impl Default for PluginDescriptor {
             owner_authorized_maintenance_participant: false,
             archive_reachability_participant: false,
             knowledge_publication_reservation: None,
+            archive_pin_owner: None,
+            archive_pin_targets: Vec::new(),
         }
     }
 }
@@ -482,6 +495,11 @@ pub struct PluginRegistry {
     pub(super) maintenance_participants: BTreeMap<String, OwnerAuthorizedMaintenanceParticipant>,
     pub(super) archive_reachability_participants:
         BTreeMap<String, PluginArchiveReachabilityParticipant>,
+    /// Archive pin participants of active plugins: plugin name to its sorted
+    /// targets and its handler.
+    pub(super) archive_pin_participants: archive_pins::ArchivePinParticipants,
+    /// Archive pin owners of active plugins: archive name to owner plugin.
+    pub(super) archive_pin_owners: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -593,6 +611,106 @@ impl PluginRegistrar<'_> {
             .or_default()
             .archive_reachability_participant = true;
         *self.registry = candidate;
+        Ok(())
+    }
+
+    /// Registers this plugin as the owner of `archive` for the archive pin
+    /// hook: its own views may then collect the archive's pins
+    /// ([`SimulationView::archive_pins`]). The name is part of the plugin
+    /// descriptor.
+    ///
+    /// Refused with [`ErrorCode::InvalidPluginRegistration`] when the plugin
+    /// already owns an archive, when the name is not canonical text of the
+    /// form `"{plugin}/<suffix>"` with a non-empty suffix that has no `/`,
+    /// or when another registered plugin owns it.
+    pub fn register_archive_pin_owner(&mut self, archive: &str) -> Result<(), CanwuError> {
+        let refuse = |message: String| {
+            Err(CanwuError::new(
+                ErrorCode::InvalidPluginRegistration,
+                message,
+            ))
+        };
+        if self
+            .registry
+            .descriptors
+            .get(&self.plugin)
+            .is_some_and(|descriptor| descriptor.archive_pin_owner.is_some())
+        {
+            return refuse(format!(
+                "plugin {} registered an archive pin owner twice",
+                self.plugin
+            ));
+        }
+        if let Err(message) = archive_pins::validate_owned_archive_name(&self.plugin, archive) {
+            return refuse(message);
+        }
+        if let Some(owner) = self.registry.archive_pin_owners.get(archive) {
+            return refuse(format!(
+                "archive {archive} is already owned by plugin {owner}"
+            ));
+        }
+        self.registry
+            .archive_pin_owners
+            .insert(archive.to_owned(), self.plugin.clone());
+        let descriptor = self
+            .registry
+            .descriptors
+            .entry(self.plugin.clone())
+            .or_default();
+        descriptor.name.clone_from(&self.plugin);
+        descriptor.archive_pin_owner = Some(archive.to_owned());
+        Ok(())
+    }
+
+    /// Registers this plugin as a participant of the archive pin hook for
+    /// `archives`: when an archive's owner collects its pins,
+    /// `handler` runs with a view scoped to this plugin's own states and pins
+    /// the archived records this plugin's live objects read. The sorted names
+    /// are part of the plugin descriptor.
+    ///
+    /// A name whose owner part (everything before its last `/`) names no
+    /// registered plugin is accepted and never called. Refused with
+    /// [`ErrorCode::InvalidPluginRegistration`] when the plugin already
+    /// registered a participant, when the list is empty or names an archive
+    /// twice, when a name is not canonical text of the form
+    /// `<owner plugin>/<suffix>` with a non-empty suffix, or (at the
+    /// registration of the later of the two plugins) when the plugin a name's
+    /// owner part names is registered but does not own it.
+    pub fn register_archive_pin_participant(
+        &mut self,
+        archives: &[&str],
+        handler: archive_pins::PluginArchivePinParticipant,
+    ) -> Result<(), CanwuError> {
+        let refuse = |message: String| {
+            Err(CanwuError::new(
+                ErrorCode::InvalidPluginRegistration,
+                message,
+            ))
+        };
+        if self
+            .registry
+            .archive_pin_participants
+            .contains_key(&self.plugin)
+        {
+            return refuse(format!(
+                "plugin {} registered an archive pin participant twice",
+                self.plugin
+            ));
+        }
+        let targets = match archive_pins::validate_archive_pin_targets(archives) {
+            Ok(targets) => targets,
+            Err(message) => return refuse(format!("plugin {}: {message}", self.plugin)),
+        };
+        self.registry
+            .archive_pin_participants
+            .insert(self.plugin.clone(), (targets.clone(), handler));
+        let descriptor = self
+            .registry
+            .descriptors
+            .entry(self.plugin.clone())
+            .or_default();
+        descriptor.name.clone_from(&self.plugin);
+        descriptor.archive_pin_targets = targets;
         Ok(())
     }
 
@@ -1394,6 +1512,14 @@ impl PluginRegistry {
             schema: &mut candidate_schema,
         };
         plugin.register(&mut registrar)?;
+        // The archive pin name rules across plugins, checked pairwise now
+        // that this plugin's own owner and participant calls are in: against
+        // every plugin already registered, and this one.
+        archive_pins::check_archive_pin_pairs(
+            &candidate_registry.archive_pin_participants,
+            &candidate_registry.archive_pin_owners,
+            |name| name == plugin_name || candidate_registry.active_plugins.contains(name),
+        )?;
         validate_schema_set(
             &candidate_registry.knowledge_schemas,
             &candidate_registry.knowledge_kind_owners,
@@ -1468,6 +1594,8 @@ impl PluginRegistry {
             maintenance_dependency_resolvers: BTreeMap::new(),
             maintenance_participants: BTreeMap::new(),
             archive_reachability_participants: BTreeMap::new(),
+            archive_pin_participants: BTreeMap::new(),
+            archive_pin_owners: BTreeMap::new(),
         };
         let mut previous_plugin = None;
         for mut descriptor in descriptors {
@@ -1487,6 +1615,29 @@ impl PluginRegistry {
                     ErrorCode::InvalidSnapshot,
                     "snapshot contains an invalid, unversioned, or duplicate plugin descriptor",
                 ));
+            }
+            if descriptor
+                .archive_pin_owner
+                .as_ref()
+                .is_some_and(|archive| {
+                    archive_pins::validate_owned_archive_name(&plugin, archive).is_err()
+                })
+            {
+                return invalid_snapshot("plugin archive pin owner name is invalid");
+            }
+            if !descriptor.archive_pin_targets.is_empty() {
+                let targets = descriptor
+                    .archive_pin_targets
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                if archive_pins::validate_archive_pin_targets(&targets).as_ref()
+                    != Ok(&descriptor.archive_pin_targets)
+                {
+                    return invalid_snapshot(
+                        "plugin archive pin targets are invalid or not in canonical order",
+                    );
+                }
             }
             if descriptor
                 .record_schemas

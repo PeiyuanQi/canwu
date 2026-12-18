@@ -683,7 +683,13 @@ only the latest save lineage restores. The restore checks
 save outside it whose base, head, head index, or pending handle directory
 left, with `ArchiveBehindHorizon`. A forged but consistent root can date its
 pre-activation chain as old on its first day (see the [archive horizon
-proposal](proposals/archive-horizon.md)). And a fork's seal is the fork's: it
+proposal](proposals/archive-horizon.md)). Since 0.32.0 a resource archive
+under its own archive horizon (see the resource archive, below) joins the
+same sweep:
+`resource_archive_sweep_floor` gives its floor, and
+`check_resource_archive_restore` refuses a save whose cut lies behind the
+store floor, or whose lookup index root or filter root left, with the same
+code. And a fork's seal is the fork's: it
 leaves the original's evidence and seal history alone, and the segments it
 returns belong to the fork's save. Host-side archive writes stay with the
 thread that drives the run they belong to. See [a `Send`
@@ -1279,7 +1285,8 @@ resource plugin settles archive commits and retention acknowledgements before
 its other packets, and an archive commit never fails for capacity. A restore,
 an exact replay, or a fork reads the lookup index of each archive head it
 passes, so the archive store keeps those pages, except under a production or
-fiscal archive horizon (since 0.31.0), where a sweep keeps the lookup index of
+fiscal archive horizon (since 0.31.0) or the resource archive horizon
+described below (since 0.32.0), where a sweep keeps the lookup index of
 the newest head of the latest save lineage only; an earlier head's restore
 point leaves with it (the restore checks refuse such a save with
 `ArchiveBehindHorizon`). The index functions take key
@@ -1287,6 +1294,71 @@ digests and are public, so the production archive, the fiscal archive, and
 the reference package archive keep an index in the same format under their
 own namespaces. See the
 [resource archive lookup and volume proposal](proposals/resource-archive-lookup-and-volume.md).
+
+Since 0.32.0 a root activated with `ResourceLimitsV1::archive_horizon` (a
+minimum age) gives the resource archive an archive horizon. Each applied commit is then
+dated in its maintenance receipt, and the archive keeps three things: every
+commit from the cut onward, every archived record that a live object of any
+plugin still has read for it, and a filter that answers the duplicate checks
+for the `Outcome` and `Loss` keys that left. The host may sweep the rest. An
+advance opens by drawing the refusal line at the oldest commit dated at or
+after `now − min_age`; from then on a new holding of a record archived behind
+the line is refused where it is written
+(`resource_archive_pin_admissible_in_view`). The host chooses the advance's
+target cut, no further than the previous advance's line. The plugin whose root
+holds a live object declares the archived records read for it through the
+kernel's archive pin hook (`register_archive_pin_owner`,
+`register_archive_pin_participant`, `archive_pins`); production and the two
+reference economy plugins are participants of `canwu-resource/archive`. The
+advance carries each pinned record behind the target cut into a newer commit,
+builds the filter over the records that leave, and closes in the step that
+leaves nothing to carry or build. Only the close changes a lookup answer: it
+moves the cut and the filter together. A closing step that leaves a pin out is
+recorded as a stale commit (`PinNotCarried`), never a failed boundary. Index
+entries behind the new cut read as absent at once, and later steps prune them.
+
+Every horizon commit is a step that the host prepares within a budget
+(`prepare_resource_archive_horizon`, `ResourceArchiveStepBudgetV1`: carried
+records, bytes read, and bytes written), the close included. The budget is a
+host choice and never state: the boundary checks the room (16,384 carried
+records, 64 carried blobs), never the budget. It is a target, not a bound. A
+step always takes the first unit of its work, and it sizes a unit by reading
+it, so a step passes its read limit in two ways only. A unit it had to take to
+make progress may exceed the limit; the step's reads are then held to what it
+charged for the units it took, and it takes no further unit. And the one unit
+it read and then turned down is charged and left for the next step, after
+which the step reads nothing more: a source blob with the lookup paths of its
+keys, a leaving record with the commit directories and filter pages read to
+size it, a lookup leaf, or one hot record's lookup path. Every read is charged
+exactly: blobs, commit directories, lookup pages, and filter pages;
+filter-page writes are charged as the filter extension counts them, and
+lookup-path rewrites by estimate. One step settles in each boundary when the
+host enqueues the previous step's retention acknowledgement before the next
+step.
+
+Each step lists the lookup pages and the staged filter pages it superseded
+(`superseded_lookup_pages`, `superseded_filter_pages`). Pages are
+content-addressed, so a later commit can write a listed page again: a prune
+folds a page into its parent, and a later split writes the same page under the
+same id. A host that holds page drops across commits must therefore cancel a
+pending drop when a later applied commit writes that page. The lookups return
+`ResourceArchivedRecordV1`: `Found` from the cut onward,
+`BehindHorizon(Filtered)` for an `Outcome` or `Loss` key behind it,
+`BehindHorizon(NotInWindow)` for a key of another kind that is not found once
+a cut has applied, and `Absent` only when the key was certainly never
+archived. Lookups inside a
+boundary walk the filter through a per-store object cache, which
+`prefill_resource_archive_filter_cache` warms and checks after a load. The
+prefill reads every live filter page up to the cache's cap, so its time grows
+with the filter and with what one page read costs: measured in a release build
+at 10^6 filter keys, about 0.44 s from an in-memory store and about 75 s from
+a store that reads each page from its own file. Growth
+is measured net: the change in the archive's stored bytes between two
+consecutive month-end durable saves, each taken after that month's sweep. The
+acceptance line and what it assumes (an advance every month with enough
+boundaries for all its steps, cuts that remove whole months, and a month-end
+save taken after the prune pass ends) are in the [resource archive horizon
+proposal](proposals/resource-archive-horizon.md).
 
 No packet a host application or a holder can send fails a resource boundary.
 Room is measured on the result: a refused operation needs room for its

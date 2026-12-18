@@ -1101,6 +1101,7 @@ impl FiscalState {
                     key_digest: fiscal_archive_lookup_key_digest(&membership.key)?,
                     blob_id: membership.blob_id.clone(),
                     ordinal: membership.ordinal,
+                    r: None,
                 })
             })
             .collect::<Result<Vec<_>, FiscalArchiveError>>()?;
@@ -1281,6 +1282,7 @@ impl FiscalState {
                         key_digest,
                         blob_id,
                         ordinal,
+                        r: None,
                     },
                 );
             }
@@ -1946,6 +1948,7 @@ impl PreparedFiscalArchiveBatchV1 {
                     key_digest: fiscal_archive_lookup_key_digest(&key)?,
                     blob_id,
                     ordinal,
+                    r: None,
                 })
             })
             .collect::<Result<Vec<_>, FiscalArchiveError>>()?;

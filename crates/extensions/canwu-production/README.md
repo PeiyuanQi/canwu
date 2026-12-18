@@ -311,6 +311,18 @@ package-owned archive protocol:
   `check_production_archive_restore` on every load; after a sweep only the
   latest save lineage restores. Without the limit nothing changes. The
   contract is `docs/proposals/archive-horizon.md`.
+- Since 0.32.0, under the resource archive horizon
+  (`ResourceLimitsV1::archive_horizon`), production is an archive pin
+  participant of `canwu-resource/archive`. For
+  every execution and facility project a production root holds, in any
+  lifecycle state, it pins each input's `Consumption`, `Outcome`, and
+  `AllocationLeg`, each output request's `Outcome`, and the completion
+  certificate's `ExternalCompletionParticipant`, so a horizon advance carries
+  them past every cut. An output key behind the cut counts as held, a restore
+  refuses an exact resource record behind the cut with `ArchiveBehindHorizon`,
+  and a continuation witness behind the cut is accepted by its record count. A
+  run without the resource plugin registers the participant and never calls
+  it. The contract is `docs/proposals/resource-archive-horizon.md`.
 - The maintenance receipt of an applied commit is an archive candidate, and
   the next commit archives it first, so the root holds at most one and a run
   can make any number of commits. The receipt of a stale commit is not a

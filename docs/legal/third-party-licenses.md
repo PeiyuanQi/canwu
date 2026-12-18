@@ -49,7 +49,7 @@ licenses. An `AND` means all listed terms apply to the relevant code or assets.
 | `eframe` | 0.32.3 | MIT OR Apache-2.0 |
 | `image` | 0.25.10 | MIT OR Apache-2.0 |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 |
-| `serde` | 1.0.229 | MIT OR Apache-2.0 |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 |
 | `serde_json` | 1.0.151 | MIT OR Apache-2.0 |
 
 `imbl` brings in `imbl-sized-chunks` 0.2.0 (MPL-2.0+). These two are the only

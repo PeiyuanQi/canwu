@@ -293,6 +293,19 @@ where
     Ok(Some(answer))
 }
 
+/// Answers `read` from the run's live resource root alone, with no record
+/// attached, or `None` without a resource root.
+pub(crate) fn live_root_read<H, T>(
+    canwu: &H,
+    read: impl Fn(&ResourceState) -> T,
+) -> Result<Option<T>, CanwuError>
+where
+    H: canwu_api::CanwuRun + ?Sized,
+    T: PartialEq + std::fmt::Debug,
+{
+    targeted_read(canwu, |_| Ok(()), read)
+}
+
 /// The current allocation leg with this ID. It reads the live root and the
 /// leg's bucket, not the whole root. Takes either runtime handle,
 /// [`canwu_api::Canwu`] or [`canwu_api::CompactedCanwu`].
@@ -524,7 +537,9 @@ pub fn resource_completion_status<H: canwu_api::CanwuRun + ?Sized>(
 ///
 /// [`ErrorCode::InvalidArchive`] when `store` cannot serve the participant's
 /// archive record (missing, forged, or malformed), and the reader's errors
-/// when the root cannot be read.
+/// when the root cannot be read. [`ErrorCode::ArchiveBehindHorizon`] when the
+/// participant left the window behind an archive horizon (G-140), or a chain
+/// object is missing under the horizon limit.
 pub fn resource_external_completion_participant<H: canwu_api::CanwuRun + ?Sized>(
     canwu: &H,
     store: &dyn crate::ResourceArchiveStore,
@@ -542,16 +557,26 @@ pub fn resource_external_completion_participant<H: canwu_api::CanwuRun + ?Sized>
     {
         return Ok(Some(participant.clone()));
     }
-    let archive_error =
-        |error: ResourceError| CanwuError::new(ErrorCode::InvalidArchive, error.to_string());
+    let archive_error = |error: ResourceError| match error {
+        ResourceError::ArchiveBehindHorizon(message) => {
+            CanwuError::new(ErrorCode::ArchiveBehindHorizon, message)
+        }
+        error => CanwuError::new(ErrorCode::InvalidArchive, error.to_string()),
+    };
     match crate::archived_resource_terminal_record(state, store, &key).map_err(archive_error)? {
-        None => Ok(None),
-        Some(crate::ResourceTerminalArchiveRecordV1 {
+        canwu_api::ArchivedRecordV1::Absent => Ok(None),
+        canwu_api::ArchivedRecordV1::BehindHorizon(behind) => Err(CanwuError::new(
+            ErrorCode::ArchiveBehindHorizon,
+            format!(
+                "resource external completion participant is behind the archive horizon: {behind:?}"
+            ),
+        )),
+        canwu_api::ArchivedRecordV1::Found(crate::ResourceTerminalArchiveRecordV1 {
             payload:
                 crate::ResourceTerminalArchivePayloadV1::ExternalCompletionParticipant(participant),
             ..
         }) => Ok(Some(participant)),
-        Some(_) => Err(CanwuError::new(
+        canwu_api::ArchivedRecordV1::Found(_) => Err(CanwuError::new(
             ErrorCode::InvalidArchive,
             "resource archived participant membership has the wrong typed payload",
         )),

@@ -363,6 +363,77 @@ impl ResourceArchiveStore for GrainArchiveStore {
     }
 }
 
+/// For tests only: test-only setup of a [`GrainHarness`], read by
+/// [`GrainHarness::with_test_options`]. The default sets up nothing. Only
+/// built with the `test-support` feature, which is off by default, so no
+/// host can build a run with it (CM Design's D3).
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct GrainHarnessTestOptions {
+    /// The resource root's limits, for example with an archive horizon
+    /// limit; `None` keeps [`ResourceLimitsV1::canonical`].
+    pub resource_limits: Option<ResourceLimitsV1>,
+    /// How many synthetic sealed externality outcomes the economy root
+    /// starts with, each with its provider record. They name no force-supply
+    /// intent, so the force-supply root holds none of them hot and an
+    /// economy archive commit may take them. A test sets the economy's
+    /// `max_operation_outcomes` to this count to hold every externality
+    /// outcome slot full until such a commit.
+    pub seeded_externality_outcomes: usize,
+}
+
+/// For tests only: puts `count` synthetic sealed externality outcomes in
+/// `economy` and returns their provider records, as the externality system
+/// writes them (revision and record version 1).
+fn seed_externality_outcomes(
+    economy: &mut EconomyReferenceStateV1,
+    count: usize,
+) -> Result<Vec<canwu_api::DomainRecord>, GrainLoopError> {
+    let mut records = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut outcome = canwu_force_supply_reference::EconomyExternalityOutcomeVersionV1 {
+            id: canwu_force_supply_reference::ExternalityOutcomeId::new(format!(
+                "canwu.economy-reference:externality-outcome:test-seed-{index:05}"
+            ))?,
+            revision: 1,
+            intent: canwu_force_supply_reference::ForceExternalityIntentId::new(format!(
+                "canwu.force-supply-reference:externality:test-seed-{index:05}"
+            ))?,
+            disposition: canwu_force_supply_reference::ExternalityOutcomeDisposition::NotApplicable,
+            expected_target: DomainRecordVersionRef {
+                record: economy_reference_runtime_reference().into_untyped(),
+                version: 1,
+                established_by: canwu_api::DomainRecordVersionSource::InitialScenario,
+            },
+            resulting_target_revision: None,
+            blocker: Some("seeded by a test".to_owned()),
+            semantic_digest: String::new(),
+        };
+        outcome.semantic_digest = canonical_hash(
+            "canwu.force-supply.economy-externality-outcome.v1",
+            &outcome,
+        )?;
+        let draft = canwu_api::DomainRecordDraft::from_typed(
+            canwu_force_supply_reference::force_externality_outcome_reference(&outcome.id),
+            &outcome,
+        )?;
+        records.push(canwu_api::DomainRecord {
+            reference: draft.reference,
+            owner: crate::PLUGIN_NAME.to_owned(),
+            class: canwu_api::DomainRecordClass::Record,
+            version: outcome.revision,
+            lifecycle: canwu_api::DomainRecordLifecycle::Active,
+            payload: draft.payload,
+            references: draft.references,
+        });
+        economy
+            .externality_outcomes
+            .insert(outcome.id.clone(), outcome);
+    }
+    Ok(records)
+}
+
 /// Real Canwu-backed grain integration harness.
 ///
 /// It is `Send`. A [`fork`](Self::fork) shares the harness's archive store,
@@ -407,10 +478,43 @@ impl GrainHarness {
     /// The harness with other limits for its economy and force-supply roots,
     /// for tests that drive a root to one of its bounds.
     #[doc(hidden)]
-    #[allow(clippy::too_many_lines)]
     pub fn with_limits(
         economy_limits: crate::EconomyReferenceLimitsV1,
         force_limits: canwu_force_supply_reference::ForceSupplyReferenceLimitsV1,
+    ) -> Result<Self, GrainLoopError> {
+        Self::build(economy_limits, force_limits, None, 0)
+    }
+
+    /// For tests only: the harness with other limits for its economy and
+    /// force-supply roots and the test-only setup of `options` (the resource
+    /// root's limits, seeded economy externality outcomes). It is not a
+    /// supported way to build a run, and only exists with the `test-support`
+    /// feature (off by default; CM Design's D3).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_test_options(
+        economy_limits: crate::EconomyReferenceLimitsV1,
+        force_limits: canwu_force_supply_reference::ForceSupplyReferenceLimitsV1,
+        options: &GrainHarnessTestOptions,
+    ) -> Result<Self, GrainLoopError> {
+        Self::build(
+            economy_limits,
+            force_limits,
+            options.resource_limits,
+            options.seeded_externality_outcomes,
+        )
+    }
+
+    /// The harness: `resource_limits` (`None` keeps the canonical limits)
+    /// and `seeded_externality_outcomes` are test-only setup, reached only
+    /// through [`Self::with_test_options`]; every other caller passes `None`
+    /// and 0.
+    #[allow(clippy::too_many_lines)]
+    fn build(
+        economy_limits: crate::EconomyReferenceLimitsV1,
+        force_limits: canwu_force_supply_reference::ForceSupplyReferenceLimitsV1,
+        resource_limits: Option<ResourceLimitsV1>,
+        seeded_externality_outcomes: usize,
     ) -> Result<Self, GrainLoopError> {
         let compiled = compile_content_pack(&synthetic_grain_fixture())?;
         let mut force_state = ForceSupplyStateV1::from_compiled_content(compiled.clone())?;
@@ -439,7 +543,8 @@ impl GrainHarness {
         let granary_account = ResourceAccountId::new("canwu.economy-reference:account:z-granary")?;
         let army_account = ResourceAccountId::new("canwu.economy-reference:account:a-field-force")?;
 
-        let mut resources = ResourceState::empty(ResourceLimitsV1::canonical())?;
+        let mut resources =
+            ResourceState::empty(resource_limits.unwrap_or_else(ResourceLimitsV1::canonical))?;
         resources.install_run_budget(completion_budget(&manager, &force_holder)?)?;
         resources.install_unit(ResourceUnitRevision {
             id: food.unit_revision.clone(),
@@ -705,6 +810,7 @@ impl GrainHarness {
                 .insert(grant.id.clone(), grant);
         }
         force_state.validate()?;
+        let seeded = seed_externality_outcomes(&mut economy_state, seeded_externality_outcomes)?;
 
         let scenario = Scenario::new(
             SimTime::EPOCH,
@@ -723,6 +829,7 @@ impl GrainHarness {
                     economy_state.into_initial_record()?,
                     force_state.into_initial_record()?,
                 ])
+                .chain(seeded)
                 .collect(),
         );
         let mut canwu = new_canwu(0x0047_5241_494e, scenario)?;
@@ -761,6 +868,49 @@ impl GrainHarness {
         &self,
     ) -> Arc<dyn canwu_force_supply_reference::PackageArchiveStore + Send + Sync> {
         self.archive_store.clone()
+    }
+
+    /// For tests only (`test-support` feature): the harness's archive store
+    /// as a resource archive store, for tests that drive resource archive
+    /// commits and horizon steps themselves. It is the store the run reads
+    /// its archives from.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resource_archive_store(&self) -> Arc<dyn ResourceArchiveStore + Send + Sync> {
+        self.archive_store.clone()
+    }
+
+    /// For tests only (`test-support` feature): a host's sweep of the
+    /// resource archive, filter pages included. Deletes every object of the
+    /// resource archive namespaces that the run's archive reachability
+    /// manifest does not keep, and returns how many it deleted. Other
+    /// archives' objects are left as they are.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn sweep_resource_archive(&mut self) -> Result<usize, GrainLoopError> {
+        const RESOURCE_NAMESPACES: [&str; 6] = [
+            canwu_resource::RESOURCE_ARCHIVE_BLOB_NAMESPACE,
+            canwu_resource::RESOURCE_ARCHIVE_MEMBERSHIP_PAGE_NAMESPACE,
+            canwu_resource::RESOURCE_ARCHIVE_TEMPORAL_PAGE_NAMESPACE,
+            canwu_resource::RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE,
+            canwu_resource::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
+            canwu_resource::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
+        ];
+        let manifest = self.canwu.archive_reachability_manifest(
+            &[],
+            &canwu_api::StatePageRetentionLedger::default(),
+            &(),
+            self.archive_store.as_ref(),
+        )?;
+        let keep = canwu_api::archive_sweep_keep_set(&manifest, &[])?;
+        let mut objects = lock(&self.archive_store.objects);
+        let before = objects.len();
+        objects.retain(|(namespace, id), _| {
+            !RESOURCE_NAMESPACES.contains(&namespace.as_str())
+                || keep.get(namespace).is_some_and(|ids| ids.contains(id))
+        });
+        Ok(before - objects.len())
     }
 
     pub fn snapshot_json(&self) -> Result<String, GrainLoopError> {

@@ -410,6 +410,9 @@ impl Simulation {
             evidence.record_changes.push(change);
         }
         release_domain_record_markers(&mut self.state, &maintenance_released_markers);
+        // One archive scope slot for the whole boundary, lent to every system
+        // view of it and to the pin participants those views run.
+        let archive_scope_slot = super::ArchiveScopeSlot::default();
         for phase in BoundaryPhase::ALL {
             // Profiled time between and around the systems of a phase is
             // staging; each system's dispatch, commits, and knowledge work
@@ -524,7 +527,12 @@ impl Simulation {
                     allocations: Some(&allocations),
                     allowed_reservations: Some(&registered.contract.reservation_reads),
                     random_session: Some(RefCell::new(random_session)),
-                    plugin_archive_provider: self.plugin_archive_provider.as_ref(),
+                    plugin: Some(&registered.plugin),
+                    archive_pin_owners: &self.plugins.archive_pin_owners,
+                    archive_pin_participants: &self.plugins.archive_pin_participants,
+                    archive_attachment: self.archive_attachment.as_ref(),
+                    archive_scope_slot: Some(&archive_scope_slot),
+                    own_archive_scope_slot: super::ArchiveScopeSlot::default(),
                     transitions: Some(&transition_ledger),
                     current_boundary: Some(&current_boundary),
                     boundary_schedule_horizon: registered.contract.boundary_schedule_horizon,

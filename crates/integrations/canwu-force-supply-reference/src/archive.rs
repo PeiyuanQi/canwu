@@ -948,6 +948,7 @@ fn lookup_entries<K: Serialize>(
                 key_digest: package_archive_lookup_key_digest(domain, &membership.key)?,
                 blob_id: membership.blob_id.clone(),
                 ordinal: membership.ordinal,
+                r: None,
             })
         })
         .collect::<Result<Vec<_>, CanwuError>>()?;

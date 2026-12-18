@@ -89,7 +89,18 @@ pub const RESOURCE_REPORT_KNOWLEDGE: &str = "resource_report";
 /// locks follow those records while a member waits, a refused member is
 /// refused alone, a demand closure or transfer link past what its member
 /// reserved is refused alone, a release frees at once the targets only
-/// released members name` (one line, one space after each comma and colon).
+/// released members name, a root with the archive horizon limit dates each
+/// applied commit in its receipt and keeps a commit revision on each lookup
+/// entry, a horizon step draws an aged line that refuses new holdings behind
+/// it, carries the pinned records behind its target cut forward in budgeted
+/// chunks from a carry set it keeps in its state and reconciles with the pins
+/// in every boundary while the advance is open, builds a filter of the cut
+/// outcomes and losses, prunes stale index entries in budget, and at its close
+/// moves the cut and the filter together after checking every pin against the
+/// kept carry set before the commit, and a lookup behind the cut answers from
+/// that filter` (one line, one space after each
+/// comma and colon). Before G-140 it ended at "released members name"
+/// (`d4e29955e8b7dc765986c0fbf8f020d562f2d7a3f1c197f2827a6b1cb9d89b9b`).
 /// 0.28.0 hashed
 /// `canwu-resource plugin semantic hash 0.28.0: ended external completion
 /// participants retire to the archive, steps of participants the live root
@@ -101,7 +112,7 @@ pub const RESOURCE_REPORT_KNOWLEDGE: &str = "resource_report";
 /// `canwu-resource plugin semantic hash 0.26.0: run budget partitions in live
 /// buckets, host run budget revision`.
 pub const RESOURCE_SEMANTIC_HASH: &str =
-    "d4e29955e8b7dc765986c0fbf8f020d562f2d7a3f1c197f2827a6b1cb9d89b9b";
+    "0bc05b802c143b0c9e200a50039259cdc7b02f9a6ff3759a4404b56d9836f725";
 
 const RESOURCE_REPORT_SCHEMA_HASH: &str =
     "2e271b9ea79404e662ba51360ce8061421ae896c1e70b09e99feb8d0de01a007";
@@ -339,7 +350,7 @@ mod archive_reads {
     }
 }
 
-struct ViewResourceArchiveProvider<'a>(&'a SimulationView<'a>);
+pub(crate) struct ViewResourceArchiveProvider<'a>(pub(crate) &'a SimulationView<'a>);
 
 impl crate::ResourceArchiveStore for ViewResourceArchiveProvider<'_> {
     fn store_resource_archive_object(
@@ -385,29 +396,145 @@ impl crate::ResourceArchiveStore for ViewResourceArchiveProvider<'_> {
     }
 }
 
+/// The filter pages of an in-boundary lookup (G-140, §6): the root through
+/// the view's provider once per scope, kept in the scope slot by its id;
+/// every page below it through the run's object cache, read through the
+/// provider and checked on a miss.
+struct ViewFilterPages<'a>(&'a SimulationView<'a>);
+
+impl crate::filter::FilterPages for ViewFilterPages<'_> {
+    fn root(
+        &self,
+        id: &str,
+    ) -> Result<std::sync::Arc<crate::filter::DecodedFilterPage>, crate::ResourceError> {
+        let slot = self.0.archive_scope_slot();
+        if let Some(cached) = slot
+            .get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id)
+            .and_then(|value| value.downcast::<crate::horizon::CachedFilterPage>().ok())
+        {
+            return Ok(cached.page.clone());
+        }
+        let (_, decoded, _) =
+            crate::filter::load_filter_page(&ViewResourceArchiveProvider(self.0), id, "")?;
+        let page = std::sync::Arc::new(decoded);
+        slot.insert(
+            crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
+            id,
+            std::sync::Arc::new(crate::horizon::CachedFilterPage {
+                prefix: String::new(),
+                page: page.clone(),
+            }),
+        );
+        Ok(page)
+    }
+
+    fn page(
+        &self,
+        id: &str,
+        prefix: &str,
+    ) -> Result<std::sync::Arc<crate::filter::DecodedFilterPage>, crate::ResourceError> {
+        let cache = self.0.archive_object_cache();
+        if let Some(cached) = cache
+            .and_then(|cache| cache.get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id))
+            .and_then(|value| value.downcast::<crate::horizon::CachedFilterPage>().ok())
+            .filter(|cached| cached.prefix == prefix)
+        {
+            return Ok(cached.page.clone());
+        }
+        let (_, decoded, _) =
+            crate::filter::load_filter_page(&ViewResourceArchiveProvider(self.0), id, prefix)?;
+        let bytes = decoded.decoded_bytes();
+        let page = std::sync::Arc::new(decoded);
+        if let Some(cache) = cache {
+            cache.insert_in_tier(
+                crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
+                id,
+                std::sync::Arc::new(crate::horizon::CachedFilterPage {
+                    prefix: prefix.to_owned(),
+                    page: page.clone(),
+                }),
+                bytes,
+                crate::horizon::filter_page_tier(&page),
+            );
+        }
+        Ok(page)
+    }
+}
+
+/// The archive's answer for `key` in a boundary or in command admission:
+/// the window through the view's provider, then the horizon filter through
+/// the scope slot and the object cache.
+fn archived_record_in_view(
+    view: &SimulationView<'_>,
+    state: &crate::ResourceState,
+    key: &crate::ResourceTerminalRecordKeyV1,
+) -> Result<
+    crate::ResourceArchivedRecordV1<crate::ResourceTerminalArchiveRecordV1>,
+    crate::ResourceError,
+> {
+    crate::horizon::lookup_terminal_record(
+        state,
+        &ViewResourceArchiveProvider(view),
+        &ViewFilterPages(view),
+        key,
+    )
+}
+
+/// [`archived_record_in_view`] for an operation key's outcome.
+fn archived_outcome_in_view(
+    view: &SimulationView<'_>,
+    state: &crate::ResourceState,
+    operation_key: &crate::ResourceOperationKey,
+) -> Result<crate::ResourceArchivedRecordV1<crate::ResourceOperationOutcome>, CanwuError> {
+    if state.archive_head.directory_root.is_none() {
+        return Ok(canwu_api::ArchivedRecordV1::Absent);
+    }
+    archived_record_in_view(
+        view,
+        state,
+        &crate::ResourceTerminalRecordKeyV1::Outcome(operation_key.clone()),
+    )
+    .and_then(crate::outcome_answer)
+    .map_err(archive_read_error)
+}
+
+/// A failed archive read in a boundary or in command admission: a missing,
+/// forged or malformed window page or horizon filter page is
+/// [`ErrorCode::InvalidArchive`], whatever cache was warm (G-140, test 27);
+/// a read behind the store floor stays
+/// [`ErrorCode::ArchiveBehindHorizon`].
+fn archive_read_error(error: crate::ResourceError) -> CanwuError {
+    match error {
+        crate::ResourceError::ArchiveBehindHorizon(_) => resource_canwu_error(error),
+        error => CanwuError::new(ErrorCode::InvalidArchive, error.to_string()),
+    }
+}
+
+/// Whether the archive answers this request already: `true` when it holds
+/// the request's own outcome (in the window, or behind the horizon with an
+/// equal 64-bit request digest); `IdempotencyConflict` when the key holds
+/// another request's.
 fn archived_operation_outcome(
     view: &SimulationView<'_>,
     state: &crate::ResourceState,
     request: &ResourceOperationRequestV1,
     request_digest: &str,
-) -> Result<Option<crate::ResourceOperationOutcome>, CanwuError> {
-    if state.archive_head.directory_root.is_none() {
-        return Ok(None);
-    }
-    let provider = ViewResourceArchiveProvider(view);
-    let Some(outcome) =
-        crate::archived_resource_operation_outcome(state, &provider, &request.operation_key())
-            .map_err(resource_canwu_error)?
-    else {
-        return Ok(None);
+) -> Result<bool, CanwuError> {
+    use canwu_api::ArchivedRecordV1 as Answer;
+    let same = match archived_outcome_in_view(view, state, &request.operation_key())? {
+        Answer::Found(outcome) => outcome.request_digest == request_digest,
+        Answer::BehindHorizon(behind @ crate::ResourceArchiveBehindHorizonV1::Filtered { .. }) => {
+            behind.same_request(request_digest)
+        }
+        Answer::BehindHorizon(_) | Answer::Absent => return Ok(false),
     };
-    if outcome.request_digest != request_digest {
+    if !same {
         return Err(CanwuError::new(
             ErrorCode::IdempotencyConflict,
             "archived resource operation key was reused with a different request",
         ));
     }
-    Ok(Some(outcome))
+    Ok(true)
 }
 
 /// Reads, in a boundary system or in command admission, the external
@@ -458,9 +585,9 @@ pub fn external_completion_participant_in_view(
     if state.archive_head.directory_root.is_none() {
         return Ok(None);
     }
-    let Some(record) =
-        crate::archived_resource_terminal_record(&state, &ViewResourceArchiveProvider(view), &key)
-            .map_err(|error| CanwuError::new(ErrorCode::InvalidArchive, error.to_string()))?
+    // A participant behind the horizon reads as none (G-140, §6).
+    let canwu_api::ArchivedRecordV1::Found(record) = archived_record_in_view(view, &state, &key)
+        .map_err(|error| CanwuError::new(ErrorCode::InvalidArchive, error.to_string()))?
     else {
         return Ok(None);
     };
@@ -496,6 +623,7 @@ fn operation_key_holder(
     request: &ResourceOperationRequestV1,
     request_digest: &str,
 ) -> Result<OperationKeyHolder, CanwuError> {
+    use canwu_api::ArchivedRecordV1 as Answer;
     let operation_key = request.operation_key();
     if let Some(outcome) = state.outcomes.get(&operation_key) {
         return Ok(if outcome.request_digest == request_digest {
@@ -507,16 +635,22 @@ fn operation_key_holder(
     if state.archive_head.directory_root.is_none() {
         return Ok(OperationKeyHolder::Nobody);
     }
-    let provider = ViewResourceArchiveProvider(view);
     Ok(
-        match crate::archived_resource_operation_outcome(state, &provider, &operation_key)
-            .map_err(resource_canwu_error)?
-        {
-            None => OperationKeyHolder::Nobody,
-            Some(outcome) if outcome.request_digest == request_digest => {
+        match archived_outcome_in_view(view, state, &operation_key)? {
+            Answer::Found(outcome) if outcome.request_digest == request_digest => {
                 OperationKeyHolder::ThisRequestInArchive
             }
-            Some(_) => OperationKeyHolder::AnotherRequest,
+            Answer::Found(_) => OperationKeyHolder::AnotherRequest,
+            Answer::BehindHorizon(
+                behind @ crate::ResourceArchiveBehindHorizonV1::Filtered { .. },
+            ) => {
+                if behind.same_request(request_digest) {
+                    OperationKeyHolder::ThisRequestInArchive
+                } else {
+                    OperationKeyHolder::AnotherRequest
+                }
+            }
+            Answer::BehindHorizon(_) | Answer::Absent => OperationKeyHolder::Nobody,
         },
     )
 }
@@ -539,16 +673,13 @@ fn lease_identity_refusal(
     };
     let taken = match state.outcomes.get(&key) {
         Some(outcome) => applied(outcome),
-        None => {
-            state.archive_head.directory_root.is_some()
-                && crate::archived_resource_operation_outcome(
-                    state,
-                    &ViewResourceArchiveProvider(view),
-                    &key,
-                )
-                .map_err(resource_canwu_error)?
-                .is_some_and(|outcome| applied(&outcome))
-        }
+        None => match archived_outcome_in_view(view, state, &key)? {
+            canwu_api::ArchivedRecordV1::Found(outcome) => applied(&outcome),
+            canwu_api::ArchivedRecordV1::BehindHorizon(
+                crate::ResourceArchiveBehindHorizonV1::Filtered { applied, .. },
+            ) => applied,
+            _ => false,
+        },
     };
     Ok(taken.then(crate::lease_identity_taken))
 }
@@ -654,13 +785,23 @@ fn loss_identity_refusal(
     if state.losses.contains_key(loss_id) || state.archive_head.directory_root.is_none() {
         return Ok(None);
     }
-    let archived = crate::archived_resource_terminal_record(
+    // A loss behind the horizon took its identity too (G-140, §6).
+    let archived = archived_record_in_view(
+        view,
         state,
-        &ViewResourceArchiveProvider(view),
         &crate::ResourceTerminalRecordKeyV1::Loss(loss_id.clone()),
     )
-    .map_err(resource_canwu_error)?;
-    Ok(archived.is_some().then(|| {
+    // A broken archive read is `InvalidArchive`, as at every other lookup
+    // (code review r2, m4).
+    .map_err(archive_read_error)?;
+    let taken = matches!(
+        archived,
+        canwu_api::ArchivedRecordV1::Found(_)
+            | canwu_api::ArchivedRecordV1::BehindHorizon(
+                crate::ResourceArchiveBehindHorizonV1::Filtered { .. }
+            )
+    );
+    Ok(taken.then(|| {
         crate::ResourceError::IdempotencyConflict(
             "resource loss identity was already used by an archived loss".to_owned(),
         )
@@ -716,6 +857,11 @@ fn resource_archive_reachability(
     if let Some(record) = view.typed_domain_record(&resource_runtime_reference())? {
         // The archive head and retention handles are in the live root.
         let state = crate::decode_live_root(record)?;
+        // Under the archive horizon limit marking stops at each start's cut
+        // (G-140, §7).
+        if state.limits.archive_horizon.is_some() {
+            return resource_archive_reachability_limited(&provider, manifest, &state, roots);
+        }
         if let Some(root) = &state.archive_head.directory_root {
             roots.insert(root.clone());
             live.insert(root.clone());
@@ -795,6 +941,130 @@ fn resource_archive_reachability(
     Ok(())
 }
 
+/// Marking under the archive horizon limit (G-140, §7): directories, blobs
+/// (carried ones included), membership and temporal pages from each start
+/// (the head, queued commits, unacknowledged handles) back to the cut its
+/// own directory names; lookup and filter pages for the starts only, with an
+/// open advance's staged filter. A missing chain object is
+/// [`ErrorCode::ArchiveBehindHorizon`]: the store may have been swept past
+/// it.
+fn resource_archive_reachability_limited(
+    provider: &PluginResourceArchiveProvider<'_>,
+    manifest: &mut ArchiveReachabilityManifest,
+    state: &crate::ResourceState,
+    queued: std::collections::BTreeSet<String>,
+) -> Result<(), CanwuError> {
+    let error = |error: crate::ResourceError| match error {
+        crate::ResourceError::NotFound(message) => {
+            CanwuError::new(ErrorCode::ArchiveBehindHorizon, message)
+        }
+        error => resource_canwu_error(error),
+    };
+    let mut starts = queued;
+    if let Some(root) = &state.archive_head.directory_root {
+        starts.insert(root.clone());
+    }
+    starts.extend(
+        state
+            .archive_retention_handles
+            .values()
+            .map(|handle| handle.directory_root.clone()),
+    );
+    let mut authenticated = std::collections::BTreeSet::new();
+    let mut lookup_pages = std::collections::BTreeSet::new();
+    let mut filter_pages = std::collections::BTreeSet::new();
+    let mut filter_roots: Vec<String> = state
+        .archive_horizon
+        .iter()
+        .flat_map(|horizon| {
+            horizon.filter_root.iter().cloned().chain(
+                horizon
+                    .advance
+                    .iter()
+                    .filter_map(|advance| advance.staged_filter_root.clone()),
+            )
+        })
+        .collect();
+    for start in &starts {
+        let mut next = Some(start.clone());
+        let mut stop = None;
+        let mut first = true;
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(root) = next {
+            if !visited.insert(root.clone()) {
+                return Err(CanwuError::new(
+                    ErrorCode::InvalidArchive,
+                    "resource archive directory chain is cyclic",
+                ));
+            }
+            let directory =
+                crate::load_resource_archive_directory(provider, &root).map_err(error)?;
+            if authenticated.insert(root.clone()) {
+                crate::authenticate_resource_archive_directory(provider, &directory)
+                    .map_err(error)?;
+            }
+            if first {
+                first = false;
+                stop = directory
+                    .horizon
+                    .as_ref()
+                    .and_then(|horizon| horizon.cut.as_ref())
+                    .map(|cut| cut.directory_root.clone());
+                crate::collect_resource_archive_lookup_pages(
+                    provider,
+                    &directory.lookup_root,
+                    "",
+                    true,
+                    &mut lookup_pages,
+                )
+                .map_err(error)?;
+                if let Some(horizon) = &directory.horizon {
+                    filter_roots.extend(horizon.filter_root.iter().cloned());
+                    filter_roots.extend(horizon.staged_filter_root.iter().cloned());
+                }
+            }
+            manifest.insert_plugin_object(
+                crate::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
+                root.clone(),
+            );
+            for page in &directory.membership_pages {
+                manifest.insert_plugin_object(
+                    crate::RESOURCE_ARCHIVE_MEMBERSHIP_PAGE_NAMESPACE,
+                    page.clone(),
+                );
+            }
+            for page in &directory.temporal_pages {
+                manifest.insert_plugin_object(
+                    crate::RESOURCE_ARCHIVE_TEMPORAL_PAGE_NAMESPACE,
+                    page.clone(),
+                );
+            }
+            for blob in directory
+                .blob_ids
+                .iter()
+                .chain(directory.carried.iter().flat_map(|carried| &carried.blobs))
+            {
+                manifest.insert_plugin_object(crate::RESOURCE_ARCHIVE_BLOB_NAMESPACE, blob.clone());
+            }
+            next = if stop.as_ref() == Some(&root) {
+                None
+            } else {
+                directory.previous_root.clone()
+            };
+        }
+    }
+    for root in filter_roots {
+        crate::filter::collect_filter_pages(provider, &root, &mut filter_pages).map_err(error)?;
+    }
+    for page in lookup_pages {
+        manifest.insert_plugin_object(crate::RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE, page);
+    }
+    for page in filter_pages {
+        manifest.insert_plugin_object(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, page);
+    }
+    Ok(())
+}
+
 impl SimulationPlugin for ResourcePlugin {
     fn name(&self) -> &'static str {
         PLUGIN_NAME
@@ -825,6 +1095,9 @@ impl SimulationPlugin for ResourcePlugin {
             EventAudience::AffectedActors,
         )?;
         registrar.register_archive_reachability_participant(resource_archive_reachability)?;
+        // The resource archive's pin hook (G-140): a closing horizon step
+        // collects the pins of its archive.
+        registrar.register_archive_pin_owner(crate::RESOURCE_ARCHIVE_PIN_ARCHIVE)?;
 
         // The administrative domain-record read lets admission resolve an
         // access grant's application authority evidence of any record kind.
@@ -1219,7 +1492,7 @@ fn admit_resource_command_on(
     let request_digest =
         crate::canonical_digest("canwu.resource.operation-request.v1", &value.request)
             .map_err(resource_canwu_error)?;
-    if archived_operation_outcome(view, state, &value.request, &request_digest)?.is_some() {
+    if archived_operation_outcome(view, state, &value.request, &request_digest)? {
         return Ok(Vec::new());
     }
     validate_resource_authority(view, context, value, state)?;
@@ -2317,7 +2590,24 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
             RESOURCE_ARCHIVE_COMMIT_INGRESS => {
                 let commit: crate::VerifiedResourceArchiveCommitV1 =
                     decode(payload, "verified resource archive commit")?;
-                let receipt = work.apply_archive_commit(&commit)?;
+                // An opening horizon step's check reads the receipts its
+                // line and cut name (G-140, §5): a receipt still hot is
+                // attached before the check reads it, and one archived is
+                // read from the index.
+                if let Some(open) = commit.horizon.as_ref().and_then(|step| step.open.as_ref()) {
+                    work.attach(
+                        std::iter::once(open.line_receipt_sequence)
+                            .chain(open.line_previous_receipt_sequence)
+                            .chain(open.cut_receipt_sequence)
+                            .map(crate::ResourceTerminalRecordKeyV1::ArchiveMaintenanceReceipt),
+                    )?;
+                }
+                let receipt = work.apply_archive_commit(
+                    &commit,
+                    &ViewResourceArchiveProvider(view),
+                    context.at,
+                    &mut || view.archive_pins(crate::RESOURCE_ARCHIVE_PIN_ARCHIVE),
+                )?;
                 // An expiry skipped for want of room resumes once a commit
                 // makes room: the tick of every kind replaces an
                 // external-only one. A skipped local expiry schedules only
@@ -3771,24 +4061,101 @@ fn materialize_resource_reports(
     let Some(live) = view.typed_domain_record(&resource_runtime_reference())? else {
         return Ok(BoundaryProposal::default());
     };
-    if !report_work_due(&live.payload, context.at.as_minutes()) {
+    let reports_due = report_work_due(&live.payload, context.at.as_minutes());
+    let carry_due = archive_advance_open(&live.payload);
+    if !reports_due && !carry_due {
         return Ok(BoundaryProposal::default());
     }
+    // While an advance is open, its kept carry set is reconciled with the
+    // pins of every boundary this system runs in, here, after every phase
+    // that writes the participants' states but this one (CM Design's ruling
+    // on the carry set, (a)).
+    let pins = if carry_due {
+        archive_carry_pins(view)
+    } else {
+        None
+    };
     let mut work = crate::ResourceRootWork::new(view, live)?;
-    let proposal = materialize_reports_on(view, context, &mut work)?;
+    let proposal =
+        materialize_reports_and_carry_on(view, context, &mut work, reports_due, pins.as_ref())?;
     // As for the lifecycle: a debug build requires the whole root to
     // publish the same reports and write the same records.
     #[cfg(debug_assertions)]
     {
         let mut whole = crate::ResourceRootWork::new(view, live)?;
         whole.attach_all()?;
-        let expected = materialize_reports_on(view, context, &mut whole)?;
+        let expected = materialize_reports_and_carry_on(
+            view,
+            context,
+            &mut whole,
+            reports_due,
+            pins.as_ref(),
+        )?;
         assert_eq!(
             proposal, expected,
             "resource reports materialized differently on the live root than on the whole root"
         );
     }
     Ok(proposal)
+}
+
+/// Whether the live root's horizon state holds an open advance, read from
+/// the payload without decoding the root.
+fn archive_advance_open(payload: &Value) -> bool {
+    payload
+        .get("archive_horizon")
+        .and_then(|horizon| horizon.get("advance"))
+        .is_some_and(|advance| !advance.is_null())
+}
+
+/// The pins the open advance's kept carry set is reconciled with, or `None`
+/// when a participant fails to give them. A failure leaves the kept set as
+/// it was, for the next boundary: the advance's close collects the pins
+/// again and records a failure as its refusal.
+fn archive_carry_pins(view: &SimulationView<'_>) -> Option<canwu_api::ArchivePinSet> {
+    view.archive_pins(crate::RESOURCE_ARCHIVE_PIN_ARCHIVE).ok()
+}
+
+/// The report phase's work: the due reports, then the open advance's kept
+/// carry set reconciled with `pins`. The root is written once, if either
+/// changed it.
+fn materialize_reports_and_carry_on<'s, S: crate::HotTerminalSource<'s>>(
+    view: &SimulationView<'_>,
+    context: &BoundaryContext,
+    work: &mut crate::ResourceRootWork<'s, S>,
+    reports_due: bool,
+    pins: Option<&canwu_api::ArchivePinSet>,
+) -> Result<BoundaryProposal, CanwuError> {
+    let carry_changed = match pins {
+        Some(pins) => crate::horizon::reconcile_resource_archive_carry(
+            &mut work.state,
+            &ViewResourceArchiveProvider(view),
+            pins,
+        )
+        .map_err(|error| CanwuError::new(ErrorCode::InvalidArchive, error.to_string()))?,
+        None => false,
+    };
+    let proposal = if reports_due {
+        materialize_reports_on(view, context, work)?
+    } else {
+        BoundaryProposal::default()
+    };
+    // The reports wrote the root, the kept set with it, or wrote nothing.
+    if !carry_changed || !proposal.directives.is_empty() {
+        return Ok(proposal);
+    }
+    work.state.state_revision = crate::ResourceRevision::new(
+        work.live_version
+            .checked_add(1)
+            .ok_or_else(|| invalid("resource carry state revision overflowed"))?,
+    )
+    .map_err(resource_canwu_error)?;
+    work.state.validate().map_err(resource_canwu_error)?;
+    let directives = work.persist("Persist the resource archive's kept carry set")?;
+    Ok(BoundaryProposal {
+        directives,
+        ..BoundaryProposal::default()
+    })
 }
 
 fn materialize_reports_on<'s, S: crate::HotTerminalSource<'s>>(
@@ -5899,6 +6266,14 @@ fn validate_resource_activation_records(records: &[DomainRecord]) -> Result<(), 
         // The whole root: the live root, every bucket, and the ledger that
         // counts their entries, validated as one state.
         Some(record) => {
+            // A root carrying archive horizon state is accepted here as long
+            // as the state validates (G-140): the kernel runs this check at
+            // every restore and rehydration as well as at a new run's
+            // activation, and a durable save carries the state mid-campaign
+            // (CM Design's D2 (7)). As with step A's horizon (its Decision
+            // 3), a new root that brings consistent horizon state of its own
+            // is therefore not refused; an inconsistent one fails
+            // `ResourceState::validate`.
             crate::ResourceState::from_records(record, buckets)?;
         }
         None => {
@@ -6241,7 +6616,13 @@ pub fn enqueue_resource_run_budget_revision<H: canwu_api::CanwuRun + ?Sized>(
 /// Stores, reads back, verifies, and enqueues a bounded terminal archive batch
 /// with one host-retained authenticated directory root. The batch must equal
 /// what [`crate::ResourceState::prepare_resource_archive`] derives from the
-/// current resource root and `store`, including its lookup index pages.
+/// current resource root and `store`, including its lookup index pages, or,
+/// for a horizon step, what
+/// [`crate::ResourceState::prepare_resource_archive_horizon`] assembles from
+/// the same choices (G-140): its line and cut, carried keys, build and prune
+/// are recomputed and checked here; the pins are checked by the boundary.
+/// Enqueue a step's predecessor's retention acknowledgement first, so that
+/// the step meets no open handle.
 pub fn enqueue_resource_archive<H: canwu_api::CanwuRun + ?Sized>(
     canwu: &mut H,
     prepared: &crate::PreparedResourceArchiveBatchV1,
@@ -6249,14 +6630,23 @@ pub fn enqueue_resource_archive<H: canwu_api::CanwuRun + ?Sized>(
 ) -> Result<ResourceArchiveIngressReceiptV1, CanwuError> {
     let (_, state) = crate::resource_state(canwu)?
         .ok_or_else(|| CanwuError::new(ErrorCode::PluginNotActive, "resource runtime is absent"))?;
-    let canonical = state
-        .prepare_resource_archive(prepared.selected.len(), store)
-        .map_err(resource_canwu_error)?;
-    if &canonical != prepared {
-        return Err(CanwuError::new(
-            ErrorCode::InvalidArchive,
-            "resource archive batch differs from the exact current terminal candidates",
-        ));
+    if prepared.horizon.is_some() {
+        // A horizon step (G-140): its plan is recomputed from the live
+        // state and the store; only the pins, which the enqueue does not
+        // have, are left to the boundary's checks.
+        state
+            .check_horizon_step(store, prepared)
+            .map_err(|error| CanwuError::new(ErrorCode::InvalidArchive, error.to_string()))?;
+    } else {
+        let canonical = state
+            .prepare_resource_archive(prepared.selected.len(), store)
+            .map_err(resource_canwu_error)?;
+        if &canonical != prepared {
+            return Err(CanwuError::new(
+                ErrorCode::InvalidArchive,
+                "resource archive batch differs from the exact current terminal candidates",
+            ));
+        }
     }
     let commit = prepared
         .store_and_verify(store)

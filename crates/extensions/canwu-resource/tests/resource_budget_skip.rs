@@ -251,6 +251,7 @@ fn recorded(canwu: &Canwu, archive: &MemoryArchive, operation_key: &ResourceOper
     root.outcomes.contains_key(operation_key)
         || archived_resource_operation_outcome(&root, archive, operation_key)
             .expect("archive lookup")
+            .as_found()
             .is_some()
 }
 

@@ -287,6 +287,7 @@ fn canonical_resource_history_contains_real_leases_and_accepted_transport() {
         .or_else(|| {
             archived_resource_operation_outcome(&state, &archive, &start_lease)
                 .expect("authenticated archive lookup")
+                .found()
         })
         .expect("the delivery's start lease is in the root or in its archive");
     assert_eq!(leased.kind, ResourceOperationKind::CompletionLease);
@@ -303,7 +304,8 @@ fn canonical_resource_history_contains_real_leases_and_accepted_transport() {
                 &archive,
                 &ResourceTerminalRecordKeyV1::Transfer(delivery.clone()),
             )
-            .expect("authenticated archive lookup")?;
+            .expect("authenticated archive lookup")
+            .found()?;
             match archived.payload {
                 ResourceTerminalArchivePayloadV1::Transfer(transfer) => Some(transfer),
                 _ => None,
@@ -887,6 +889,7 @@ fn a_force_runtime_citing_archived_resource_outcomes_restores_with_its_archive_o
             !resource.outcomes.contains_key(key)
                 && archived_resource_operation_outcome(&resource, &RuntimeArchive(canwu), key)
                     .expect("archive lookup")
+                    .as_found()
                     .is_some()
         }),
         "a terminal receipt cites an archived resource outcome"

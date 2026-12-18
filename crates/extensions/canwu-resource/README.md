@@ -46,7 +46,7 @@ resource simulation:
 
 ```toml
 [dependencies]
-canwu-resource = { version = "=0.31.0", optional = true }
+canwu-resource = { version = "=0.32.0", optional = true }
 
 [features]
 resource = ["dep:canwu-resource"]
@@ -1254,6 +1254,91 @@ evidence. Their `_with_archive_store` forms take the store as
 run and its forks share it, and a fork may move to another thread.
 
 See `examples/resource_lifecycle.rs` and `examples/completion_lease.rs`.
+
+### Archive horizon
+
+A root activated with `ResourceLimitsV1::archive_horizon`
+(`ResourceArchiveHorizonLimitsV1 { min_age }`) lets the archive forget old
+history. The limit is fixed at activation, and without it nothing changes.
+Under it each applied commit is dated in its maintenance receipt, and every
+lookup entry carries its commit revision. The archive then keeps every commit
+from the cut onward, every archived record that a live object of any plugin
+still has read for it, and a filter that answers the duplicate checks for the
+`Outcome` and `Loss` keys that left. The host may sweep the rest.
+
+- **Line and cut.** An advance opens by drawing the refusal line at the oldest
+  commit dated at or after `now − min_age`. From then on a new holding of a
+  record archived behind the line is refused where it is written
+  (`resource_archive_pin_admissible_in_view`). The host chooses the target cut
+  when the advance opens, no further than the previous advance's line, which
+  is the default; the first advance cuts nothing.
+- **Pins.** The resource plugin owns the archive
+  `RESOURCE_ARCHIVE_PIN_ARCHIVE` (`canwu-resource/archive`) in the kernel's
+  archive pin hook. A plugin whose root holds a live object registers as a
+  participant (`register_archive_pin_participant`) and pins every archived key
+  read for that object, with `resource_archive_pin_key`. An advance carries
+  each pinned record behind its target cut into a newer commit. A closing step
+  that leaves one out settles as a stale commit with `PinNotCarried` in its
+  receipt, never a failed boundary. The resource root itself names no archived
+  record and pins nothing.
+- **Horizon steps.** Every horizon commit is a step:
+  `ResourceState::prepare_resource_archive_horizon`, then
+  `enqueue_resource_archive`. A step takes, in order and each within what the
+  budget has left, the previous commit's receipt, a chunk of the carry, a part
+  of the filter build over the records that leave, a part of the prune of
+  index entries behind the cut in force, and then hot candidates. The step
+  that leaves nothing to carry or build closes the advance and moves the cut
+  and the filter together; only the close changes a lookup answer. A close
+  that moved the cut opens a prune pass. `resource_archive_horizon(run)` shows
+  whether an advance or a pass is open, and the prepare returns `Ok(None)`
+  when nothing is due. Enqueue the previous step's retention acknowledgement
+  before the next step, so that one step settles in each boundary; a step that
+  meets an open handle is stale (`HandleOpen`).
+- **The step budget.** `ResourceArchiveStepBudgetV1` (`max_records`,
+  `max_read_bytes`, `max_write_bytes`) is a host choice and never state. The
+  default is 16,384 records and no byte limits; `suggested()` is 1,024
+  records, 8 MiB read, and 2 MiB written. It is a target, not a bound. Each
+  part's first unit is always taken, and a step sizes a unit by reading it. A
+  step's reads stay within the larger of the limit and what it charged for the
+  units it took, plus the one unit it read and then turned down: a source blob
+  with the lookup paths of its keys, a leaving record with the commit
+  directories and filter pages read to size it, a lookup leaf, or one hot
+  candidate's lookup path. A step that took a unit past the limit takes no
+  further unit, and a step that turned a unit down reads nothing more. Every
+  read is charged exactly.
+- **Lookups.** `archived_resource_terminal_record` and
+  `archived_resource_operation_outcome` return `ResourceArchivedRecordV1`:
+  `Found` from the cut onward, `BehindHorizon(Filtered { request_digest,
+  applied })` for an `Outcome` or `Loss` key behind the cut,
+  `BehindHorizon(NotInWindow { cut_revision })` for a key of another kind that
+  is not found once a cut has applied, and `Absent` only when that is exact.
+  Every duplicate check answers as before. Payloads behind the cut are gone.
+- **Page drops.** Each step lists `superseded_lookup_pages` and
+  `superseded_filter_pages`, under the rule above. Pages are
+  content-addressed, so a later commit can write a listed page again: a prune
+  folds a page into its parent, and a later split writes the same page under
+  the same id. A host that holds page drops across commits must cancel a
+  pending drop when a later applied commit writes that page (`lookup_pages`,
+  `filter_pages`). Pages of the filter in force that a build replaces are
+  listed nowhere; the sweep after the close removes them.
+  `live_resource_archive_filter_pages` recomputes the filter pages a live run
+  reads.
+
+- **Sweep and restore.** The host sweeps with
+  `canwu_api::archive_sweep_keep_set` and the floor from
+  `resource_archive_sweep_floor` (key `RESOURCE_ARCHIVE_FLOOR_KEY`,
+  `canwu-resource/archive`), and runs `check_resource_archive_restore` on
+  every load. The check refuses a save whose cut lies behind the store floor,
+  or whose lookup index root or filter root left, with `ArchiveBehindHorizon`.
+  A root whose horizon state is inconsistent, a prune cursor that is not a key
+  digest included, is refused at restore with `InvalidDomainRecord`. Lookups
+  inside a boundary walk the filter through the attached store's object cache
+  (`set_archive_object_cache_bytes`, 128 MiB by default);
+  `prefill_resource_archive_filter_cache` warms it after a load and fails on a
+  missing or forged page. The prefill reads every live filter page up to the
+  cache's cap: measured in a release build at 10^6 filter keys, about 0.44 s
+  from an in-memory store and about 75 s from a store that reads each page
+  from its own file.
 
 ## Limits
 

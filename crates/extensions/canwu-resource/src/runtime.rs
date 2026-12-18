@@ -34,7 +34,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// and an account's capacity may change after it is created. 6 (0.20.0): the
 /// live root declares identity-only evidence dependencies
 /// (`canwu_identity_evidence_dependencies`), and so does each bucket.
-pub const RESOURCE_STATE_FORMAT_VERSION: u32 = 9;
+/// 10 (G-140): the limits may hold an archive horizon
+/// ([`crate::ResourceLimitsV1::archive_horizon`]), the root its state
+/// ([`ResourceState::archive_horizon`]), maintenance receipts their dating
+/// fields, lookup entries their commit revision `r`, and directories their
+/// horizon and carried blobs; each is omitted while absent.
+pub const RESOURCE_STATE_FORMAT_VERSION: u32 = 10;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResourceAllocationRequestV1 {
@@ -1502,6 +1507,7 @@ impl ResourceState {
             live: crate::ResourceLiveLedgerV1::default(),
             custodian_accounts: BTreeMap::new(),
             partition_probes: crate::root::PartitionProbes::default(),
+            archive_horizon: None,
         })
     }
 
@@ -8559,6 +8565,7 @@ impl ResourceState {
             ));
         }
         self.limits.validate()?;
+        self.validate_archive_horizon()?;
         let active_demands = self
             .demands
             .values()

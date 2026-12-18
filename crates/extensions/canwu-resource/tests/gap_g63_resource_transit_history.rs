@@ -790,6 +790,7 @@ fn a_transfer_records_its_legs_and_handoffs_in_order_and_archives_them() {
         &ResourceTerminalRecordKeyV1::Transfer(transfer.clone()),
     )
     .expect("archive lookup")
+    .found()
     .expect("archived transfer");
     let ResourceTerminalArchivePayloadV1::Transfer(value) = record.payload else {
         unreachable!("the record is a transfer");

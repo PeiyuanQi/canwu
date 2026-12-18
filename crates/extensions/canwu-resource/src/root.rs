@@ -2230,6 +2230,7 @@ fn graft_live_root(
         live,
         custodian_accounts: _,
         partition_probes,
+        archive_horizon,
     } = new;
     let crate::RunBudgetRevisionV1 {
         revision,
@@ -2335,6 +2336,7 @@ fn graft_live_root(
     whole.hot_terminal = hot_terminal;
     whole.live = live;
     whole.partition_probes = partition_probes;
+    whole.archive_horizon = archive_horizon;
     Ok(whole)
 }
 
@@ -2955,26 +2957,29 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
 
     /// Whether the state holds the body of `key`, live or attached.
     fn holds(&self, key: &ResourceTerminalRecordKeyV1) -> bool {
-        use ResourceTerminalRecordKeyV1 as Key;
-        let state = &self.state;
-        match key {
-            Key::Outcome(id) => state.outcomes.contains_key(id),
-            Key::Demand(id) => state.demands.contains_key(id),
-            Key::Reservation(id) => state.reservations.contains_key(id),
-            Key::AllocationLeg(id) => state.allocation_legs.contains_key(id),
-            Key::Consumption(id) => state.consumptions.contains_key(id),
-            Key::Fulfillment(id) => state.fulfillments.contains_key(id),
-            Key::Loss(id) => state.losses.contains_key(id),
-            Key::Transfer(id) => state.transfers.contains_key(id),
-            Key::ExternalCompletionParticipant(id) => state
-                .external_completion_participants
-                .participant(id)
-                .is_some(),
-            Key::LeaseReceipt(id) => state.completion_leases.receipts.contains_key(id),
-            Key::ArchiveMaintenanceReceipt(id) => {
-                state.archive_maintenance_receipts.contains_key(id)
-            }
+        state_holds(&self.state, key)
+    }
+
+    /// The lookup digests of every hot record a pin may name (G-140, §5
+    /// step 4, where hot is "in the root or a hot terminal bucket"; review
+    /// r1a, R3): every record of a terminal kind the live root holds
+    /// ([`state_holds`]: live records, terminal records awaiting their
+    /// report or waiting for archive room, attached candidates), the hot
+    /// terminal candidates, and the keys of the hot terminal buckets, less
+    /// those an archive commit of this work removed. Read only to count a
+    /// closing horizon step's dangling pins, when one is unresolved.
+    fn hot_key_digests(&mut self) -> Result<BTreeSet<String>, CanwuError> {
+        let mut keys: BTreeSet<ResourceTerminalRecordKeyV1> =
+            held_terminal_keys(&self.state).into_iter().collect();
+        keys.extend(self.state.terminal_archive_candidates.values().cloned());
+        for bucket in 0..self.bucket_count {
+            keys.extend(self.bucket(bucket)?.entries.keys().cloned());
         }
+        keys.retain(|key| !self.archived.contains_key(key));
+        keys.into_iter()
+            .map(|key| crate::resource_archive_lookup_key_digest(&key))
+            .collect::<Result<_, _>>()
+            .map_err(resource_canwu_error)
     }
 
     /// The records a record the state holds names that a reader may need
@@ -3458,13 +3463,47 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
     pub(crate) fn apply_archive_commit(
         &mut self,
         commit: &crate::VerifiedResourceArchiveCommitV1,
+        store: &dyn crate::ResourceArchiveStore,
+        at: canwu_api::SimTime,
+        pins: &mut dyn FnMut() -> Result<canwu_api::ArchivePinSet, CanwuError>,
     ) -> Result<crate::ResourceArchiveMaintenanceReceiptV1, CanwuError> {
         commit.validate().map_err(resource_canwu_error)?;
-        let applied = self
+        let mut applied = self
             .state
             .archive_source_root()
             .map_err(resource_canwu_error)?
             == commit.expected_source_root;
+        let mut dating = crate::horizon_step::ReceiptDating {
+            applied_at: Some(at),
+            ..Default::default()
+        };
+        // A horizon step that meets its own root is checked in state against
+        // the pre-commit root and index (G-140, §5); a failed check is its
+        // refusal, recorded as a stale commit.
+        let mut effect = None;
+        if applied && commit.horizon.is_some() {
+            let verdict =
+                crate::horizon_step::check_horizon_commit(&self.state, store, commit, at, pins)?;
+            match verdict {
+                Ok(checked) => {
+                    if let Some(unresolved) = &checked.unresolved_pins {
+                        let hot = if unresolved.is_empty() {
+                            BTreeSet::new()
+                        } else {
+                            self.hot_key_digests()?
+                        };
+                        dating.dangling_pins = Some(
+                            unresolved.iter().filter(|key| !hot.contains(*key)).count() as u64,
+                        );
+                    }
+                    effect = Some(checked);
+                }
+                Err(refusal) => {
+                    dating.horizon_refusal = Some(refusal);
+                    applied = false;
+                }
+            }
+        }
         if applied {
             let selected: BTreeSet<_> = commit.selected.iter().cloned().collect();
             let attached: BTreeSet<_> = self
@@ -3548,8 +3587,30 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
         }
         let receipt = self
             .state
-            .record_archive_commit(commit, applied)
+            .record_archive_commit(commit, applied, dating)
             .map_err(resource_canwu_error)?;
+        if let Some(effect) = &effect {
+            let chunk = self
+                .state
+                .apply_horizon_effect(commit, effect)
+                .map_err(resource_canwu_error)?;
+            if let Some(chunk) = chunk {
+                self.state
+                    .set_receipt_chunk(receipt.sequence, chunk)
+                    .map_err(resource_canwu_error)?;
+            }
+        }
+        if applied {
+            self.state
+                .carry_after_commit(commit)
+                .map_err(resource_canwu_error)?;
+        }
+        let receipt = self
+            .state
+            .archive_maintenance_receipts
+            .get(&receipt.sequence)
+            .cloned()
+            .unwrap_or(receipt);
         // The commit freed candidate room: terminal records waiting for it
         // become candidates, oldest first. They are held in the
         // live root, so nothing needs attaching.
@@ -4554,4 +4615,71 @@ pub(crate) fn whole_resource_root<H: CanwuRun + ?Sized>(
     };
     reader.attach_all()?;
     Ok(Some(reader.into_parts()))
+}
+
+/// Every key of a terminal kind whose body the state holds: exactly the
+/// keys [`state_holds`] accepts, in no particular order.
+pub(crate) fn held_terminal_keys(state: &ResourceState) -> Vec<ResourceTerminalRecordKeyV1> {
+    use ResourceTerminalRecordKeyV1 as Key;
+    let participants = &state.external_completion_participants;
+    let mut keys = Vec::new();
+    keys.extend(state.outcomes.keys().cloned().map(Key::Outcome));
+    keys.extend(state.demands.keys().cloned().map(Key::Demand));
+    keys.extend(state.reservations.keys().cloned().map(Key::Reservation));
+    keys.extend(
+        state
+            .allocation_legs
+            .keys()
+            .cloned()
+            .map(Key::AllocationLeg),
+    );
+    keys.extend(state.consumptions.keys().cloned().map(Key::Consumption));
+    keys.extend(state.fulfillments.keys().cloned().map(Key::Fulfillment));
+    keys.extend(state.losses.keys().cloned().map(Key::Loss));
+    keys.extend(state.transfers.keys().cloned().map(Key::Transfer));
+    keys.extend(
+        participants
+            .grants
+            .keys()
+            .chain(participants.terminal_grants.keys())
+            .cloned()
+            .map(Key::ExternalCompletionParticipant),
+    );
+    keys.extend(
+        state
+            .completion_leases
+            .receipts
+            .keys()
+            .copied()
+            .map(Key::LeaseReceipt),
+    );
+    keys.extend(
+        state
+            .archive_maintenance_receipts
+            .keys()
+            .copied()
+            .map(Key::ArchiveMaintenanceReceipt),
+    );
+    keys
+}
+
+/// Whether `state` holds the body of `key`, live or attached.
+pub(crate) fn state_holds(state: &ResourceState, key: &ResourceTerminalRecordKeyV1) -> bool {
+    use ResourceTerminalRecordKeyV1 as Key;
+    match key {
+        Key::Outcome(id) => state.outcomes.contains_key(id),
+        Key::Demand(id) => state.demands.contains_key(id),
+        Key::Reservation(id) => state.reservations.contains_key(id),
+        Key::AllocationLeg(id) => state.allocation_legs.contains_key(id),
+        Key::Consumption(id) => state.consumptions.contains_key(id),
+        Key::Fulfillment(id) => state.fulfillments.contains_key(id),
+        Key::Loss(id) => state.losses.contains_key(id),
+        Key::Transfer(id) => state.transfers.contains_key(id),
+        Key::ExternalCompletionParticipant(id) => state
+            .external_completion_participants
+            .participant(id)
+            .is_some(),
+        Key::LeaseReceipt(id) => state.completion_leases.receipts.contains_key(id),
+        Key::ArchiveMaintenanceReceipt(id) => state.archive_maintenance_receipts.contains_key(id),
+    }
 }

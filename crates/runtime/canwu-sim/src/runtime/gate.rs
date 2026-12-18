@@ -41,7 +41,7 @@ impl Simulation {
     }
 
     /// Restores `checkpoint`, whose stored hash is `hash`, with this run's
-    /// plugin registry and archive provider.
+    /// plugin registry and archive attachment (provider and cache).
     #[doc(hidden)]
     pub fn gate_restore_continuation(
         &self,
@@ -55,7 +55,7 @@ impl Simulation {
             ));
         }
         let mut simulation = Self::restore_continuation(checkpoint)?;
-        simulation.plugin_archive_provider = Arc::clone(&self.plugin_archive_provider);
+        simulation.archive_attachment = Arc::clone(&self.archive_attachment);
         simulation.adopt_registry_of(self)?;
         simulation.ensure_runtime_ready()?;
         simulation.verify_continuation_round_trip(hash)?;
@@ -71,13 +71,13 @@ impl Simulation {
         provider: Option<Arc<dyn super::PluginArchiveObjectProvider + Send + Sync>>,
     ) -> Result<String, CanwuError> {
         let journal = self.replay_journal();
-        let provider = provider.unwrap_or_else(|| Arc::clone(&self.plugin_archive_provider));
+        let provider = provider.unwrap_or_else(|| self.archive_attachment.provider_arc());
         let mut replayed = Self::replay_from_journal_activated(
             super::replay::Activation::Registry(self),
             &journal,
             provider,
         )?;
-        replayed.plugin_archive_provider = Arc::clone(&self.plugin_archive_provider);
+        replayed.archive_attachment = Arc::clone(&self.archive_attachment);
         Ok(replayed.checkpoint_hash().to_owned())
     }
 }

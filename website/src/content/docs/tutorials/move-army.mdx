@@ -31,7 +31,7 @@ cargo run -p canwu-reference-world --example starter
 首次编译需要几分钟。程序只输出一行：
 
 ```text
-army_location=3 checkpoint=62fff20e98542b04101459ca6b1ba29fccebfc9ca9df19e243117900bcb31271
+army_location=3 checkpoint=ce03455e4be7bdda49294b49b61247d6e37522dd4f0b79a0144d64ef15d03c14
 ```
 
 领地 `3` 是军队的目的地东望城（Eastwatch）。`checkpoint` 的值是检查点哈希，即整个模拟状态的哈希。运行过程是确定性的，再运行一次会得到同样的哈希。哈希中含有引擎和插件的版本，所以其他版本的参伍会打印不同的哈希。

@@ -1088,6 +1088,7 @@ impl Host {
                 &ResourceTerminalRecordKeyV1::Demand(demand_id(index)),
             )
             .expect("lookup")
+            .found()
             .expect("archived");
             let ResourceTerminalArchivePayloadV1::Demand(demand) = record.payload else {
                 panic!("a demand")

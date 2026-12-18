@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.31.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.32.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,333 @@ The workspace version is `0.31.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.32.0 is a pre-1.0 minor release with one package: the resource
+archive horizon (`canwu-resource`, `canwu-sim`, `canwu-api`,
+`canwu-production`, `canwu-economy-reference`, `canwu-force-supply-reference`:
+downstream gap G-140, step B of G-138). Kernel formats are unchanged. The
+resource state format moves from 9 to 10, and four plugins move their semantic
+hash: `canwu-resource`, `canwu-production`, `canwu-economy-reference`, and
+`canwu-force-supply-reference`. As with any version change, the engine version
+in every checkpoint hash changes, first-party plugins that take their plugin
+version from the crate version report a new one, and the exact engine-version
+check rejects 0.31.0 saves. The release is source-incompatible: the two
+resource archive lookups return `ResourceArchivedRecordV1` in place of
+`Option`, and new public fields break struct literals (see "The
+source-incompatible changes" below). So pin `=0.32.0` and write fresh saves;
+nothing written by 0.31.0 loads.
+
+**The resource archive horizon (`canwu-resource`, `canwu-sim`, `canwu-api`,
+`canwu-production`, `canwu-economy-reference`, `canwu-force-supply-reference`:
+downstream gap G-140, step B of G-138).** The proposal
+`docs/proposals/resource-archive-horizon.md`, this entry, and the rustdoc of
+the new items are the contract.
+
+Formats and hashes that change, with one row for each plugin whose semantic
+hash moves:
+
+| Item | 0.31.0 | 0.32.0 | What changed |
+| --- | --- | --- | --- |
+| Snapshot, commitment, checkpoint/evidence-journal, paged-checkpoint, and continuation checkpoint formats | 9, 9, 6, 7, 5 | 9, 9, 6, 7, 5 | unchanged; the engine version in every checkpoint hash changes, as with any version change |
+| Plugin descriptor (every plugin) | — | `archive_pin_owner`, omitted when the plugin owns no archive; `archive_pin_targets`, omitted when empty | part of the persisted and hashed descriptor; `canwu-resource` registers as the owner of `canwu-resource/archive`, and `canwu-production`, `canwu-economy-reference`, and `canwu-force-supply-reference` as participants, on every run, so their descriptors move whether or not the run opts in; a plugin that registers neither encodes byte for byte as in 0.31.0 |
+| `canwu-resource` plugin | version `0.31.0` (the crate version); `RESOURCE_STATE_FORMAT_VERSION` 9; `RESOURCE_SEMANTIC_HASH` `d4e29955…9b9b` | version `0.32.0`; `RESOURCE_STATE_FORMAT_VERSION` 10; `RESOURCE_SEMANTIC_HASH` `0bc05b802c143b0c9e200a50039259cdc7b02f9a6ff3759a4404b56d9836f725` | state format 10 for the archive horizon: `ResourceLimitsV1::archive_horizon`, `ResourceState::archive_horizon`, the maintenance receipt's dating fields, the lookup entry's commit revision `r`, and the directory's `horizon` and `carried`, each omitted while absent; a format-9 root is refused with `InvalidDomainRecord` ("resource runtime format version is unsupported"); filter pages are a new archive namespace, `canwu.resource.archive.horizon-filter-page`; the archive blob format (1) is unchanged |
+| `canwu-production` plugin | version `0.31.0` (the crate version); `PRODUCTION_SEMANTIC_HASH` `ca46aef3…753c` | version `0.32.0`; `PRODUCTION_SEMANTIC_HASH` `3aee66c497f9ab6486a98965c9a2ef4ab0d805c8a30a3c12fd747672f96d570d` | no format number moves; the hash line gains the pins and the answers behind the cut |
+| `canwu-economy-reference` plugin | version `0.31.0` (the crate version); `ECONOMY_SEMANTIC_HASH` `03636779…420a` | version `0.32.0`; `ECONOMY_SEMANTIC_HASH` `c1b679b5bf2a567b9b9ec5831076e7ba9d577895dcb4f77f5e5b7a46dea0e508` | the hash line gains the pins and the refusal of an operation key whose outcome is archived behind the line; its projection hash follows it |
+| `canwu-force-supply-reference` plugin | version `0.31.0` (the crate version); `FORCE_SUPPLY_SEMANTIC_HASH` `002a18a5…7c67` | version `0.32.0`; `FORCE_SUPPLY_SEMANTIC_HASH` `f01735953000cc0b78390cb25dd9a896a3fe55f96594e3e427d107dd221c8b31` | the hash line gains the pins and the restore refusal behind the cut |
+| `ErrorCode` | — | `InvalidInput` (`invalid_input`) | a host read that names something the run does not have, such as an archive no active plugin owns; additive |
+
+Plugin semantic hashes (BLAKE3, lowercase hex, of one line, with one space
+after each comma and colon). Each line is its 0.31.0 line with a clause
+appended:
+
+- `canwu-resource`: `d4e29955…9b9b` →
+  `0bc05b802c143b0c9e200a50039259cdc7b02f9a6ff3759a4404b56d9836f725`. The
+  clause, after "released members name": `, a root with the archive horizon
+  limit dates each applied commit in its receipt and keeps a commit revision
+  on each lookup entry, a horizon step draws an aged line that refuses new
+  holdings behind it, carries the pinned records behind its target cut forward
+  in budgeted chunks from a carry set it keeps in its state and reconciles
+  with the pins in every boundary while the advance is open, builds a filter
+  of the cut outcomes and losses, prunes stale index entries in budget, and at
+  its close moves the cut and the filter together after checking every pin
+  against the kept carry set before the commit, and a lookup behind the cut
+  answers from that filter`.
+- `canwu-production`: `ca46aef3…753c` →
+  `3aee66c497f9ab6486a98965c9a2ef4ab0d805c8a30a3c12fd747672f96d570d`. The
+  clause, after "while the horizon limit is set": `, it pins the archived
+  resource records its executions and projects read for the resource archive
+  horizon, treats an output key behind its cut as held, refuses at restore an
+  exact resource record behind the cut, and accepts a continuation witness
+  behind the cut by its record count`.
+- `canwu-economy-reference`: `03636779…420a` →
+  `c1b679b5bf2a567b9b9ec5831076e7ba9d577895dcb4f77f5e5b7a46dea0e508`. The
+  clause, after "run budget digest of its header": `, it pins the archived
+  resource outcome of each consumption intent it holds for the resource
+  archive horizon, refuses a consumption intent whose operation key's outcome
+  is archived behind the line and reads a resource record behind its cut as
+  missing`.
+- `canwu-force-supply-reference`: `002a18a5…7c67` →
+  `f01735953000cc0b78390cb25dd9a896a3fe55f96594e3e427d107dd221c8b31`. The
+  clause, after "acknowledged from its terminal record": `, it pins the
+  archived resource records its intents, unanswered externalities and terminal
+  receipts read for the resource archive horizon and refuses at restore a
+  cited resource outcome behind its cut`.
+
+Plugin versions. A plugin whose version is its crate version reports `0.32.0`:
+`canwu-correspondence`, `canwu-culture` (both plugins),
+`canwu-history-research`, `canwu-information`, `canwu-law`, `canwu-movement`,
+`canwu-production`, `canwu-resource`, `canwu-society`, `canwu-technology`,
+`canwu-economy-reference` (the plugin and its evidence plugin), and
+`canwu-force-supply-reference`. The fixed versions do not move: `canwu-fiscal`
+`0.8.0-experimental`, `canwu-military` `0.31.0`, the Ming fiscal adapter `2`,
+and the reference world `1`. So every checkpoint hash of a run that registers
+a crate-versioned plugin changes, as at every release.
+
+- **Opt in.** `ResourceLimitsV1::archive_horizon`
+  (`ResourceArchiveHorizonLimitsV1 { min_age }`), fixed at activation, so only
+  a run activated with the limit gets a horizon. Without it no key is added to
+  any resource encoding. The engine creates the root's horizon state
+  (`ResourceState::archive_horizon`) at the first commit applied under the
+  limit. A root that carries horizon state is accepted at activation and at
+  every load when the state is consistent, and refused with
+  `InvalidDomainRecord` when it is not; a prune cursor that is not a key
+  digest is one such case.
+- **Dating.** A commit applied under the limit is dated in its maintenance
+  receipt (`revision`, `applied_at`, `head_record_count`), and every lookup
+  entry it writes carries its commit revision `r`. A chain from before the
+  limit ages from the first commit applied under it.
+- **Line and cut.** An advance opens by drawing the refusal line at the oldest
+  commit dated at or after `now − min_age`. The host chooses the target cut
+  when the advance opens: the cut in force, or any applied revision after it
+  up to the previous advance's line, which is the default. The first advance
+  cuts nothing. The cut moves when the advance closes.
+- **The archive pin hook (`canwu-sim`, re-exported by `canwu-api`).**
+  `PluginRegistrar::register_archive_pin_owner` and
+  `register_archive_pin_participant`, `SimulationView::archive_pins` for the
+  owner, and `Canwu::archive_pins` and `CompactedCanwu::archive_pins` for the
+  host. An archive name is `<owner plugin>/<suffix>`; resource owns
+  `RESOURCE_ARCHIVE_PIN_ARCHIVE` (`canwu-resource/archive`). The plugin whose
+  root holds a live object pins every archived key that any plugin reads for
+  that object, with `resource_archive_pin_key`. A participant whose archive
+  has no registered owner is accepted and never called;
+  `unowned_archive_pin_targets` lists such targets. A system or command that
+  first holds an already archived record checks
+  `resource_archive_pin_admissible_in_view`, and a refusal is that operation's
+  recorded refusal.
+- **Horizon steps.** Every horizon commit is a step, the close included:
+  `ResourceState::prepare_resource_archive_horizon(candidate_limit, budget,
+  open, store, now, cut, &pins)`, then `enqueue_resource_archive`. A step
+  takes, in order and each within what the budget has left: the previous
+  commit's receipt, a chunk of the carry (pinned records behind the target
+  cut, copied into blobs of their own, at most
+  `MAX_RESOURCE_ARCHIVE_CARRY_RECORDS`, 16,384), a part of the filter build
+  over the records that leave, a part of the prune of index entries behind the
+  cut in force (at most `MAX_RESOURCE_ARCHIVE_PRUNE_KEYS`, 16,384), and then
+  hot candidates. The step that leaves nothing to carry or build closes the
+  advance: the cut and the filter root move together, and a close that moved
+  the cut opens a prune pass. Only the close changes a lookup answer. With no
+  advance open and `open` false, the prepare gives a prune-only step while a
+  pass is open, and `Ok(None)` when nothing is due. A step meets `HandleOpen`
+  while the previous commit's retention handle is unacknowledged, so the host
+  enqueues that acknowledgement before the next step, and one step settles in
+  each boundary.
+- **The step budget and the read-overshoot rule.**
+  `ResourceArchiveStepBudgetV1` (`max_records`, `max_read_bytes`,
+  `max_write_bytes`) is a host choice and never state; the boundary checks the
+  room, never the budget. The default is 16,384 records and no byte limits;
+  `suggested()` is 1,024 records, 8 MiB read, and 2 MiB written; a byte limit
+  is at least `MIN_RESOURCE_ARCHIVE_STEP_BYTES` (1 MiB). The budget is a
+  target, not a bound. Each part's first unit is always taken, so that every
+  step makes progress, and a step sizes a unit by reading it. A step's reads
+  therefore stay within the larger of the limit and what it charged for the
+  units it took, plus the one unit it read and then turned down: a source blob
+  with the lookup paths of its keys, a leaving record with the commit
+  directories and filter pages read to size it, a lookup leaf, or one hot
+  candidate's lookup path. Commit directories are bounded in count, not yet
+  in bytes (hardening item). A step that took a unit past the limit takes no
+  further unit, and a step that turned a unit down reads nothing more. Every
+  read is charged exactly, with no estimate per key: the opening's line search
+  and pin lookups, blobs, the commit directories a build walks, lookup pages,
+  and the filter pages a build's inserts read. Filter-page writes are charged
+  as the filter extension counts them, and lookup-path rewrites by estimate.
+- **In state.** A horizon step that fails a check settles as a stale commit
+  with a `ResourceArchiveHorizonRefusalV1` in its receipt, never a failed
+  boundary. The close collects the pins and refuses `PinNotCarried` when a
+  pinned record behind the target cut was not carried, and `PinsUnavailable`
+  when a participant failed. An open advance keeps its carry set
+  (`ResourceArchiveCarryV1`) in the root.
+- **The lookup answer.** `archived_resource_terminal_record` and
+  `archived_resource_operation_outcome` return
+  `Result<ResourceArchivedRecordV1<T>, ResourceError>`, which is
+  `canwu_api::ArchivedRecordV1` with resource's own payload
+  `ResourceArchiveBehindHorizonV1` (`#[non_exhaustive]`): `Filtered {
+  request_digest, applied }` for an `Outcome` or `Loss` key behind the cut,
+  and `NotInWindow { cut_revision }` for a key of another kind that is not
+  found once a cut has applied. `Absent` is exact: no cut has applied, or an
+  `Outcome` or `Loss` key is in neither the index nor the filter. Every
+  duplicate check answers as before: a reused operation key behind the cut is
+  refused, a re-sent request is a no-op, and the lease and loss identity
+  checks answer as they did. Payloads behind the cut are gone.
+- **Page drops and the drop-cancel contract.** Each step lists
+  `superseded_lookup_pages` and `superseded_filter_pages` (staged filter pages
+  that a later step of the same advance replaced), under the 0.16.0 rule:
+  delete them only after the commit settled as `Applied` and a later durable
+  save exists. Pages are content-addressed, so a later commit can write a
+  listed page again: a prune that folds a page into its parent lists the
+  untouched siblings it folded, and a later split writes them again under the
+  same ids. A host that holds page drops across commits must cancel a pending
+  drop when a later applied commit writes that page (`lookup_pages`,
+  `filter_pages`). Pages of the filter in force that a build replaces are
+  listed nowhere; they stay marked until the advance closes, and the next
+  sweep removes them. `live_resource_archive_filter_pages` recomputes the
+  filter pages a live run reads.
+- **Sweep and restore.** 0.31.0's sweep procedure applies.
+  `resource_archive_sweep_floor` gives the resource floor under the key
+  `RESOURCE_ARCHIVE_FLOOR_KEY` (`canwu-resource/archive`), which never changes
+  once released. `ArchiveSweepHandle` converts from
+  `&ResourceArchiveRetentionHandleV1`. `check_resource_archive_restore(run,
+  store, floor)` reads at most five objects while no advance is open. It
+  refuses a save whose cut lies behind the floor, or whose lookup index root
+  or filter root left, with `ArchiveBehindHorizon`, and any other missing or
+  forged object with `InvalidArchive`. While an advance is open it also
+  recomputes the kept carry set and refuses a difference with
+  `InvalidDomainRecord`. Under the limit, a host read that meets a missing
+  chain object answers `ResourceError::ArchiveBehindHorizon`.
+- **The filter cache (`canwu-sim`, re-exported by `canwu-api`).** Each
+  attached archive provider has an object cache (`ArchiveObjectCache`, 128 MiB
+  by default, `DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES`), shared by forks and never
+  serialized. Resource caches filter pages only, never lookup pages,
+  directories, or blobs, and it reads the filter root through the store once
+  in each boundary. `Canwu::set_archive_object_cache_bytes` sets the cap, and
+  `prefill_resource_archive_filter_cache` fills the cache through
+  `archive_object_cache()`: it is strict, so a missing or forged page fails
+  with `InvalidArchive`, and it changes no digest.
+  `audit_resource_archive_horizon_filter` reads the whole filter offline.
+- **Growth, as this entry uses it.** The net change in the stored bytes of the
+  resource archive namespaces between two consecutive month-end durable saves,
+  each taken after that month's sweep. Bytes written and dropped within a
+  month are not growth. The extension's tests hold the mean over any 12
+  consecutive months after the first moved cut to 5% of the growth before it
+  when half the archived records are `Outcome` or `Loss` records and to 6%
+  when all are, with 64 bytes counted for each stored object and no month over
+  15%. The line assumes an advance every month, a save taken after the prune
+  pass has ended, and cuts that remove whole months. Measured in those
+  tests: the mean over the worst 12 months was 2.6% with applied
+  allocations at 16 passes a day (long-run extrapolation 2.6%), 2.9% when
+  half the records are `Outcome` or `Loss` records (2.9%), and 5.2% when
+  all are (5.3%); the filter adds about 61 bytes for each key it holds.
+- **New API, `canwu-api` (from `canwu-sim`).** `ArchivePin`,
+  `ArchivePinHolder`, `ArchivePinSet`, `ArchivePins`,
+  `PluginArchivePinParticipant`, `ARCHIVE_PIN_PARTICIPANT_ERROR_PREFIX`,
+  `ArchiveAttachment`, `ArchiveObjectCache`, `ArchiveObjectCacheHandle`,
+  `ArchiveObjectTier`, `ArchiveScopeSlot`,
+  `DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES`; on `Canwu` and `CompactedCanwu`,
+  `archive_pins`, `unowned_archive_pin_targets`, `archive_object_cache`, and
+  `set_archive_object_cache_bytes`; `ErrorCode::InvalidInput`.
+- **New API, `canwu-resource`.**
+  `ResourceState::prepare_resource_archive_horizon`,
+  `resource_archive_horizon`, `resource_archive_filter_root`,
+  `resource_archive_sweep_floor`, `resource_archive_floor_key`,
+  `check_resource_archive_restore`, `recompute_resource_archive_carry`,
+  `prefill_resource_archive_filter_cache`,
+  `audit_resource_archive_horizon_filter`,
+  `live_resource_archive_filter_pages`, `resource_archive_pin_key`,
+  `resource_archive_pin_admissible`,
+  `resource_archive_pin_admissible_in_view`, `extend_resource_archive_filter`,
+  `resource_archive_filter_entry`; the horizon types of
+  `ResourceArchiveHorizonLimitsV1`, `ResourceArchiveHorizonStateV1`,
+  `ResourceArchiveHorizonCommitV1`, `ResourceArchiveHorizonRefusalV1`,
+  `ResourceArchiveStepBudgetV1`, `ResourceArchiveCarryV1`,
+  `ResourceArchivePrefillReportV1`, `ResourceArchiveBehindHorizonV1`, and
+  `ResourceArchivedRecordV1`; the filter page types; and
+  `ResourceError::ArchiveBehindHorizon`.
+
+The source-incompatible changes:
+
+- `archived_resource_terminal_record` and
+  `archived_resource_operation_outcome` return
+  `Result<ResourceArchivedRecordV1<…>, ResourceError>`; read `found()` or
+  `as_found()` where the code read `Some`.
+- Struct literals gain fields: `ResourceLimitsV1::archive_horizon`;
+  `PreparedResourceArchiveBatchV1` (`lookup_revision`, `carried`,
+  `carried_blobs`, `filter_pages`, `superseded_filter_pages`, `horizon`);
+  `VerifiedResourceArchiveCommitV1` (`carried`, `horizon`); the lookup entry's
+  `r`; the directory's `horizon` and `carried`; the maintenance receipt's
+  dating fields; and `PluginDescriptor` (`archive_pin_owner`,
+  `archive_pin_targets`). `ResourceState` gains the public field
+  `archive_horizon`.
+- `ResourceError` gains `ArchiveBehindHorizon`, so an exhaustive match adds an
+  arm.
+
+Upgrade notes:
+
+- **Pin `=0.32.0`** for `canwu-api` and every extension, and write fresh saves
+  with 0.32.0. There is no migration: nothing from 0.31.0 loads. The exact
+  engine-version check refuses every 0.31.0 save, a format-9 resource root is
+  refused by its format number as well, and a run that registers the resource,
+  production, economy-reference, or force-supply-reference plugin would also
+  be refused by that plugin's identity. Keep the 0.31.0 engine to read 0.31.0
+  data.
+- Read `archived_resource_terminal_record` and
+  `archived_resource_operation_outcome` as `ResourceArchivedRecordV1`, add the
+  new fields to struct literals of the types listed above, and add an arm for
+  `ResourceError::ArchiveBehindHorizon` to exhaustive matches.
+
+A host that adopts the horizon also does these:
+
+- Set `ResourceLimitsV1::archive_horizon` at activation and write fresh saves.
+  A run that does not opt in still needs fresh saves, because the state format
+  number and the four plugin identities move.
+- Register an archive pin participant for each plugin of the host's own that
+  holds a live object for which an archived resource record is read, check a
+  first holding of an already archived record with
+  `resource_archive_pin_admissible_in_view`, and assert in a test that
+  `unowned_archive_pin_targets()` is empty. Evidence the game needs past the
+  horizon belongs in the host's own records.
+- Run an advance on a fixed cadence (the growth line assumes monthly), one
+  step in each boundary, enqueueing the previous step's retention
+  acknowledgement first. After the close, run prune-only steps until
+  `resource_archive_horizon(run)` shows no prune pass, before the next
+  month-end durable save.
+- Choose a step budget. The enqueue of a step runs on the caller's thread; a
+  step can pass its read limit only as the read-overshoot rule above allows.
+- Apply the page drops, and cancel a held drop when a later applied commit
+  writes its page.
+- Take `resource_archive_sweep_floor` on the durable save's run when the save
+  is written and on the live run at sweep time, sweep with the lowest of the
+  two merged into the kept store floor, and run
+  `check_resource_archive_restore` on every load, then the prefill.
+
+Known limits:
+
+- Only a run activated with the limit gets a horizon, and a root activated
+  with an archive already present cannot cut below the first commit applied
+  under the limit.
+- Payloads behind the cut are gone. Pin completeness is each holder plugin's
+  contract: a holder that does not pin a key some plugin reads for its object
+  loses the record, and the reader then gets its recorded refusal, or
+  `ArchiveBehindHorizon` at restore.
+- After a sweep only the latest save lineage restores and no fork is kept
+  across it, as in 0.31.0. Exact replay across a sweep is given up.
+- The growth line assumes an advance every month within the step throughput
+  the proposal states, and a save taken after the prune pass has ended. A
+  paused month grows at the rate before the horizon.
+- An advance needs at least one boundary for each step. While its steps
+  outnumber the boundaries between advances, the cut lags and the window
+  grows. Measured at `suggested()` with daily boundaries and two ordinary
+  commits a month, a monthly advance and its prune pass end inside the
+  month up to about 9,280 filter keys a month when half the leaving records
+  are `Outcome` or `Loss` and little is carried, 6,400 with a carry of one
+  month's leaving records, and 2,700 with a carry of 3.5 times them. When
+  every leaving record is one, the figures are 11,970, 9,000 and 4,635.
+- The filter grows with every `Outcome` and `Loss` key that leaves (about 57
+  and 41 bytes a key, by the proposal's model).
+- The restore check does not find filter damage below the root. The strict
+  prefill does, up to the cache's cap, and the offline audit beyond it. A
+  filter page below the root that the attached store served earlier still
+  answers from the cache after it is lost in the store.
+- A misspelled owner plugin name in an archive name looks like an absent
+  owner; only the constant and `unowned_archive_pin_targets()` catch it.
 
 Version 0.31.0 is a pre-1.0 minor release with thirteen packages, each
 described below under its own lead. Twelve answer downstream gap rows (G-115,
