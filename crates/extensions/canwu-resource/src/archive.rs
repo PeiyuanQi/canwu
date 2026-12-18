@@ -1672,7 +1672,9 @@ impl ResourceState {
                 self.outcomes.remove(id);
             }
             ResourceTerminalRecordKeyV1::Demand(id) => {
-                self.demands.remove(id);
+                if let Some(demand) = self.demands.remove(id) {
+                    self.settling.forget_demand(&demand);
+                }
             }
             ResourceTerminalRecordKeyV1::Reservation(id) => {
                 if let Some(reservation) = self.reservations.remove(id)
@@ -2548,6 +2550,24 @@ pub fn find_resource_archive_lookup_entry(
     root: &str,
     key_digest: &str,
 ) -> Result<Option<ResourceArchiveLookupEntryV1>, ResourceError> {
+    find_lookup_entry_through(root, key_digest, |id, prefix| {
+        load_resource_archive_lookup_page(store, id, prefix).map(std::sync::Arc::new)
+    })
+}
+
+/// [`find_resource_archive_lookup_entry`], taking each page on the key's
+/// path from `page_at(id, prefix)`, which must answer as
+/// [`load_resource_archive_lookup_page`] does: the page authenticated by its
+/// id and checked at `prefix`. A scope's held window pages serve it in a
+/// boundary (G-142 Step 3).
+pub(crate) fn find_lookup_entry_through(
+    root: &str,
+    key_digest: &str,
+    mut page_at: impl FnMut(
+        &str,
+        &str,
+    ) -> Result<std::sync::Arc<ResourceArchiveLookupPageV1>, ResourceError>,
+) -> Result<Option<ResourceArchiveLookupEntryV1>, ResourceError> {
     if !is_lookup_digest(key_digest) {
         return Err(ResourceError::InvalidDefinition(
             "resource archive lookup key digest is malformed".to_owned(),
@@ -2555,12 +2575,13 @@ pub fn find_resource_archive_lookup_entry(
     }
     let mut page_id = root.to_owned();
     for depth in 0..=MAX_RESOURCE_ARCHIVE_LOOKUP_DEPTH {
-        let page = load_resource_archive_lookup_page(store, &page_id, &key_digest[..depth])?;
+        let page = page_at(&page_id, &key_digest[..depth])?;
         if page.children.is_empty() {
             return Ok(page
                 .entries
-                .into_iter()
-                .find(|entry| entry.key_digest == key_digest));
+                .iter()
+                .find(|entry| entry.key_digest == key_digest)
+                .cloned());
         }
         let Some(child) = page.children.get(&key_digest[depth..=depth]) else {
             return Ok(None);

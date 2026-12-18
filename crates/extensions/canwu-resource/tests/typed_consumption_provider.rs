@@ -579,6 +579,35 @@ fn installed_consumer_settles_once_and_survives_restore_and_exact_replay() {
     );
 }
 
+/// Gap G-142 (a) for a consumption: the second copy of an adapter packet in
+/// the same boundary must take back the outcome the first copy recorded and
+/// moved aside. A missed take-back settles it again on the live root, which
+/// the debug whole-root comparison refuses.
+#[test]
+fn an_adapter_packet_sent_twice_in_one_boundary_debits_once() {
+    let (mut simulation, packet, _) = prepared("valid");
+    for _ in 0..2 {
+        enqueue_resource_adapter_operation(&mut simulation, SimTime::EPOCH, &packet)
+            .expect("consumer ingress");
+    }
+    settle(&mut simulation);
+    let after = read_resources(&simulation);
+    let account = ResourceAccountId::new("test:account:source").expect("id");
+    assert_eq!(after.accounts[&account].balance, 90);
+    assert_eq!(after.consumptions.len(), 1);
+    assert_eq!(after.conservation.admitted_consumption, 10);
+    assert!(
+        !simulation
+            .events()
+            .iter()
+            .any(|event| ResourceIngressSkipV1::from_event(event).is_some())
+    );
+    assert_eq!(
+        resource_settle_fallback_count(simulation.plugin_host_diagnostics()),
+        0
+    );
+}
+
 /// Settles one boundary that admits `packet`, which must be skipped as a
 /// packet that fails its settlement checks, and returns the skip's detail.
 fn skipped(simulation: &mut Canwu, packet: &ResourceAdapterOperationV1, fault: &str) -> String {

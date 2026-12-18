@@ -972,15 +972,41 @@ now takes `&H` or `&mut H` with `H: CanwuRun + ?Sized`; callers that pass a
 
 Functions that read history or exact version bodies keep `Canwu`: the restore
 and replay wrappers; `validate_technology_runtime` and the technology loader
-(they replay provenance over every boundary); `validate_production_runtime`,
-`validate_production_runtime_with_archives`, and
-`validate_production_observation_witness` (they read the draw journal and
-superseded bodies); `load_society_state`, `validate_society_runtime`, and the
+(they replay provenance over every boundary);
+`validate_production_observation_witness` (it reads superseded bodies);
+`load_society_state`, `validate_society_runtime`, and the
 society projections (they read the full snapshot and the stock history);
 `validate_historical_research_runtime` (it reads cited bodies and generic
 evidence); the force-supply restore audits and observation-witness checks; the
 Ming reference sample cycle, trace, and validator; and the reference world's
 `snapshot`. They are seal-dependent host checks, a stated non-goal.
+
+Since 0.33.0 (G-141), `validate_production_runtime` and
+`validate_production_runtime_with_archives` take any `CanwuRun` and give a
+save the same answer on the live run and on the compact run restored from its
+continuation checkpoint. The restored handle checks the root's own state, both
+archives, and the cited bodies the root declares payload-required (the
+continuation closure keeps them), as the live run does. A decision receipt's
+command attempt is checked through the counter-backed existence answer, so an
+attempt behind the cut passes and an ID never issued is refused on either
+handle. An incident receipt evaluated after the handle's history cut (its last
+seal, else its continuation base) is checked in full against the draw journal
+and the boundary that wrote its source version; that version is always
+written by the receipt's own evaluation boundary, so both are retained. One at
+or behind the cut is not checked, because those records are gone. After a
+continuation restore, the continuation hash that
+`from_continuation_checkpoint_verified` compares covers its bytes; after an
+unverified restore nothing does. After a seal or a release, the production
+boundary that wrote it built it from its own draws, so only a re-validation is
+skipped. Production's activation check (`SimulationPlugin::validate_activation_in`,
+reading the run through `PluginActivationContext`) refuses a receipt evaluated
+above the run's committed boundary count, 0 on an initial scenario. When the
+receipt's evaluation boundary is retained (a snapshot or checkpoint-and-journal
+restore), it also refuses one whose source version and digest that boundary
+did not write, or whose trigger and severity draws it did not make. A
+continuation restore retains no boundary, so there the receipt rests on the
+continuation hash, and only a verified restore checks that. A `Canwu` has no
+cut and checks every receipt in full.
 
 Authority is unchanged: helpers reach state only through canonical ingress,
 checked at admission and at settlement, with the same permits.

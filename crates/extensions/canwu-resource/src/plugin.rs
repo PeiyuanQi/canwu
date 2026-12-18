@@ -396,56 +396,171 @@ impl crate::ResourceArchiveStore for ViewResourceArchiveProvider<'_> {
     }
 }
 
-/// The filter pages of an in-boundary lookup (G-140, §6): the root through
-/// the view's provider once per scope, kept in the scope slot by its id;
-/// every page below it through the run's object cache, read through the
-/// provider and checked on a miss.
-struct ViewFilterPages<'a>(&'a SimulationView<'a>);
+/// The filter pages of a lookup in one scope (G-140, §6; W1): the root
+/// through `store` once per scope, and the interior pages the scope's walks
+/// visited, held decoded and linked in a [`crate::filter::ScopeFilterTree`]
+/// that the scope slot keeps by the root's id; every other page below the
+/// root through the run's object cache, read through `store` and checked on
+/// a miss. A boundary's and a command admission's lookups read through
+/// their view ([`ScopedFilterPages::of_view`]); the diagnostic lookups read
+/// the same way through a host's cache handle and a scope of their own
+/// ([`ResourceArchiveDiagnosticScope`]).
+///
+/// The window (G-142 Step 3) is held the same way: the head directory read
+/// once per scope and the lookup pages its lookups read, in a
+/// [`crate::horizon::ScopeWindow`] the slot keeps by the directory's id.
+///
+/// Trees and windows are capped per root and per directory, and together
+/// by the scope's byte budget ([`crate::filter::ScopeHeldBudget`], one per
+/// slot, [`crate::filter::MAX_SCOPE_HELD_BYTES`]). Past a cap, lookups take
+/// the uncached path and answer the same. Everything held lives in the
+/// slot and is dropped with it: for a boundary, the slot is a local of the
+/// settle (`canwu-sim`'s `settlement.rs`), dropped on every exit.
+struct ScopedFilterPages<'a> {
+    store: &'a dyn crate::ResourceArchiveStore,
+    cache: Option<&'a canwu_api::ArchiveObjectCache>,
+    slot: &'a canwu_api::ArchiveScopeSlot,
+    /// The caps of a tree, a window or a budget this source makes when the
+    /// scope has none yet.
+    caps: ResourceArchiveScopeCapsV1,
+    counts: std::cell::Cell<crate::filter::ScopeWalkCounts>,
+    window_counts: std::cell::Cell<crate::horizon::ScopeWindowCounts>,
+    /// Interior pages the last walk's tree held after it.
+    filter_held: std::cell::Cell<u64>,
+    /// Lookup pages the last lookup's window held after it.
+    window_held: std::cell::Cell<u64>,
+}
 
-impl crate::filter::FilterPages for ViewFilterPages<'_> {
-    fn root(
-        &self,
-        id: &str,
-    ) -> Result<std::sync::Arc<crate::filter::DecodedFilterPage>, crate::ResourceError> {
-        let slot = self.0.archive_scope_slot();
-        if let Some(cached) = slot
-            .get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id)
-            .and_then(|value| value.downcast::<crate::horizon::CachedFilterPage>().ok())
-        {
-            return Ok(cached.page.clone());
+/// The slot key of a scope's byte budget.
+const SCOPE_BUDGET_NAMESPACE: &str = "canwu.resource.archive.scope-held-budget";
+
+impl<'a> ScopedFilterPages<'a> {
+    fn new(
+        store: &'a dyn crate::ResourceArchiveStore,
+        cache: Option<&'a canwu_api::ArchiveObjectCache>,
+        slot: &'a canwu_api::ArchiveScopeSlot,
+        caps: ResourceArchiveScopeCapsV1,
+    ) -> Self {
+        Self {
+            store,
+            cache,
+            slot,
+            caps,
+            counts: std::cell::Cell::default(),
+            window_counts: std::cell::Cell::default(),
+            filter_held: std::cell::Cell::default(),
+            window_held: std::cell::Cell::default(),
         }
-        let (_, decoded, _) =
-            crate::filter::load_filter_page(&ViewResourceArchiveProvider(self.0), id, "")?;
-        let page = std::sync::Arc::new(decoded);
-        slot.insert(
-            crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
-            id,
-            std::sync::Arc::new(crate::horizon::CachedFilterPage {
-                prefix: String::new(),
-                page: page.clone(),
-            }),
-        );
-        Ok(page)
     }
 
-    fn page(
+    fn of_view(view: &'a SimulationView<'a>, store: &'a ViewResourceArchiveProvider<'a>) -> Self {
+        Self::new(
+            store,
+            view.archive_object_cache(),
+            view.archive_scope_slot(),
+            ResourceArchiveScopeCapsV1::default(),
+        )
+    }
+
+    /// The scope's byte budget, if it has one.
+    fn existing_budget(&self) -> Option<std::sync::Arc<crate::filter::ScopeHeldBudget>> {
+        self.slot
+            .get(SCOPE_BUDGET_NAMESPACE, "")
+            .and_then(|value| value.downcast::<crate::filter::ScopeHeldBudget>().ok())
+    }
+
+    /// The scope's byte budget: the one the slot keeps, or a new one at this
+    /// source's cap, which the slot then keeps. This is get, then insert:
+    /// the slot has no get-or-insert. A scope's systems run one at a time on
+    /// one thread, so a scope has one budget; two threads making the first
+    /// budget of one slot at once could each insert one, the later replacing
+    /// the earlier, and what was charged to the replaced one would leave the
+    /// slot's total (still bounded by the caps per tree and window, and
+    /// still freed when its holders drop).
+    fn budget(&self) -> std::sync::Arc<crate::filter::ScopeHeldBudget> {
+        if let Some(budget) = self.existing_budget() {
+            return budget;
+        }
+        self.slot.insert(
+            SCOPE_BUDGET_NAMESPACE,
+            "",
+            std::sync::Arc::new(crate::filter::ScopeHeldBudget::new(self.caps.total_bytes)),
+        );
+        self.existing_budget()
+            .expect("the slot keeps the budget just inserted")
+    }
+
+    /// The scope's window of the head directory `root`: the one the slot
+    /// keeps, or a new one of the directory read through `store`, which the
+    /// slot then keeps if the budget holds its directory.
+    fn window(
+        &self,
+        store: &dyn crate::ResourceArchiveStore,
+        root: &str,
+    ) -> Result<std::sync::Arc<crate::horizon::ScopeWindow>, crate::ResourceError> {
+        if let Some(window) = self
+            .slot
+            .get(crate::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE, root)
+            .and_then(|value| value.downcast::<crate::horizon::ScopeWindow>().ok())
+        {
+            return Ok(window);
+        }
+        let window = std::sync::Arc::new(crate::horizon::ScopeWindow::load(
+            store,
+            root,
+            self.caps.window_pages,
+            self.budget(),
+        )?);
+        // A window whose directory the budget has no room for serves this
+        // lookup only: the next one reads the directory again, as 0.32.0.
+        if window.holds() {
+            self.slot.insert(
+                crate::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE,
+                root,
+                window.clone(),
+            );
+        }
+        Ok(window)
+    }
+
+    /// The scope's tree of the root `id`: the one the slot keeps, or a new
+    /// one of the root read through `store`, which the slot then keeps.
+    fn tree(
+        &self,
+        id: &str,
+    ) -> Result<std::sync::Arc<crate::filter::ScopeFilterTree>, crate::ResourceError> {
+        if let Some(tree) = self
+            .slot
+            .get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id)
+            .and_then(|value| value.downcast::<crate::filter::ScopeFilterTree>().ok())
+        {
+            return Ok(tree);
+        }
+        let (_, decoded, _) = crate::filter::load_filter_page(self.store, id, "")?;
+        let tree = std::sync::Arc::new(crate::filter::ScopeFilterTree::new(
+            std::sync::Arc::new(decoded),
+            self.caps.filter_pages,
+            self.budget(),
+        ));
+        self.slot.insert(
+            crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
+            id,
+            tree.clone(),
+        );
+        Ok(tree)
+    }
+}
+
+impl ScopedFilterPages<'_> {
+    /// Caches a page read through `store` and checked at `prefix`, in its
+    /// tier, as 0.32.0 did.
+    fn insert(
         &self,
         id: &str,
         prefix: &str,
-    ) -> Result<std::sync::Arc<crate::filter::DecodedFilterPage>, crate::ResourceError> {
-        let cache = self.0.archive_object_cache();
-        if let Some(cached) = cache
-            .and_then(|cache| cache.get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id))
-            .and_then(|value| value.downcast::<crate::horizon::CachedFilterPage>().ok())
-            .filter(|cached| cached.prefix == prefix)
-        {
-            return Ok(cached.page.clone());
-        }
-        let (_, decoded, _) =
-            crate::filter::load_filter_page(&ViewResourceArchiveProvider(self.0), id, prefix)?;
-        let bytes = decoded.decoded_bytes();
-        let page = std::sync::Arc::new(decoded);
-        if let Some(cache) = cache {
+        page: &std::sync::Arc<crate::filter::DecodedFilterPage>,
+    ) {
+        if let Some(cache) = self.cache {
             cache.insert_in_tier(
                 crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
                 id,
@@ -453,17 +568,106 @@ impl crate::filter::FilterPages for ViewFilterPages<'_> {
                     prefix: prefix.to_owned(),
                     page: page.clone(),
                 }),
-                bytes,
-                crate::horizon::filter_page_tier(&page),
+                page.decoded_bytes(),
+                crate::horizon::filter_page_tier(page),
             );
         }
-        Ok(page)
+    }
+}
+
+impl crate::filter::FilterPages for ScopedFilterPages<'_> {
+    fn root(
+        &self,
+        id: &str,
+    ) -> Result<std::sync::Arc<crate::filter::DecodedFilterPage>, crate::ResourceError> {
+        Ok(self.tree(id)?.root())
+    }
+
+    fn page(
+        &self,
+        id: &str,
+        prefix: &str,
+    ) -> Result<std::sync::Arc<crate::filter::DecodedFilterPage>, crate::ResourceError> {
+        self.fetch(id, prefix).map(|(page, _)| page)
+    }
+
+    fn fetch(
+        &self,
+        id: &str,
+        prefix: &str,
+    ) -> Result<(std::sync::Arc<crate::filter::DecodedFilterPage>, bool), crate::ResourceError>
+    {
+        let cache = self.cache;
+        if let Some(cached) = cache
+            .and_then(|cache| cache.get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id))
+            .and_then(|value| value.downcast::<crate::horizon::CachedFilterPage>().ok())
+            .filter(|cached| cached.prefix == prefix)
+        {
+            return Ok((cached.page.clone(), false));
+        }
+        let (_, decoded, _) = crate::filter::load_filter_page(self.store, id, prefix)?;
+        let page = std::sync::Arc::new(decoded);
+        self.insert(id, prefix, &page);
+        Ok((page, true))
+    }
+
+    fn sweeps(&self) -> u64 {
+        self.cache
+            .map_or(0, canwu_api::ArchiveObjectCache::interior_sweeps)
+    }
+
+    /// The visit 0.32.0 would have made of a held page: its `get` sets the
+    /// page's reference bit, and, if the cache evicted the page meanwhile,
+    /// the page goes back in, from the scope instead of the store.
+    fn touch(
+        &self,
+        id: &str,
+        prefix: &str,
+        page: &std::sync::Arc<crate::filter::DecodedFilterPage>,
+    ) -> bool {
+        if let Some(cache) = self.cache
+            && cache
+                .get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id)
+                .is_none()
+        {
+            self.insert(id, prefix, page);
+            return true;
+        }
+        false
+    }
+
+    fn walk(
+        &self,
+        root: &str,
+        key: &[u8; 16],
+    ) -> Result<Option<crate::filter::FilterEntry>, crate::ResourceError> {
+        let tree = self.tree(root)?;
+        let mut counts = self.counts.get();
+        let answer = tree.walk(self, key, &mut counts);
+        self.counts.set(counts);
+        self.filter_held.set(tree.held_pages());
+        answer
+    }
+
+    fn window_lookup(
+        &self,
+        store: &dyn crate::ResourceArchiveStore,
+        directory_root: &str,
+        key_digest: &str,
+    ) -> Result<Option<crate::ResourceArchiveLookupEntryV1>, crate::ResourceError> {
+        let window = self.window(store, directory_root)?;
+        let mut counts = self.window_counts.get();
+        let answer = window.lookup(store, key_digest, &mut counts);
+        self.window_counts.set(counts);
+        self.window_held.set(window.held_pages() as u64);
+        answer
     }
 }
 
 /// The archive's answer for `key` in a boundary or in command admission:
-/// the window through the view's provider, then the horizon filter through
-/// the scope slot and the object cache.
+/// the window through the scope's held directory and lookup pages (read
+/// through the view's provider on a miss), then the horizon filter through
+/// the scope's held tree and the object cache.
 fn archived_record_in_view(
     view: &SimulationView<'_>,
     state: &crate::ResourceState,
@@ -472,12 +676,35 @@ fn archived_record_in_view(
     crate::ResourceArchivedRecordV1<crate::ResourceTerminalArchiveRecordV1>,
     crate::ResourceError,
 > {
+    let store = ViewResourceArchiveProvider(view);
     crate::horizon::lookup_terminal_record(
         state,
-        &ViewResourceArchiveProvider(view),
-        &ViewFilterPages(view),
+        &store,
+        &ScopedFilterPages::of_view(view, &store),
         key,
     )
+}
+
+/// The archive part of a pass's duplicate check for an operation key: no
+/// archive head answers `Absent`; otherwise the window through `store`,
+/// then, behind the cut, the horizon filter through `filter`.
+fn archived_outcome_with(
+    state: &crate::ResourceState,
+    store: &dyn crate::ResourceArchiveStore,
+    filter: &ScopedFilterPages<'_>,
+    operation_key: &crate::ResourceOperationKey,
+) -> Result<crate::ResourceArchivedRecordV1<crate::ResourceOperationOutcome>, crate::ResourceError>
+{
+    if state.archive_head.directory_root.is_none() {
+        return Ok(canwu_api::ArchivedRecordV1::Absent);
+    }
+    crate::horizon::lookup_terminal_record(
+        state,
+        store,
+        filter,
+        &crate::ResourceTerminalRecordKeyV1::Outcome(operation_key.clone()),
+    )
+    .and_then(crate::outcome_answer)
 }
 
 /// [`archived_record_in_view`] for an operation key's outcome.
@@ -486,16 +713,383 @@ fn archived_outcome_in_view(
     state: &crate::ResourceState,
     operation_key: &crate::ResourceOperationKey,
 ) -> Result<crate::ResourceArchivedRecordV1<crate::ResourceOperationOutcome>, CanwuError> {
-    if state.archive_head.directory_root.is_none() {
-        return Ok(canwu_api::ArchivedRecordV1::Absent);
-    }
-    archived_record_in_view(
-        view,
+    let store = ViewResourceArchiveProvider(view);
+    archived_outcome_with(
         state,
-        &crate::ResourceTerminalRecordKeyV1::Outcome(operation_key.clone()),
+        &store,
+        &ScopedFilterPages::of_view(view, &store),
+        operation_key,
     )
-    .and_then(crate::outcome_answer)
     .map_err(archive_read_error)
+}
+
+/// What a diagnostic archive read answered, and what it read from the store
+/// (G-140 owed measurements). Not part of the supported API.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResourceArchiveDiagnosticReadV1<T> {
+    /// The answer, as the boundary's read would give it.
+    pub answer: T,
+    /// Filter pages loaded through the run's provider: the root on its first
+    /// read in a scope, and each page below it the object cache missed.
+    pub filter_pages_read: u64,
+    /// Every object loaded through the run's provider, filter pages included
+    /// (the window's head directory and lookup pages).
+    pub objects_read: u64,
+    /// Window objects (the head directory and lookup pages) loaded through
+    /// the run's provider: none once the scope holds them (G-142 Step 3).
+    pub window_objects_read: u64,
+    /// Lookup pages taken from the scope's held window.
+    pub scope_window_pages_hit: u64,
+    /// Filter pages below the root taken from the scope's held tree (W1).
+    pub scope_filter_pages_hit: u64,
+    /// Filter pages below the root taken from the run's object cache, or
+    /// from the provider on its miss: the shared-cache touches.
+    pub filter_pages_fetched: u64,
+    /// Interior filter pages the scope holds below the root after the call
+    /// (at most [`ResourceArchiveScopeCapsV1::filter_pages`]).
+    pub scope_filter_pages_held: u64,
+    /// Lookup pages the scope holds after the call (at most
+    /// [`ResourceArchiveScopeCapsV1::window_pages`]).
+    pub scope_window_pages_held: u64,
+    /// Bytes the scope holds after the call, across all its trees and
+    /// windows (at most [`ResourceArchiveScopeCapsV1::total_bytes`]). A
+    /// scope only grows, so this is also its peak so far.
+    pub scope_held_bytes: u64,
+    /// The caps this call gave the scope, after clamping to the default.
+    pub scope_caps: ResourceArchiveScopeCapsV1,
+}
+
+/// A scope for the diagnostic lookups, of one run: one stands for one
+/// boundary of the run whose cache handle it was made with, and every
+/// diagnostic through it reads that run's provider and cache, so what it
+/// holds never meets another run's cache. Its slot is private, so a
+/// boundary's or a view's slot can't be passed in, and it holds only what
+/// the diagnostics put in it. Not part of the supported API.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ResourceArchiveDiagnosticScope {
+    slot: canwu_api::ArchiveScopeSlot,
+    cache: canwu_api::ArchiveObjectCacheHandle,
+}
+
+impl ResourceArchiveDiagnosticScope {
+    /// An empty scope of the run whose archive cache handle is `cache`.
+    #[must_use]
+    pub fn new(cache: &canwu_api::ArchiveObjectCacheHandle) -> Self {
+        Self {
+            slot: canwu_api::ArchiveScopeSlot::default(),
+            cache: cache.clone(),
+        }
+    }
+
+    /// The bytes the scope's tree of `filter_root` and its window of
+    /// `directory_root` account for, recounted from what they hold (links
+    /// walked, lookup pages listed, the directory) rather than from the
+    /// budget. In a scope with one root and one directory, it equals
+    /// [`ResourceArchiveDiagnosticReadV1::scope_held_bytes`] unless a holder
+    /// skipped the budget. It walks everything the scope holds, so it is a
+    /// call of its own, kept out of the timed lookups. Not part of the
+    /// supported API.
+    #[must_use]
+    pub fn held_bytes_recounted(
+        &self,
+        filter_root: Option<&str>,
+        directory_root: Option<&str>,
+    ) -> u64 {
+        let tree = filter_root
+            .and_then(|id| {
+                self.slot
+                    .get(crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id)
+            })
+            .and_then(|value| value.downcast::<crate::filter::ScopeFilterTree>().ok())
+            .map_or(0, |tree| tree.recounted_bytes());
+        let window = directory_root
+            .and_then(|id| {
+                self.slot
+                    .get(crate::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE, id)
+            })
+            .and_then(|value| value.downcast::<crate::horizon::ScopeWindow>().ok())
+            .map_or(0, |window| window.recounted_bytes());
+        tree + window
+    }
+
+    /// The scope's filter pages for one call, with `caps` clamped.
+    fn pages<'a>(
+        &'a self,
+        store: &'a DiagnosticArchiveProvider<'a>,
+        caps: ResourceArchiveScopeCapsV1,
+    ) -> ScopedFilterPages<'a> {
+        ScopedFilterPages::new(store, Some(self.cache.cache()), &self.slot, caps.clamped())
+    }
+}
+
+/// The bytes held now by every archive scope created on this thread
+/// (boundaries, command admissions, diagnostic scopes), and their peak
+/// since the last [`diagnostic_reset_resource_archive_scope_peak`]. A
+/// boundary runs on the thread that settles it, so a test sees its
+/// boundaries' scopes here. Not part of the supported API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResourceArchiveScopeBytesV1 {
+    /// Bytes held by the scopes still alive.
+    pub live: u64,
+    /// The most held at once since the last reset.
+    pub peak: u64,
+}
+
+/// [`ResourceArchiveScopeBytesV1`] of this thread. Not part of the
+/// supported API.
+#[doc(hidden)]
+#[must_use]
+pub fn diagnostic_resource_archive_scope_bytes() -> ResourceArchiveScopeBytesV1 {
+    let (live, peak) = crate::filter::ThreadScopeBytes::current().read();
+    ResourceArchiveScopeBytesV1 { live, peak }
+}
+
+/// Sets this thread's scope peak to the bytes held now. Not part of the
+/// supported API.
+#[doc(hidden)]
+pub fn diagnostic_reset_resource_archive_scope_peak() {
+    crate::filter::ThreadScopeBytes::current().reset_peak();
+}
+
+/// The caps of what one scope holds of the archive (W1 and G-142 Step 3).
+/// A boundary always uses the default; the diagnostics take lower ones so
+/// that a test can reach a cap, and clamp higher ones to the default. Not
+/// part of the supported API.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceArchiveScopeCapsV1 {
+    /// Interior filter pages held below one root.
+    pub filter_pages: u64,
+    /// Lookup pages held under one head directory.
+    pub window_pages: usize,
+    /// Bytes held by the whole scope, every tree and window together.
+    pub total_bytes: u64,
+}
+
+impl Default for ResourceArchiveScopeCapsV1 {
+    fn default() -> Self {
+        Self {
+            filter_pages: crate::filter::MAX_SCOPE_HELD_FILTER_PAGES,
+            window_pages: crate::horizon::MAX_SCOPE_HELD_WINDOW_PAGES,
+            total_bytes: crate::filter::MAX_SCOPE_HELD_BYTES,
+        }
+    }
+}
+
+impl ResourceArchiveScopeCapsV1 {
+    /// Each cap at most the default's.
+    fn clamped(self) -> Self {
+        let most = Self::default();
+        Self {
+            filter_pages: self.filter_pages.min(most.filter_pages),
+            window_pages: self.window_pages.min(most.window_pages),
+            total_bytes: self.total_bytes.min(most.total_bytes),
+        }
+    }
+}
+
+/// The run's provider as a boundary's view reads it (through the same
+/// debug read recording as [`ViewResourceArchiveProvider`]), counting what
+/// it loads. Read-only.
+struct DiagnosticArchiveProvider<'a> {
+    cache: &'a canwu_api::ArchiveObjectCacheHandle,
+    objects: std::cell::Cell<u64>,
+    filter_pages: std::cell::Cell<u64>,
+    window_objects: std::cell::Cell<u64>,
+}
+
+impl<'a> DiagnosticArchiveProvider<'a> {
+    const fn new(cache: &'a canwu_api::ArchiveObjectCacheHandle) -> Self {
+        Self {
+            cache,
+            objects: std::cell::Cell::new(0),
+            filter_pages: std::cell::Cell::new(0),
+            window_objects: std::cell::Cell::new(0),
+        }
+    }
+
+    fn read<T>(
+        &self,
+        answer: T,
+        pages: &ScopedFilterPages<'_>,
+    ) -> ResourceArchiveDiagnosticReadV1<T> {
+        let counts = pages.counts.get();
+        ResourceArchiveDiagnosticReadV1 {
+            answer,
+            filter_pages_read: self.filter_pages.get(),
+            objects_read: self.objects.get(),
+            window_objects_read: self.window_objects.get(),
+            scope_window_pages_hit: pages.window_counts.get().held,
+            scope_filter_pages_hit: counts.held,
+            filter_pages_fetched: counts.fetched,
+            scope_filter_pages_held: pages.filter_held.get(),
+            scope_window_pages_held: pages.window_held.get(),
+            scope_held_bytes: pages
+                .existing_budget()
+                .map_or(0, |budget| budget.held_bytes()),
+            scope_caps: pages.caps,
+        }
+    }
+}
+
+impl crate::ResourceArchiveStore for DiagnosticArchiveProvider<'_> {
+    fn store_resource_archive_object(
+        &self,
+        _namespace: &str,
+        _object_id: &str,
+        _bytes: &[u8],
+    ) -> Result<(), crate::ResourceError> {
+        Err(crate::ResourceError::InvalidLifecycle(
+            "a diagnostic archive read is read-only".to_owned(),
+        ))
+    }
+
+    fn load_resource_archive_object(
+        &self,
+        namespace: &str,
+        object_id: &str,
+    ) -> Result<Option<Vec<u8>>, crate::ResourceError> {
+        self.objects.set(self.objects.get() + 1);
+        if namespace == crate::RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE {
+            self.filter_pages.set(self.filter_pages.get() + 1);
+        }
+        if namespace == crate::RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE
+            || namespace == crate::RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE
+        {
+            self.window_objects.set(self.window_objects.get() + 1);
+        }
+        archive_reads::load(namespace, object_id, || {
+            self.cache
+                .load_object(namespace, object_id)
+                .map_err(|error| crate::ResourceError::InvalidDefinition(error.to_string()))
+        })
+    }
+
+    fn persist_resource_archive_retention(
+        &self,
+        _handle: &crate::ResourceArchiveRetentionHandleV1,
+    ) -> Result<(), crate::ResourceError> {
+        Err(crate::ResourceError::InvalidLifecycle(
+            "a diagnostic archive read is read-only".to_owned(),
+        ))
+    }
+
+    fn finalize_resource_archive_retention(
+        &self,
+        _handle_id: &str,
+        _phase: crate::ResourceArchiveRetentionPhaseV1,
+    ) -> Result<(), crate::ResourceError> {
+        Err(crate::ResourceError::InvalidLifecycle(
+            "a diagnostic archive read is read-only".to_owned(),
+        ))
+    }
+}
+
+/// Diagnostic, not part of the supported API (G-140 owed measurements):
+/// the horizon filter walk of `key` from `filter_root`, exactly as a
+/// boundary's duplicate check walks it (W1): the root is read once per
+/// `scope` through the run's provider and kept in `scope` with the interior
+/// pages the scope's walks visited, decoded and linked, up to a cap; every
+/// other page below it comes from the run's object cache, read through the
+/// provider, checked, and inserted on a miss, as a boundary inserts it; the
+/// run is the one `scope` was made for. `scope` stands for one boundary:
+/// share one across the lookups a boundary would make. The answer is the key's filter entry
+/// (`Filtered`), or `None` when the filter does not hold it. It writes no
+/// state; like a boundary, it only fills the cache and `scope`. Only
+/// `Outcome` and `Loss` keys are ever in the filter.
+#[doc(hidden)]
+pub fn diagnostic_resource_archive_filter_lookup(
+    scope: &ResourceArchiveDiagnosticScope,
+    filter_root: &str,
+    key: &crate::ResourceTerminalRecordKeyV1,
+) -> Result<
+    ResourceArchiveDiagnosticReadV1<Option<crate::ResourceArchiveBehindHorizonV1>>,
+    CanwuError,
+> {
+    diagnostic_resource_archive_filter_lookup_capped(
+        scope,
+        filter_root,
+        key,
+        ResourceArchiveScopeCapsV1::default(),
+    )
+}
+
+/// [`diagnostic_resource_archive_filter_lookup`] with `caps`, each clamped
+/// to at most the default, for what `scope` holds: a tree's cap when the
+/// scope has not read `filter_root` yet, the total when it has no budget yet
+/// (held objects keep the caps they were made with). Not part of the
+/// supported API.
+#[doc(hidden)]
+pub fn diagnostic_resource_archive_filter_lookup_capped(
+    scope: &ResourceArchiveDiagnosticScope,
+    filter_root: &str,
+    key: &crate::ResourceTerminalRecordKeyV1,
+    caps: ResourceArchiveScopeCapsV1,
+) -> Result<
+    ResourceArchiveDiagnosticReadV1<Option<crate::ResourceArchiveBehindHorizonV1>>,
+    CanwuError,
+> {
+    let store = DiagnosticArchiveProvider::new(&scope.cache);
+    let pages = scope.pages(&store, caps);
+    let digest = crate::resource_archive_lookup_key_digest(key).map_err(archive_read_error)?;
+    let entry = crate::filter::find_filter_entry(&pages, filter_root, &digest)
+        .map_err(archive_read_error)?;
+    Ok(store.read(entry.map(|entry| entry.behind()), &pages))
+}
+
+/// Diagnostic, not part of the supported API (G-140 owed measurements):
+/// the archive part of one pass's duplicate check, the same function a
+/// boundary runs for an operation key whose outcome the hot root does not
+/// hold (`archived_outcome_in_view`): no archive head answers `Absent`;
+/// otherwise the window (head directory and lookup index, held for the
+/// scope, G-142 Step 3) through the run's provider, then, behind a cut, the
+/// filter walk of [`diagnostic_resource_archive_filter_lookup`] through
+/// `scope` and the run's object cache. With the horizon off, or with no
+/// cut, it stops after the window. The hot-root map lookup that precedes it
+/// in a boundary is not included. `state` is the run's resource root. It
+/// writes no state; like a boundary, it only fills the cache and `scope`.
+#[doc(hidden)]
+pub fn diagnostic_resource_duplicate_check(
+    scope: &ResourceArchiveDiagnosticScope,
+    state: &crate::ResourceState,
+    operation_key: &crate::ResourceOperationKey,
+) -> Result<
+    ResourceArchiveDiagnosticReadV1<
+        crate::ResourceArchivedRecordV1<crate::ResourceOperationOutcome>,
+    >,
+    CanwuError,
+> {
+    diagnostic_resource_duplicate_check_capped(
+        scope,
+        state,
+        operation_key,
+        ResourceArchiveScopeCapsV1::default(),
+    )
+}
+
+/// [`diagnostic_resource_duplicate_check`] with `caps`, each clamped to at
+/// most the default, for what `scope` holds of a root, a directory or a
+/// budget it has not made yet. Not part of the supported API.
+#[doc(hidden)]
+pub fn diagnostic_resource_duplicate_check_capped(
+    scope: &ResourceArchiveDiagnosticScope,
+    state: &crate::ResourceState,
+    operation_key: &crate::ResourceOperationKey,
+    caps: ResourceArchiveScopeCapsV1,
+) -> Result<
+    ResourceArchiveDiagnosticReadV1<
+        crate::ResourceArchivedRecordV1<crate::ResourceOperationOutcome>,
+    >,
+    CanwuError,
+> {
+    let store = DiagnosticArchiveProvider::new(&scope.cache);
+    let pages = scope.pages(&store, caps);
+    let answer =
+        archived_outcome_with(state, &store, &pages, operation_key).map_err(archive_read_error)?;
+    Ok(store.read(answer, &pages))
 }
 
 /// A failed archive read in a boundary or in command admission: a missing,
@@ -2031,19 +2625,95 @@ fn settle_resource_lifecycle(
     {
         return Ok(BoundaryProposal::default());
     }
-    let mut work = crate::ResourceRootWork::new(view, live)?;
+    // The fast attempt (G-142): each operation checks its limits only, the
+    // boundary's records move aside after each packet, and allocation
+    // passes read their requester's demands from an index. The
+    // per-operation path of 0.32.0, and the fallback forced on valid input,
+    // are reachable from this crate's unit tests only.
+    let path = crate::settle::settle_path();
+    let old_path = path == crate::settle::SettlePath::Old;
+    let checks = if old_path {
+        crate::settle::OperationChecks::Full
+    } else {
+        crate::settle::OperationChecks::Limits
+    };
+    let forced = path == crate::settle::SettlePath::Named;
     let _reads = archive_reads::session();
-    let proposal =
-        archive_reads::recording(|| settle_lifecycle_on(view, context, &admitted, &mut work))?;
+    let fast = if forced {
+        Err(CanwuError::new(
+            ErrorCode::InvalidDomainRecord,
+            "the fallback was forced by a unit test",
+        ))
+    } else {
+        let mut work = crate::ResourceRootWork::new(view, live)?;
+        // Whatever the attempt changed is dropped with its work.
+        archive_reads::recording(|| {
+            settle_lifecycle_on(view, context, &admitted, &mut work, checks, !old_path)
+        })
+    };
+    let proposal = match fast {
+        Ok(proposal) => proposal,
+        Err(error) if old_path => return Err(error),
+        // The fallback, production code in every build: the fast attempt
+        // failed, for any reason. The boundary settles again on the
+        // per-operation path (each operation validated in full and nothing
+        // moved aside, with the index), so that a failure names the first
+        // operation that broke an invariant, and that settlement's result
+        // is the boundary's. It starts from the boundary's start state: a
+        // new work on the live root the view holds, which nothing of the
+        // fast attempt reached (its work is dropped with it; debug builds
+        // replay the archive objects it read, which are content-addressed).
+        // It reads the view and the admitted packets only, so a replay of
+        // the boundary falls back the same way.
+        Err(fast_failure) => {
+            let mut again = crate::ResourceRootWork::new(view, live)?;
+            let settled = settle_lifecycle_on(
+                view,
+                context,
+                &admitted,
+                &mut again,
+                crate::settle::OperationChecks::Named,
+                false,
+            );
+            // Left for the run's host whether the boundary settles or
+            // fails: the runtime keeps it on `Err` as well.
+            crate::settle::note_fallback(
+                view,
+                &crate::ResourceSettleFallback {
+                    boundary_id: context.boundary_id,
+                    at: context.at,
+                    fast_attempt: fast_failure.to_string(),
+                    failure: settled.as_ref().err().map(ToString::to_string),
+                },
+            );
+            // Valid input never falls back, and an invalid boundary fails
+            // on both paths: a fallback that settles the boundary is a bug
+            // in the fast path, unless a unit test forced it.
+            debug_assert!(
+                forced || settled.is_err(),
+                "G-142: the fast attempt failed ({fast_failure}), but the per-operation path settles the boundary"
+            );
+            return settled;
+        }
+    };
     // Every debug build settles the same packets on the whole root as well
     // and requires the same proposal, so the test suites check that the
-    // records a packet reads are attached before it settles.
+    // records a packet reads are attached before it settles, and that the
+    // records moved aside are read back. A whole-root settlement that fails
+    // where the live root's settled is the same kind of difference, and
+    // panics as well.
     #[cfg(debug_assertions)]
     {
         let mut whole = crate::ResourceRootWork::new(view, live)?;
         whole.attach_all()?;
-        let expected =
-            archive_reads::replaying(|| settle_lifecycle_on(view, context, &admitted, &mut whole))?;
+        let expected = archive_reads::replaying(|| {
+            settle_lifecycle_on(view, context, &admitted, &mut whole, checks, false)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "the resource lifecycle settled on the live root but failed on the whole root: {error}"
+            )
+        });
         assert_eq!(
             proposal, expected,
             "the resource lifecycle settled differently on the live root than on the whole root"
@@ -2388,20 +3058,51 @@ fn allocation_demands(
     packet: &ResourceAuthorizedAllocationV1,
 ) -> std::collections::BTreeSet<crate::ResourceDemandId> {
     let at = packet.request.at;
-    state
-        .demand_due_index
-        .range(..=at)
-        .chain(state.demand_expiry_index.range(..=at))
-        .flat_map(|(_, ids)| ids.iter())
-        .chain(state.dirty_demands.iter())
-        .filter(|id| {
-            state
-                .demands
-                .get(*id)
-                .is_some_and(|demand| demand.requester == packet.requester)
+    let scanned = || {
+        state
+            .demand_due_index
+            .range(..=at)
+            .chain(state.demand_expiry_index.range(..=at))
+            .flat_map(|(_, ids)| ids.iter())
+            .chain(state.dirty_demands.iter())
+            .filter(|id| {
+                state
+                    .demands
+                    .get(*id)
+                    .is_some_and(|demand| demand.requester == packet.requester)
+            })
+            .cloned()
+            .collect()
+    };
+    // With the requester's demands indexed (G-142), the same set from its
+    // own demands.
+    let Some(demands) = state.indexed_requester_demands(&packet.requester) else {
+        return scanned();
+    };
+    let indexed: std::collections::BTreeSet<_> =
+        crate::settle::indexed_by_time(&state.demand_due_index, &demands, at, |demand| {
+            demand.due_at
         })
-        .cloned()
-        .collect()
+        .into_iter()
+        .chain(crate::settle::indexed_by_time(
+            &state.demand_expiry_index,
+            &demands,
+            at,
+            |demand| demand.expires_at,
+        ))
+        .chain(
+            demands
+                .iter()
+                .filter(|demand| state.dirty_demands.contains(&demand.id))
+                .map(|demand| demand.id.clone()),
+        )
+        .collect();
+    debug_assert_eq!(
+        indexed,
+        scanned(),
+        "the requester index chose other demands to attach"
+    );
+    indexed
 }
 
 /// The operation keys a resource packet of `packet_type` settles under, as
@@ -2516,13 +3217,22 @@ fn packet_partition_keys(
     }
 }
 
-/// Settles `admitted` on `work` and proposes what changed.
+/// Settles `admitted` on `work` and proposes what changed. Each operation
+/// checks `checks`; with `seal`, the records each packet left as archive
+/// candidates move aside after it ([`crate::ResourceRootWork::seal`]), and
+/// are taken back before the root's whole validation at the end. Every
+/// settlement indexes the demands of each requester, the old path of the
+/// unit tests apart.
 fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
     view: &SimulationView<'_>,
     context: &BoundaryContext,
     admitted: &[IngressId],
     work: &mut crate::ResourceRootWork<'s, S>,
+    checks: crate::settle::OperationChecks,
+    seal: bool,
 ) -> Result<BoundaryProposal, CanwuError> {
+    work.state
+        .begin_boundary_settling(checks, !crate::settle::old_path());
     let mut settlement = LifecycleSettlement::default();
     // Where the expiry index stood before this boundary settled anything:
     // the boundary moves its wakes only when that changes.
@@ -2753,6 +3463,10 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
             }
             _ => {}
         }
+        // Archive maintenance settles first, before anything moves aside.
+        if seal && packet_type != RESOURCE_ARCHIVE_RETENTION_ACK_INGRESS {
+            work.seal()?;
+        }
     }
     // The sweep at the end expires what the boundary's own operations left
     // past its instant, the demands past the first sweep's budget, and those
@@ -2790,6 +3504,14 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
             CanwuError::new(ErrorCode::ValueOutOfRange, "resource version overflow")
         })?)
         .map_err(resource_canwu_error)?;
+    // The records moved aside come back first, so that the whole validation
+    // sees every record the boundary settled, as it did after the last
+    // operation on 0.32.0: once a boundary, linear in its records. Under
+    // `Limits`, a failure here ends the fast attempt, and the plugin's
+    // fallback names the operation.
+    if seal {
+        work.unseal()?;
+    }
     work.state.validate().map_err(resource_canwu_error)?;
     let mut writes = work.persist("Settle resource lifecycle ingress")?;
     writes.append(&mut directives);

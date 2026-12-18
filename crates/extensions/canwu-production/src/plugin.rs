@@ -18,11 +18,12 @@ use canwu_api::{
     KnowledgeRecordDraft, KnowledgeRecordKind, KnowledgeSchemaId, KnowledgeSubject,
     KnowledgeSubjectSchema, KnowledgeSubjectTarget, KnowledgeSubjectTargetKind,
     KnowledgeWriteGrant, MAX_KNOWLEDGE_PAGE_SIZE, PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD,
-    PayloadSchema, PluginActionDescriptor, PluginArchiveObjectProvider, PluginArchiveRetention,
-    PluginIngressDescriptor, PluginIngressPermit, PluginIngressRequest, PluginIngressTarget,
-    PluginKnowledgeSchema, PluginRegistrar, RandomOperationTarget, RandomStreamKey, SimDuration,
-    SimTime, SimulationPlugin, SimulationView, StateKey, StateVisibility, SystemCadence,
-    SystemDirective, canonical_hash, payload_required_evidence_continuation_property_v1,
+    PayloadSchema, PluginActionDescriptor, PluginActivationContext, PluginArchiveObjectProvider,
+    PluginArchiveRetention, PluginIngressDescriptor, PluginIngressPermit, PluginIngressRequest,
+    PluginIngressTarget, PluginKnowledgeSchema, PluginRegistrar, RandomOperationTarget,
+    RandomStreamKey, SimDuration, SimTime, SimulationPlugin, SimulationView, StateKey,
+    StateVisibility, SystemCadence, SystemDirective, canonical_hash,
+    payload_required_evidence_continuation_property_v1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -234,45 +235,15 @@ impl SimulationPlugin for ProductionPlugin {
     }
 
     fn validate_activation(&self, records: &[DomainRecord]) -> Result<(), CanwuError> {
-        let mut roots = BTreeSet::new();
-        for record in records {
-            if record
-                .reference
-                .kind
-                .matches_type::<ProductionBoundaryActivityRecord>()
-            {
-                if record.reference != production_boundary_activity_reference().into_untyped() {
-                    return Err(invalid(
-                        "production activation contains a misidentified boundary activity record",
-                    ));
-                }
-                record.decode_payload::<ProductionBoundaryActivityRecord>()?;
-                continue;
-            }
-            if !record
-                .reference
-                .kind
-                .matches_type::<ProductionRuntimeRecord>()
-            {
-                continue;
-            }
-            let state = record.decode_payload::<ProductionRuntimeRecord>()?;
-            if record.reference != state.runtime_reference().into_untyped()
-                || root_of_record(&record.reference).as_ref() != Some(&state.scope)
-                || !roots.insert(state.scope.clone())
-            {
-                return Err(invalid(
-                    "production activation contains a duplicated or misidentified runtime root",
-                ));
-            }
-            state.validate()?;
-            if state.draft()?.payload != record.payload {
-                return Err(invalid(
-                    "production activation root is not canonically encoded",
-                ));
-            }
-        }
-        Ok(())
+        validate_production_activation(records, None)
+    }
+
+    fn validate_activation_in(
+        &self,
+        records: &[DomainRecord],
+        context: &PluginActivationContext<'_>,
+    ) -> Result<(), CanwuError> {
+        validate_production_activation(records, Some(context))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -503,6 +474,167 @@ impl SimulationPlugin for ProductionPlugin {
         reports.visibility = StateVisibility::SameBoundary;
         registrar.register_boundary_system(reports, publish_holder_reports)
     }
+}
+
+/// The production activation check: every runtime root is canonical and
+/// unique. With a `context` (every kernel activation) each incident receipt
+/// must also have been evaluated by a boundary the run committed, and, when
+/// that boundary is retained, the boundary must have written the source
+/// version the receipt cites, with the digest it records, and made the
+/// trigger and severity draws the receipt cites.
+fn validate_production_activation<'a>(
+    records: &[DomainRecord],
+    context: Option<&PluginActivationContext<'a>>,
+) -> Result<(), CanwuError> {
+    let mut roots = BTreeSet::new();
+    // Roots that share an incident boundary share its draws: each retained
+    // boundary's draws are indexed once per activation, not once per root.
+    let mut draw_indexes = BTreeMap::<u64, IncidentDrawIndex<'a>>::new();
+    for record in records {
+        if record
+            .reference
+            .kind
+            .matches_type::<ProductionBoundaryActivityRecord>()
+        {
+            if record.reference != production_boundary_activity_reference().into_untyped() {
+                return Err(invalid(
+                    "production activation contains a misidentified boundary activity record",
+                ));
+            }
+            record.decode_payload::<ProductionBoundaryActivityRecord>()?;
+            continue;
+        }
+        if !record
+            .reference
+            .kind
+            .matches_type::<ProductionRuntimeRecord>()
+        {
+            continue;
+        }
+        let state = record.decode_payload::<ProductionRuntimeRecord>()?;
+        if record.reference != state.runtime_reference().into_untyped()
+            || root_of_record(&record.reference).as_ref() != Some(&state.scope)
+            || !roots.insert(state.scope.clone())
+        {
+            return Err(invalid(
+                "production activation contains a duplicated or misidentified runtime root",
+            ));
+        }
+        state.validate()?;
+        if state.draft()?.payload != record.payload {
+            return Err(invalid(
+                "production activation root is not canonically encoded",
+            ));
+        }
+        if let Some(context) = context {
+            validate_incident_receipts_at_activation(record, &state, context, &mut draw_indexes)?;
+        }
+    }
+    Ok(())
+}
+
+/// The activation refusal for a receipt evaluated above the run's committed
+/// boundary count.
+const UNCOMMITTED_INCIDENT_RECEIPT: &str =
+    "production activation holds an incident receipt that no committed boundary evaluated";
+/// The activation refusal for a receipt whose retained evaluation boundary
+/// did not write the source version it cites, with its digest.
+const UNWRITTEN_INCIDENT_SOURCE: &str = "production activation holds an incident receipt whose source version its evaluation boundary did not write";
+/// The activation refusal for a receipt whose retained evaluation boundary
+/// did not make the draws it cites.
+const UNDRAWN_INCIDENT_SAMPLE: &str = "production activation holds an incident receipt whose draws its evaluation boundary did not make";
+
+/// One retained boundary's draws on production's streams, by stream and
+/// address.
+type IncidentDrawIndex<'a> = BTreeMap<
+    (
+        &'a canwu_api::RandomStreamKey,
+        &'a canwu_api::RandomDrawAddress,
+    ),
+    Vec<&'a canwu_api::RandomDrawRecord>,
+>;
+
+/// Refuses an incident receipt that no boundary of this run checked.
+///
+/// A boundary writes a receipt only in its incident phase, from its own
+/// draws, and cites as its source the root version that the same boundary
+/// committed. So a receipt evaluated above the committed count came from
+/// no boundary: on a run created from its initial scenario the count is 0,
+/// and every receipt there is refused. A receipt whose evaluation boundary
+/// is retained must find its source version written by that boundary, with
+/// the recorded digest, and its trigger and severity samples among that
+/// boundary's draws. One whose boundary lies behind the run's cut cannot be
+/// re-read here; it came from a boundary of the run that sealed or released
+/// it, or from a continuation checkpoint whose continuation hash the host
+/// verified.
+fn validate_incident_receipts_at_activation<'a>(
+    record: &DomainRecord,
+    state: &ProductionState,
+    context: &PluginActivationContext<'a>,
+    draw_indexes: &mut BTreeMap<u64, IncidentDrawIndex<'a>>,
+) -> Result<(), CanwuError> {
+    // The receipts of one incident boundary cite one source version of this
+    // root, so each version is looked up and hashed once. `draw_indexes`
+    // holds each retained boundary's draws by stream and address, built at
+    // its first use in this activation.
+    let mut written = BTreeMap::<(u64, u64), Option<String>>::new();
+    for receipt in state.incident_receipts.values() {
+        let boundary = receipt.evaluation_boundary;
+        if boundary.get() > context.committed_boundary_count() {
+            return Err(invalid(UNCOMMITTED_INCIDENT_RECEIPT));
+        }
+        if !context.boundary_is_retained(boundary) {
+            continue;
+        }
+        let key = (boundary.get(), receipt.source_record_revision);
+        let digest = if let Some(digest) = written.get(&key) {
+            digest.clone()
+        } else {
+            let digest = context
+                .record_version_written_by(
+                    &record.reference,
+                    receipt.source_record_revision,
+                    boundary,
+                )
+                .map(|source| canonical_hash("canwu.production.runtime-cut.v1", source))
+                .transpose()?;
+            written.insert(key, digest.clone());
+            digest
+        };
+        if digest.as_deref() != Some(receipt.source_record_digest.as_str()) {
+            return Err(invalid(UNWRITTEN_INCIDENT_SOURCE));
+        }
+        // The same match `validate_production_runtime` makes against the
+        // whole draw journal, read from the evaluation boundary's own draws.
+        let draws = draw_indexes.entry(boundary.get()).or_insert_with(|| {
+            let mut index = IncidentDrawIndex::new();
+            for draw in context.random_draws_of(boundary) {
+                index
+                    .entry((&draw.stream, &draw.address))
+                    .or_default()
+                    .push(draw);
+            }
+            index
+        });
+        for sample in std::iter::once(&receipt.random.trigger).chain(receipt.random.severity.iter())
+        {
+            let matched = draws
+                .get(&(&sample.stream, &sample.address))
+                .is_some_and(|candidates| {
+                    candidates.iter().any(|draw| {
+                        draw.at == receipt.evaluated_at
+                            && draw.operation_evidence.as_ref()
+                                == Some(&receipt.random.operation_evidence)
+                            && draw.upper_exclusive == sample.upper_exclusive
+                            && draw.value == sample.value
+                    })
+                });
+            if !matched {
+                return Err(invalid(UNDRAWN_INCIDENT_SAMPLE));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The root a command names, decoded and validated. A command that names no

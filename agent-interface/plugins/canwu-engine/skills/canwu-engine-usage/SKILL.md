@@ -217,7 +217,8 @@ with a machine-validated payload and declared core/component access.
   requests reach, so a host that needs work in proportion to what changed
   reads the named records instead. After a restore, read everything again.
 - To implement `CanwuRun` yourself, read "Upgrading from 0.21.0" in the
-  0.22.0 entry of `docs/versioning.md`.
+  0.22.0 entry of `docs/versioning.md`, and add the nine reads that the
+  0.33.0 entry lists under "The source-incompatible changes".
 
 ## Save, seal, and continue (0.16.0 contract; 0.20.0 writes continuation format 4)
 

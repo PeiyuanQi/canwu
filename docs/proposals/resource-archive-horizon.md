@@ -65,7 +65,10 @@ What changed from revision 5 to revision 6, in short:
   0.5 s after a pause. A monthly advance takes about 6-9 steps (§5, D29; restated in revision 7).
 - **B10.** Test 27 removes and forges the root on a warm run and on its fork, expecting exactly one root load per
   boundary; the no-store case is labelled a regression guard (§11).
-- **S24.** The root read lives in a per-scope slot owned by the boundary, not on the fork-shared cache (§6).
+- **S24.** The root read lives in a per-scope slot owned by the boundary, not on the fork-shared cache (§6). (0.33.0,
+  W1 and G-142 Step 3:) the slot also holds, per root, the interior filter pages the scope walked, and, per head
+  directory, the directory and the lookup pages it read, under per-root, per-directory and per-scope byte caps; all
+  dropped with the scope (§6).
 - **S26.** A chunk takes a source blob's keys all or none; the stall bound assumes no blob size (§5).
 - **S27.** The prefill is strict; the restore check does not find damage below the root, the prefill does up to the
   cap (CM Design ruling 1), the audit beyond (§6, §7, D26, D27).
@@ -1168,6 +1171,23 @@ B9 fix right and asked for the kernel side (S28), per-scope root state (S24) and
   fails the boundary exactly as an uncached read does, and the provider's read counts are deterministic per boundary:
   one read for each distinct filter root looked up in it (two in a closing boundary that looked up on both sides of
   the close), and none below a root when the cache holds the path.
+- **(0.33.0, W1 and G-142 Step 3.) The slot holds more than the root.** Per root id, a `ScopeFilterTree` links the
+  decoded interior pages the scope's walks visited (65,536 at most per root), so a later walk in the scope follows
+  them without the shared cache; leaves stay on the cache. The shared cache counts the entries its eviction takes
+  from the interior clock (`ArchiveObjectCache::interior_sweeps`); each held page records the count at its last
+  cache contact, and a held visit touches the cache (a `get`, or a re-insert of a page the cache lost) only when
+  that count has moved or the contact left the page's bit clear. Otherwise 0.32.0's `get` would have changed
+  nothing, so the cache's entries, reference bits and re-insertions are exactly as in 0.32.0 whatever it evicts
+  mid-boundary (W1 fix 2), at the cost of one atomic load per held visit. "Exactly" holds for one thread; with
+  forks on other threads sharing the cache it holds up to interleaving, the same cache operations in an order
+  0.32.0 could also produce. It rests on interior filter pages staying in the interior tier, which only a host that
+  breaks the cache contract (an `ArchiveObjectCache::insert` of another object under a filter page id) could change.
+  Per head
+  directory id, a `ScopeWindow` holds the directory and the authenticated lookup pages read (8,192 at most per
+  directory). One byte budget per slot bounds all of them together (32 MiB); past any cap, lookups take the uncached
+  path. Each lookup still takes its root and directory ids from the state it reads, and every held object is
+  content-addressed and was authenticated before it was held, so answers are unchanged. Everything held is dropped
+  with the slot.
 - **The head directory is read through the provider as today**, once per lookup (RES `archive.rs:2746-2749`); the
   cache does not touch it (N22).
 - **A page enters only after its id and prefix checks pass** (RES `archive.rs:1672-1698`), so a cached page is
@@ -1198,8 +1218,12 @@ B9 fix right and asked for the kernel side (S28), per-scope root state (S24) and
 - **The one remaining case, accepted by CM Design (ruling 2 of 2026-12-11):** a filter page **below the root** that
   this attachment's store served earlier, and has since lost or corrupted. A lookup served from the cache then gives
   the answer the intact store would have given, so the boundary applies where a fresh process would fail it with
-  `InvalidArchive`. Also, a root lost after its scope's read is answered for the rest of that scope (S24). A sweep
-  never deletes a reachable page, so this needs real store damage.
+  `InvalidArchive`. Also, a root lost after its scope's read is answered for the rest of that scope (S24). (0.33.0,
+  N5:) so are the scope's held window objects and interior filter pages. (R3-N4:) if the cache also evicts such an
+  interior filter page mid-boundary, the scope's next held visit re-inserts it from the scope, so later boundaries
+  answer it from the cache until it is evicted again (S28), where 0.32.0 failed the boundary at that visit. The
+  insert contract still holds: this attachment's provider served the page. A sweep never deletes a reachable page,
+  so this needs real store damage.
 - **Where the damage is found (S27):**
   - **not** by `check_resource_archive_restore`, which reads the head directory, cut directory, lookup root and
     filter root, nothing below them;

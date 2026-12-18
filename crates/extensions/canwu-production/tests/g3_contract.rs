@@ -5964,6 +5964,45 @@ fn a_held_input_whose_consumed_leg_was_archived_restores_from_the_resource_archi
             );
         }
     }
+
+    // G-141: the live run and the compacted run restored from its
+    // continuation checkpoint validate alike against both archives, the held
+    // input's leg read from the resource archive on each.
+    validate_production_runtime_with_archives(&canwu, &store, &store)
+        .expect("the live run validates with its leg archived");
+    validate_production_runtime_with_archives(&continued, &store, &store)
+        .expect("the compacted restore validates with its leg archived");
+    // Once the store lost the blob that holds the archived leg, both are
+    // refused with the same error.
+    assert!(
+        commit.additional_pages.is_empty(),
+        "the commit that took the leg wrote one blob"
+    );
+    let leg_blob = commit.directory.blob_ids[0].clone();
+    store
+        .objects
+        .write()
+        .unwrap()
+        .remove(&(
+            canwu_resource::RESOURCE_ARCHIVE_BLOB_NAMESPACE.to_owned(),
+            leg_blob,
+        ))
+        .expect("the archived leg's blob was stored");
+    let live_error = validate_production_runtime_with_archives(&canwu, &store, &store)
+        .expect_err("the live run is refused without the leg's blob");
+    let compacted_error = validate_production_runtime_with_archives(&continued, &store, &store)
+        .expect_err("the compacted restore is refused without the leg's blob");
+    assert_eq!(
+        live_error.code,
+        canwu_api::ErrorCode::InvalidDomainRecord,
+        "{live_error:?}"
+    );
+    assert!(
+        live_error.message.contains("resource archive"),
+        "{live_error:?}"
+    );
+    assert_eq!(live_error.code, compacted_error.code);
+    assert_eq!(live_error.message, compacted_error.message);
 }
 
 #[test]
@@ -10738,5 +10777,994 @@ mod gap_g140_production_pins {
             let carried = advance(&mut canwu, &store, at);
             assert!(carried.contains(&leg_key), "reversed {reversed}");
         }
+    }
+}
+
+/// G-141 fix 1: the receipt checks of the production validators on a handle
+/// restored from a continuation checkpoint, whose history begins at its
+/// continuation base. Each save is checked on the live `Canwu` that wrote it
+/// (no cut) and on the `CompactedCanwu` restored from its continuation
+/// checkpoint, through the verified restore. None of these tests has been
+/// run by its author (the package rules forbid it).
+mod gap_g141_history_cut {
+    use super::*;
+    use canwu_api::{
+        BoundaryWindow, CanwuError, CanwuRun, CommandAttemptId, CompactedCanwu, ContinuationBase,
+        DomainRecord, DomainRecordKind, DomainRecordRef, ErrorCode, EvidenceCursor, IngressReceipt,
+        IngressRecord, KnowledgeHeads, KnowledgeQuery, KnowledgeQueryResult, KnowledgeRecordKind,
+        KnowledgeRecordView, KnowledgeSubject, PluginIngressPermit, SimDuration,
+    };
+
+    /// A run handle that answers for the production root with a forged copy
+    /// and reads everything else from the run it wraps, as the resource
+    /// host-reader tests' `Altered` handle does. Restores refuse a forged
+    /// root by the state commitment or the continuation hash, so this is how
+    /// a test puts one in front of the validator on either handle.
+    struct ForgedRoot<'r> {
+        run: &'r dyn CanwuRun,
+        root: Arc<DomainRecord>,
+    }
+
+    impl<'r> ForgedRoot<'r> {
+        /// Decodes the run's production root, applies `edit`, and encodes
+        /// it canonically: the forged root passes the root's own checks.
+        fn new(run: &'r dyn CanwuRun, edit: impl FnOnce(&mut ProductionState)) -> Self {
+            let mut state = production_root_state(run, None)
+                .expect("production query")
+                .expect("production root");
+            edit(&mut state);
+            let reference = state.runtime_reference().into_untyped();
+            let live = run.domain_record(&reference).expect("live root").clone();
+            let encoded = state.into_initial_record().expect("forged root encodes");
+            Self {
+                run,
+                root: Arc::new(DomainRecord {
+                    payload: encoded.payload,
+                    references: encoded.references,
+                    ..live
+                }),
+            }
+        }
+
+        fn read<'a>(&'a self, record: &'a DomainRecord) -> &'a DomainRecord {
+            if record.reference == self.root.reference {
+                self.root.as_ref()
+            } else {
+                record
+            }
+        }
+    }
+
+    impl CanwuRun for ForgedRoot<'_> {
+        fn time(&self) -> SimTime {
+            self.run.time()
+        }
+        fn revision(&self) -> u64 {
+            self.run.revision()
+        }
+        fn checkpoint_hash(&self) -> &str {
+            self.run.checkpoint_hash()
+        }
+        fn entity_exists(&self, entity: &EntityRef) -> bool {
+            self.run.entity_exists(entity)
+        }
+        fn domain_record(&self, reference: &DomainRecordRef) -> Option<&DomainRecord> {
+            self.run
+                .domain_record(reference)
+                .map(|record| self.read(record))
+        }
+        fn domain_records(&self) -> Box<dyn Iterator<Item = &DomainRecord> + '_> {
+            Box::new(self.run.domain_records().map(|record| self.read(record)))
+        }
+        fn current_domain_record_version(
+            &self,
+            reference: &DomainRecordRef,
+        ) -> Result<Option<DomainRecordVersionRef>, CanwuError> {
+            self.run.current_domain_record_version(reference)
+        }
+        fn domain_record_version_evidence_exists(
+            &self,
+            reference: &DomainRecordVersionRef,
+        ) -> bool {
+            self.run.domain_record_version_evidence_exists(reference)
+        }
+        fn replay_stable_domain_record_version(
+            &self,
+            reference: &DomainRecordVersionRef,
+        ) -> Option<(DomainRecord, SimTime)> {
+            self.run.replay_stable_domain_record_version(reference)
+        }
+        fn kept_domain_record_version(
+            &self,
+            reference: &DomainRecordVersionRef,
+        ) -> Option<(DomainRecord, SimTime)> {
+            self.run.kept_domain_record_version(reference)
+        }
+        fn evidence_cursor(&self) -> Result<EvidenceCursor, CanwuError> {
+            self.run.evidence_cursor()
+        }
+        fn sealed_evidence_cursor(&self) -> Option<EvidenceCursor> {
+            self.run.sealed_evidence_cursor()
+        }
+        fn boundaries_between(
+            &self,
+            from: SimTime,
+            to: SimTime,
+        ) -> Result<BoundaryWindow, CanwuError> {
+            self.run.boundaries_between(from, to)
+        }
+        fn boundary_schedule_horizon(&self) -> SimDuration {
+            self.run.boundary_schedule_horizon()
+        }
+        fn pending_ingress(&self) -> Box<dyn Iterator<Item = &IngressRecord> + '_> {
+            self.run.pending_ingress()
+        }
+        fn enqueue_plugin_ingress(
+            &mut self,
+            _request: PluginIngressRequest,
+        ) -> Result<IngressReceipt, CanwuError> {
+            unreachable!("the handle only reads")
+        }
+        fn enqueue_permitted_plugin_ingress(
+            &mut self,
+            _request: PluginIngressRequest,
+            _permit: &PluginIngressPermit,
+        ) -> Result<IngressReceipt, CanwuError> {
+            unreachable!("the handle only reads")
+        }
+        fn admin_query_knowledge(
+            &self,
+            holder: KnowledgeHolderRef,
+            query: &KnowledgeQuery,
+        ) -> Result<KnowledgeQueryResult, CanwuError> {
+            self.run.admin_query_knowledge(holder, query)
+        }
+        fn knowledge_heads(
+            &self,
+            holder: &KnowledgeHolderRef,
+            kind: &KnowledgeRecordKind,
+            subjects: &[KnowledgeSubject],
+        ) -> Result<KnowledgeHeads, CanwuError> {
+            self.run.knowledge_heads(holder, kind, subjects)
+        }
+        fn knowledge_current_records<'a>(
+            &'a self,
+            holder: &'a KnowledgeHolderRef,
+            kind: &'a KnowledgeRecordKind,
+            subjects: &'a [KnowledgeSubject],
+        ) -> Box<dyn Iterator<Item = KnowledgeRecordView> + 'a> {
+            self.run.knowledge_current_records(holder, kind, subjects)
+        }
+        fn domain_record_shared(&self, reference: &DomainRecordRef) -> Option<Arc<DomainRecord>> {
+            if *reference == self.root.reference {
+                return Some(Arc::clone(&self.root));
+            }
+            self.run.domain_record_shared(reference)
+        }
+        fn domain_records_of_kind(
+            &self,
+            kind: &DomainRecordKind,
+        ) -> Box<dyn Iterator<Item = &DomainRecord> + '_> {
+            Box::new(
+                self.run
+                    .domain_records_of_kind(kind)
+                    .map(|record| self.read(record)),
+            )
+        }
+        fn domain_record_version(
+            &self,
+            reference: &DomainRecordVersionRef,
+        ) -> Option<DomainRecord> {
+            // The root's current version reads as the forged body, as
+            // `domain_record` does; every other version is the run's own.
+            if reference.record == self.root.reference
+                && self
+                    .run
+                    .current_domain_record_version(&reference.record)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(reference)
+            {
+                return Some(self.root.as_ref().clone());
+            }
+            self.run.domain_record_version(reference)
+        }
+        fn knowledge(&self) -> &KnowledgeSnapshot {
+            self.run.knowledge()
+        }
+        fn boundaries(&self) -> &[canwu_api::BoundaryRecord] {
+            self.run.boundaries()
+        }
+        fn command_attempts(&self) -> &[canwu_api::CommandAttemptRecord] {
+            self.run.command_attempts()
+        }
+        fn random_draws(&self) -> &[canwu_api::RandomDrawRecord] {
+            self.run.random_draws()
+        }
+        fn decision_ticket(
+            &self,
+            id: canwu_api::DecisionTicketId,
+        ) -> Option<&canwu_api::DecisionTicket> {
+            self.run.decision_ticket(id)
+        }
+        fn decision_trace(
+            &self,
+            id: canwu_api::DecisionTraceId,
+        ) -> Option<&canwu_api::DecisionTrace> {
+            self.run.decision_trace(id)
+        }
+        fn continuation_base(&self) -> Option<&ContinuationBase> {
+            self.run.continuation_base()
+        }
+        fn evidence_exists(&self, reference: &EvidenceRef) -> bool {
+            self.run.evidence_exists(reference)
+        }
+    }
+
+    /// Saves `run` as a continuation checkpoint and restores it compacted
+    /// through the verified restore.
+    fn restore(run: &Canwu) -> CompactedCanwu {
+        let plugin = ProductionPlugin;
+        let (checkpoint, hash) = run.continuation_checkpoint().expect("a save");
+        let restored = CompactedCanwu::from_continuation_checkpoint_verified(
+            checkpoint,
+            &hash,
+            &[&plugin as &dyn canwu_api::SimulationPlugin],
+        )
+        .expect("the save restores");
+        assert_eq!(restored.checkpoint_hash(), run.checkpoint_hash());
+        assert!(run.continuation_base().is_none(), "a live run has no cut");
+        restored
+    }
+
+    /// The restored handle's history cut.
+    fn cut(restored: &CompactedCanwu) -> EvidenceCursor {
+        assert!(restored.sealed_evidence_cursor().is_none());
+        restored
+            .continuation_base()
+            .expect("a continuation-restored run has a base")
+            .cut
+    }
+
+    /// A production-only run whose root holds one incident receipt, as in
+    /// `phase_ten_only_stages_and_phase_eleven_atomically_commits_incidents`.
+    fn incident_run() -> Canwu {
+        let plugin = ProductionPlugin;
+        let (mut state, holder, site_id, facility_id) = base_state();
+        let facility = state.facilities.get_mut(&facility_id).expect("facility");
+        facility.incident_risk_per_mille = 1_000;
+        facility.incident_max_severity_per_mille = 200;
+        let mut canwu = Canwu::new_with_plugins(73, scenario_with_production(state), &[&plugin])
+            .expect("production runtime");
+        enqueue_tracked_production_operation(
+            &mut canwu,
+            &holder,
+            9_001,
+            "production:g141-incident:create",
+            ProductionOperation::CreateWorkOrder {
+                work_order: work_order(
+                    "production:order:g141-incident",
+                    &holder,
+                    &ProcessRevisionId::new("production:household-process:v1").expect("process ID"),
+                    &site_id,
+                ),
+            },
+        );
+        settle_at_epoch(&mut canwu, "incident command admission");
+        settle_at_epoch(&mut canwu, "incident boundary");
+        assert!(
+            !production_state(&canwu).incident_receipts.is_empty(),
+            "the boundary wrote an incident receipt"
+        );
+        canwu
+    }
+
+    /// A production-only run whose root holds one decision receipt with a
+    /// command attempt, as in
+    /// `persisted_decision_tickets_fork_trace_and_replay_all_degraded_choices`
+    /// (its defer branch).
+    fn decision_run() -> (Canwu, canwu_api::DecisionTicketId) {
+        let plugin = ProductionPlugin;
+        let (mut state, holder, site_id, facility_id) = base_state();
+        let facility = state.facilities.get_mut(&facility_id).expect("facility");
+        facility.lifecycle = FacilityLifecycle::Degraded;
+        facility.condition_per_mille = 600;
+        let process_id = ProcessRevisionId::new("production:household-process:v1").expect("ID");
+        let mut order = work_order(
+            "production:order:g141-decision",
+            &holder,
+            &process_id,
+            &site_id,
+        );
+        order.lifecycle = WorkOrderLifecycle::Authorized;
+        let order_id = order.id.clone();
+        state.work_orders.insert(order.id.clone(), order);
+        state
+            .materialize_observation_head(
+                &ProductionObservationHeadKeyV1 {
+                    holder: holder.clone(),
+                    scope: site_id,
+                },
+                SimTime::EPOCH,
+                EvidenceRef::DomainRecordVersion(version::<ProductionRuntimeRecord>(
+                    PRODUCTION_RUNTIME_ID,
+                )),
+            )
+            .expect("decision observation cut");
+        let mut canwu = Canwu::new_with_plugins(91, scenario_with_production(state), &[&plugin])
+            .expect("production decision runtime");
+        let ticket_id = canwu_api::DecisionTicketId::new(1);
+        let controller = DecisionControllerBinding::new(
+            "workshop-controller",
+            DecisionPolicyIdentity::new(DecisionPolicyKind::Utility, "workshop-choice", "1"),
+            DecisionAuthority::Actor {
+                actor: PersonId::new(1),
+            },
+        );
+        let mut ticket = degraded_facility_decision_ticket(
+            &canwu,
+            ticket_id,
+            "workshop-controller",
+            &holder,
+            &order_id,
+            &facility_id,
+            None,
+        )
+        .expect("degraded facility decision ticket");
+        for option in &mut ticket.options {
+            option.utility_inputs.insert(
+                "defer".to_owned(),
+                i64::from(option.id == "defer_order") * 100,
+            );
+        }
+        for (request_id, mutation) in [
+            (
+                DecisionRequestId::new(1),
+                DecisionMutation::RegisterController { controller },
+            ),
+            (DecisionRequestId::new(2), DecisionMutation::Open { ticket }),
+        ] {
+            canwu
+                .enqueue_decision(
+                    canwu.time(),
+                    0,
+                    DecisionIngressRequest::new(request_id, canwu.revision(), mutation),
+                )
+                .expect("decision ingress");
+        }
+        canwu
+            .step_canonical()
+            .expect("decision intake")
+            .expect("decision intake boundary");
+        let policy = WeightedUtilityPolicy::new(
+            "workshop-choice",
+            "1",
+            UtilityProfile {
+                weights: BTreeMap::from([("defer".to_owned(), 1)]),
+            },
+        );
+        assert!(matches!(
+            canwu
+                .drive_decision(
+                    canwu.time(),
+                    0,
+                    DecisionRequestId::new(3),
+                    Some(CommandRequestId::new(1)),
+                    ticket_id,
+                    &policy,
+                )
+                .expect("decision preparation"),
+            DecisionEvaluation::Prepared(_)
+        ));
+        canwu
+            .step_canonical()
+            .expect("decision resolution")
+            .expect("decision resolution boundary");
+        canwu
+            .step_canonical()
+            .expect("production command ingress")
+            .expect("production command boundary");
+        assert!(
+            production_state(&canwu).decision_receipts[&ticket_id]
+                .command_attempt_id
+                .is_some(),
+            "the receipt names its command attempt"
+        );
+        (canwu, ticket_id)
+    }
+
+    /// Test 1. The incident receipt was evaluated before the save, so it lies
+    /// behind the restored handle's cut, which no longer holds its draws or
+    /// the boundary that wrote its source version. Both handles validate.
+    #[test]
+    fn a_pre_cut_incident_receipt_validates_alike_on_both_handles() {
+        let live = incident_run();
+        let restored = restore(&live);
+        for receipt in production_state(&live).incident_receipts.values() {
+            assert!(
+                receipt.evaluation_boundary.get() <= cut(&restored).boundary_count,
+                "the receipt lies behind the cut"
+            );
+        }
+        validate_production_runtime(&live).expect("the live run checks the receipt in full");
+        validate_production_runtime(&restored).expect("the restored run validates");
+    }
+
+    /// Test 2. The decision receipt's command attempt lies behind the
+    /// restored handle's cut; the run's counters still answer that it
+    /// exists. Both handles validate.
+    #[test]
+    fn a_pre_cut_decision_receipt_validates_alike_on_both_handles() {
+        let (live, ticket_id) = decision_run();
+        let restored = restore(&live);
+        let attempt = production_state(&live).decision_receipts[&ticket_id]
+            .command_attempt_id
+            .expect("a command attempt");
+        assert!(
+            attempt.get() <= cut(&restored).command_attempt_count,
+            "the attempt lies behind the cut"
+        );
+        validate_production_runtime(&live).expect("the live run validates");
+        validate_production_runtime(&restored).expect("the restored run validates");
+    }
+
+    /// Test 3. A receipt behind the cut is covered by the continuation hash:
+    /// a checkpoint whose incident receipt was changed is refused by the
+    /// verified restore. `Canwu` has no restore from a continuation
+    /// checkpoint, so that is the only route. The live run, which has no
+    /// cut, still checks the same receipt in full: a root whose receipt names
+    /// another draw value is refused on it, while the restored handle, which
+    /// trusts its verified hash for that receipt, does not read it. The
+    /// live save route refuses the same tamper too: a full snapshot with a
+    /// changed draw value is refused by `from_production_snapshot_json` in
+    /// `phase_ten_only_stages_and_phase_eleven_atomically_commits_incidents`.
+    #[test]
+    fn a_tampered_pre_cut_incident_receipt_is_refused_by_the_continuation_hash() {
+        let plugin = ProductionPlugin;
+        let live = incident_run();
+        let (checkpoint, hash) = live.continuation_checkpoint().expect("a save");
+        let mut tampered = serde_json::to_value(&checkpoint).expect("checkpoint JSON");
+        assert!(tamper_incident_random_value(&mut tampered));
+        let tampered: canwu_api::ContinuationCheckpoint =
+            serde_json::from_value(tampered).expect("tampered checkpoint decodes");
+        let Err(error) = CompactedCanwu::from_continuation_checkpoint_verified(
+            tampered,
+            &hash,
+            &[&plugin as &dyn canwu_api::SimulationPlugin],
+        ) else {
+            panic!("the continuation hash refuses a changed receipt");
+        };
+        assert!(
+            error
+                .message
+                .contains("does not match the stored continuation hash"),
+            "{error:?}"
+        );
+
+        let restored = restore(&live);
+        let forge = |state: &mut ProductionState| {
+            let receipt = state
+                .incident_receipts
+                .values_mut()
+                .next()
+                .expect("incident receipt");
+            receipt.random.trigger.value = (receipt.random.trigger.value + 1) % 1_000;
+            receipt.canonical_digest = String::new();
+            receipt.canonical_digest =
+                canwu_api::canonical_hash("canwu.production.incident-transition.v1", &*receipt)
+                    .expect("receipt digest");
+        };
+        let live_error = validate_production_runtime(&ForgedRoot::new(&live, forge))
+            .expect_err("the live run checks the receipt against its draw journal");
+        assert_eq!(live_error.code, ErrorCode::InvalidDomainRecord);
+        assert!(
+            live_error
+                .message
+                .contains("random evidence differs from the authoritative draw journal"),
+            "{live_error:?}"
+        );
+        validate_production_runtime(&ForgedRoot::new(&restored, forge))
+            .expect("behind the cut the restored handle relies on its verified hash");
+    }
+
+    /// Test 4. A decision receipt behind the cut that names a command attempt
+    /// the run never issued is refused on both handles with the same error.
+    /// Two IDs are forged: `0`, the only never-issued ID at or below any cut,
+    /// which a skip of every ID behind the cut would accept; and the first ID
+    /// above the counter, the counter's edge. The counters answer for every
+    /// issued ID and for no other.
+    #[test]
+    fn forged_pre_cut_attempt_ids_are_refused_alike_on_both_handles() {
+        let (live, ticket_id) = decision_run();
+        let restored = restore(&live);
+        let next = live
+            .evidence_cursor()
+            .expect("evidence cursor")
+            .command_attempt_count
+            + 1;
+        for forged in [CommandAttemptId::new(0), CommandAttemptId::new(next)] {
+            for run in [&live as &dyn CanwuRun, &restored] {
+                assert!(
+                    !run.evidence_exists(&EvidenceRef::CommandAttempt(forged)),
+                    "attempt {forged} was never issued"
+                );
+            }
+            let forge = |state: &mut ProductionState| {
+                let receipt = state
+                    .decision_receipts
+                    .get_mut(&ticket_id)
+                    .expect("decision receipt");
+                receipt.command_attempt_id = Some(forged);
+                receipt.canonical_digest = String::new();
+                receipt.canonical_digest =
+                    canwu_api::canonical_hash("canwu.production.decision-receipt.v1", &*receipt)
+                        .expect("receipt digest");
+            };
+            let live_error = validate_production_runtime(&ForgedRoot::new(&live, forge))
+                .expect_err("the live run refuses an attempt never issued");
+            let restored_error = validate_production_runtime(&ForgedRoot::new(&restored, forge))
+                .expect_err("the restored run refuses an attempt never issued");
+            assert_eq!(live_error.code, ErrorCode::InvalidDomainRecord);
+            assert!(
+                live_error
+                    .message
+                    .contains("does not match its ticket, trace, and command attempt"),
+                "{live_error:?}"
+            );
+            assert_eq!(live_error.code, restored_error.code, "attempt {forged}");
+            assert_eq!(
+                live_error.message, restored_error.message,
+                "attempt {forged}"
+            );
+        }
+    }
+
+    /// Drives a run through one more root-changing operation and the
+    /// incident boundary it wakes, as `incident_run` does.
+    trait Drive: CanwuRun {
+        fn queue(&mut self, request: CommandRequest);
+        fn settle(&mut self, label: &str);
+    }
+
+    impl Drive for Canwu {
+        fn queue(&mut self, request: CommandRequest) {
+            self.enqueue_command(self.time(), 0, request)
+                .expect("tracked production command");
+        }
+        fn settle(&mut self, label: &str) {
+            settle_at_epoch(self, label);
+        }
+    }
+
+    impl Drive for CompactedCanwu {
+        fn queue(&mut self, request: CommandRequest) {
+            self.enqueue_command(self.time(), 0, request)
+                .expect("tracked production command");
+        }
+        fn settle(&mut self, label: &str) {
+            self.settle_boundary(BoundaryRequest::at(SimTime::EPOCH))
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// Queues one more root-changing operation and settles the boundary
+    /// that admits it; the next boundary applies it and evaluates incidents.
+    fn admit_second_incident<R: Drive>(run: &mut R) {
+        let (_, holder, site_id, _) = base_state();
+        let expected_runtime_revision = production_root_state(&*run, None)
+            .expect("production query")
+            .expect("production root")
+            .revision;
+        let request = CommandRequest::new(
+            CommandRequestId::new(9_002),
+            run.revision(),
+            CommandEnvelope::new(
+                Issuer::Actor(PersonId::new(1)),
+                Command::Plugin {
+                    plugin: canwu_production::PLUGIN_NAME.to_owned(),
+                    command: PRODUCTION_COMMAND.to_owned(),
+                    payload: serde_json::to_value(ProductionCommandEnvelope {
+                        operation_id: ProductionOperationOutcomeId::new(
+                            "production:g141-incident:second",
+                        )
+                        .expect("operation ID"),
+                        holder: holder.clone(),
+                        expected_runtime_revision,
+                        operation: ProductionOperation::CreateWorkOrder {
+                            work_order: work_order(
+                                "production:order:g141-incident-second",
+                                &holder,
+                                &ProcessRevisionId::new("production:household-process:v1")
+                                    .expect("process ID"),
+                                &site_id,
+                            ),
+                        },
+                        scope: None,
+                    })
+                    .expect("production command payload"),
+                },
+            )
+            .at_time(run.time()),
+        );
+        run.queue(request);
+        run.settle("second incident command admission");
+    }
+
+    /// Test 5. A receipt after the cut is checked in full on the restored
+    /// handle. The live run and its continuation restore go through the
+    /// same second incident boundary; its receipt lies past the cut, and the
+    /// boundary also wrote its source version, so the restored handle holds
+    /// both its draws and its source boundary. Both validate. A root whose
+    /// post-cut receipt names another draw value, and separately one whose
+    /// receipt names a source version never written, is refused on both
+    /// handles with the same error.
+    #[test]
+    fn a_post_cut_incident_receipt_is_checked_in_full_on_both_handles() {
+        let mut live = incident_run();
+        // The second operation is admitted before the save, so the first
+        // boundary after the cut applies it and evaluates its incident: the
+        // receipt sits at cut + 1, the tightest bound a skip could cover.
+        admit_second_incident(&mut live);
+        let mut restored = restore(&live);
+        let cut_at = cut(&restored);
+        live.settle("second incident boundary");
+        restored.settle("second incident boundary");
+        let state = production_state(&live);
+        assert_eq!(
+            production_root_state(&restored, None)
+                .expect("production query")
+                .expect("production root"),
+            state,
+            "both handles settled the same boundaries"
+        );
+        assert!(!state.incident_receipts.is_empty(), "a second receipt");
+        for receipt in state.incident_receipts.values() {
+            assert_eq!(
+                receipt.evaluation_boundary.get(),
+                cut_at.boundary_count + 1,
+                "the receipt lies just after the cut"
+            );
+        }
+        validate_production_runtime(&live).expect("the live run validates");
+        validate_production_runtime(&restored).expect("the restored run validates in full");
+        // A continuation of a continuation: the advanced restore saved and
+        // restored again activates and validates, its receipt now behind the
+        // new base.
+        let (checkpoint, hash) = restored.continuation_checkpoint().expect("a second save");
+        let plugin = ProductionPlugin;
+        let again = CompactedCanwu::from_continuation_checkpoint_verified(
+            checkpoint,
+            &hash,
+            &[&plugin as &dyn canwu_api::SimulationPlugin],
+        )
+        .expect("a continuation of a continuation restores");
+        validate_production_runtime(&again).expect("the second restore validates");
+
+        // A record version of the root that no boundary has written.
+        let unwritten = live
+            .typed_domain_record(&production_runtime_reference())
+            .expect("production root record")
+            .version
+            + 1;
+        let draw = |state: &mut ProductionState| {
+            let receipt = state
+                .incident_receipts
+                .values_mut()
+                .next()
+                .expect("incident receipt");
+            receipt.random.trigger.value = (receipt.random.trigger.value + 1) % 1_000;
+            receipt.canonical_digest = String::new();
+            receipt.canonical_digest =
+                canwu_api::canonical_hash("canwu.production.incident-transition.v1", &*receipt)
+                    .expect("receipt digest");
+        };
+        let source = |state: &mut ProductionState| {
+            let receipt = state
+                .incident_receipts
+                .values_mut()
+                .next()
+                .expect("incident receipt");
+            receipt.source_record_revision = unwritten;
+            receipt.canonical_digest = String::new();
+            receipt.canonical_digest =
+                canwu_api::canonical_hash("canwu.production.incident-transition.v1", &*receipt)
+                    .expect("receipt digest");
+        };
+        for (forgery, expected) in [
+            (
+                &draw as &dyn Fn(&mut ProductionState),
+                "random evidence differs from the authoritative draw journal",
+            ),
+            (
+                &source as &dyn Fn(&mut ProductionState),
+                "source runtime version is unavailable at restore",
+            ),
+        ] {
+            let live_error = validate_production_runtime(&ForgedRoot::new(&live, forgery))
+                .expect_err("the live run refuses the forged receipt");
+            let restored_error = validate_production_runtime(&ForgedRoot::new(&restored, forgery))
+                .expect_err("the restored run checks the post-cut receipt in full");
+            assert_eq!(live_error.code, ErrorCode::InvalidDomainRecord);
+            assert!(live_error.message.contains(expected), "{live_error:?}");
+            assert_eq!(live_error.code, restored_error.code);
+            assert_eq!(live_error.message, restored_error.message);
+        }
+    }
+
+    /// The initial scenario of `incident_run` carrying the receipt that run's
+    /// incident boundary wrote: a receipt no boundary of the new run checked.
+    fn injected_scenario() -> Scenario {
+        let receipt = production_state(&incident_run())
+            .incident_receipts
+            .into_values()
+            .next()
+            .expect("incident receipt");
+        let (mut state, _, _, _) = base_state();
+        state
+            .incident_receipts
+            .insert(receipt.operation_key.clone(), receipt);
+        scenario_with_production(state)
+    }
+
+    const UNCOMMITTED: &str =
+        "production activation holds an incident receipt that no committed boundary evaluated";
+    const UNWRITTEN: &str = "production activation holds an incident receipt whose source version its evaluation boundary did not write";
+    const UNDRAWN: &str = "production activation holds an incident receipt whose draws its evaluation boundary did not make";
+
+    fn assert_refused(error: &CanwuError, message: &str) {
+        assert_eq!(error.code, ErrorCode::InvalidDomainRecord, "{error:?}");
+        assert_eq!(error.message, message);
+    }
+
+    /// Fix 3 test 1. A run created from an initial scenario has committed
+    /// no boundary, so activation refuses an incident receipt the scenario
+    /// carries. The only other way to start a run, `Canwu::new` followed by
+    /// registering the plugin, does not exist for a scenario that holds a
+    /// domain record: `Canwu::new` refuses it before any plugin is known. No
+    /// run can hold the receipt, so no later seal can skip it.
+    #[test]
+    fn an_initial_incident_receipt_is_refused_at_activation() {
+        let plugin = ProductionPlugin;
+        let Err(error) = Canwu::new_with_plugins(73, injected_scenario(), &[&plugin]) else {
+            panic!("activation refuses a receipt no boundary wrote");
+        };
+        assert_refused(&error, UNCOMMITTED);
+        let Err(bare) = Canwu::new(73, injected_scenario()) else {
+            panic!("a scenario with records needs a plugin-aware constructor");
+        };
+        assert_eq!(bare.code, ErrorCode::PluginNotActive, "{bare:?}");
+        assert_eq!(
+            bare.message,
+            "scenarios with initial domain records require a plugin-aware constructor"
+        );
+    }
+
+    /// Fix 3 test 2. Receipts that boundaries wrote pass activation on every
+    /// restore route, and each restored run validates:
+    /// - a snapshot rehydration and a checkpoint-and-journal restore, where
+    ///   the receipt's boundary is retained, so its source version, digest,
+    ///   and draws are checked against the kernel's journal;
+    /// - a verified and an unverified continuation restore, where nothing is
+    ///   retained;
+    /// - a verified continuation restore of a sealed run, where the receipt
+    ///   lies behind the seal.
+    #[test]
+    fn boundary_written_receipts_pass_rehydration_and_continuation_restore() {
+        let plugin = ProductionPlugin;
+        let plugins = [&plugin as &dyn canwu_api::SimulationPlugin];
+        let live = incident_run();
+        let receipt_boundary = production_state(&live)
+            .incident_receipts
+            .values()
+            .map(|receipt| receipt.evaluation_boundary)
+            .max()
+            .expect("incident receipt");
+        assert!(
+            live.boundaries()
+                .iter()
+                .any(|boundary| boundary.id == receipt_boundary),
+            "the live run retains the receipt's boundary"
+        );
+
+        let rehydrated = Canwu::from_snapshot_json_with_plugins(
+            &live.snapshot_json().expect("a snapshot"),
+            &plugins,
+        )
+        .expect("a snapshot with boundary-written receipts rehydrates");
+        assert_eq!(production_state(&rehydrated), production_state(&live));
+        validate_production_runtime(&rehydrated).expect("the rehydrated run validates");
+
+        let journaled = Canwu::from_checkpoint_journal_with_plugins(
+            live.checkpoint_journal().expect("a checkpoint journal"),
+            &plugins,
+        )
+        .expect("a checkpoint journal with boundary-written receipts restores");
+        validate_production_runtime(&journaled).expect("the journaled run validates");
+
+        let restored = restore(&live);
+        validate_production_runtime(&restored).expect("the restored run validates");
+        let (checkpoint, _) = live.continuation_checkpoint().expect("a save");
+        let unverified =
+            CompactedCanwu::from_continuation_checkpoint_with_plugins(checkpoint, &plugins)
+                .expect("an unverified continuation restore activates");
+        validate_production_runtime(&unverified).expect("the unverified restore validates");
+
+        let mut sealed = incident_run().into_compacted().expect("compact run");
+        sealed.seal_evidence().expect("the settled history seals");
+        assert!(
+            sealed
+                .sealed_evidence_cursor()
+                .is_some_and(|cut| receipt_boundary.get() <= cut.boundary_count),
+            "the receipt lies behind the seal"
+        );
+        let (checkpoint, hash) = sealed.continuation_checkpoint().expect("a sealed save");
+        let restored =
+            CompactedCanwu::from_continuation_checkpoint_verified(checkpoint, &hash, &plugins)
+                .expect("a sealed run's save restores");
+        validate_production_runtime(&restored).expect("the restored sealed run validates");
+    }
+
+    /// `ProductionPlugin` with the same descriptor, so a save restores
+    /// through it, whose activation hands production a copy of the records
+    /// with the production root's receipt changed by `forge` (its digest
+    /// recomputed and the root re-encoded canonically), together with the
+    /// kernel's real `PluginActivationContext`. It stands for a full-history
+    /// save whose state commitments a host recomputed after forging it,
+    /// which no public API can produce.
+    struct ForgingProduction {
+        forge: fn(&mut ProductionIncidentTransitionV1),
+    }
+
+    impl canwu_api::SimulationPlugin for ForgingProduction {
+        fn name(&self) -> &str {
+            canwu_api::SimulationPlugin::name(&ProductionPlugin)
+        }
+        fn version(&self) -> &str {
+            canwu_api::SimulationPlugin::version(&ProductionPlugin)
+        }
+        fn semantic_hash(&self) -> &str {
+            canwu_api::SimulationPlugin::semantic_hash(&ProductionPlugin)
+        }
+        fn register(
+            &self,
+            registrar: &mut canwu_api::PluginRegistrar<'_>,
+        ) -> Result<(), CanwuError> {
+            canwu_api::SimulationPlugin::register(&ProductionPlugin, registrar)
+        }
+        fn validate_activation_in(
+            &self,
+            records: &[DomainRecord],
+            context: &canwu_api::PluginActivationContext<'_>,
+        ) -> Result<(), CanwuError> {
+            let forged = records
+                .iter()
+                .map(|record| {
+                    if !record
+                        .reference
+                        .kind
+                        .matches_type::<ProductionRuntimeRecord>()
+                    {
+                        return record.clone();
+                    }
+                    let mut state = record
+                        .decode_payload::<ProductionRuntimeRecord>()
+                        .expect("production root");
+                    for receipt in state.incident_receipts.values_mut() {
+                        (self.forge)(receipt);
+                        receipt.canonical_digest = String::new();
+                        receipt.canonical_digest = canwu_api::canonical_hash(
+                            "canwu.production.incident-transition.v1",
+                            &*receipt,
+                        )
+                        .expect("receipt digest");
+                    }
+                    let encoded = state.into_initial_record().expect("forged root encodes");
+                    DomainRecord {
+                        payload: encoded.payload,
+                        references: encoded.references,
+                        ..record.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            canwu_api::SimulationPlugin::validate_activation_in(&ProductionPlugin, &forged, context)
+        }
+    }
+
+    /// Rehydrates `live`'s snapshot through `plugin`; only the outcome of
+    /// activation matters here.
+    fn rehydrate(live: &Canwu, plugin: &ForgingProduction) -> Result<(), CanwuError> {
+        Canwu::from_snapshot_json_with_plugins(
+            &live.snapshot_json().expect("a snapshot"),
+            &[plugin as &dyn canwu_api::SimulationPlugin],
+        )
+        .map(drop)
+    }
+
+    /// Fix 4 (r2 S1). A real rehydration whose receipt cites a source its
+    /// retained boundary did not write is refused, through the kernel's own
+    /// context. The control (no change) passes, so the refusals come from the
+    /// forgeries. Were `boundary_is_retained` to answer `false` for a
+    /// retained boundary, both forgeries would be skipped and pass; were
+    /// `record_version_written_by` to miss the version the boundary wrote,
+    /// the control would be refused. A verified continuation restore through
+    /// the same wrapper passes: nothing is retained there, so the receipt is
+    /// not re-read.
+    #[test]
+    fn a_forged_source_is_refused_on_a_real_rehydration() {
+        let live = incident_run();
+        let unchanged = ForgingProduction { forge: |_| {} };
+        rehydrate(&live, &unchanged).expect("the unchanged root rehydrates");
+        let next_version = ForgingProduction {
+            forge: |receipt| receipt.source_record_revision += 1,
+        };
+        assert_refused(
+            &rehydrate(&live, &next_version).expect_err("another source version is refused"),
+            UNWRITTEN,
+        );
+        // A version far past any the root reached: no boundary wrote it, so
+        // the lookup itself finds nothing (`next_version` above finds the
+        // version the incident write made and fails on its digest). Both
+        // paths end in the same refusal.
+        let unwritten_version = ForgingProduction {
+            forge: |receipt| receipt.source_record_revision += 1_000,
+        };
+        assert_refused(
+            &rehydrate(&live, &unwritten_version).expect_err("an unwritten version is refused"),
+            UNWRITTEN,
+        );
+        let other_digest = ForgingProduction {
+            forge: |receipt| receipt.source_record_digest = "0".repeat(64),
+        };
+        assert_refused(
+            &rehydrate(&live, &other_digest).expect_err("another source digest is refused"),
+            UNWRITTEN,
+        );
+        let (checkpoint, hash) = live.continuation_checkpoint().expect("a save");
+        CompactedCanwu::from_continuation_checkpoint_verified(
+            checkpoint,
+            &hash,
+            &[&next_version as &dyn canwu_api::SimulationPlugin],
+        )
+        .expect("behind the cut activation does not re-read the receipt");
+    }
+
+    /// Fix 4 (r2 S4, option b). A full-history save whose receipt names a
+    /// real boundary and source but a forged draw is refused at activation,
+    /// by both full-history routes, so no host can hold the run, let alone
+    /// seal it before validating. The same save unforged restores, enters
+    /// compact mode, seals at once, and validates.
+    #[test]
+    fn forged_draws_are_refused_on_a_full_history_restore() {
+        let live = incident_run();
+        let draw = ForgingProduction {
+            forge: |receipt| {
+                receipt.random.trigger.value = (receipt.random.trigger.value + 1) % 1_000;
+            },
+        };
+        assert_refused(
+            &rehydrate(&live, &draw).expect_err("a forged draw is refused at rehydration"),
+            UNDRAWN,
+        );
+        let Err(error) = Canwu::from_checkpoint_journal_with_plugins(
+            live.checkpoint_journal().expect("a checkpoint journal"),
+            &[&draw as &dyn canwu_api::SimulationPlugin],
+        ) else {
+            panic!("a forged draw is refused by the checkpoint-journal restore");
+        };
+        assert_refused(&error, UNDRAWN);
+
+        let plugin = ProductionPlugin;
+        let mut sealed = Canwu::from_checkpoint_journal_with_plugins(
+            live.checkpoint_journal().expect("a checkpoint journal"),
+            &[&plugin as &dyn canwu_api::SimulationPlugin],
+        )
+        .expect("the unforged save restores")
+        .into_compacted()
+        .expect("compact run");
+        sealed
+            .seal_evidence()
+            .expect("the restored run seals at once");
+        validate_production_runtime(&sealed).expect("the sealed restore validates");
     }
 }

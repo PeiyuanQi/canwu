@@ -697,15 +697,12 @@ impl Simulation {
             let reader = format!("{}.{}", registered.plugin, registered.contract.name);
             // Timed only while a profiled boundary is being settled.
             let handler_started = self.boundary_profiler.handler_started();
+            let host_diagnostics = super::profile::HostDiagnosticSink::default();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                (registered.handler)(
-                    &self.owner_plugin_view(
-                        &registered.plugin,
-                        &reader,
-                        &registered.contract.reads,
-                    ),
-                    &event,
-                )
+                let mut view =
+                    self.owner_plugin_view(&registered.plugin, &reader, &registered.contract.reads);
+                view.host_diagnostics = Some(&host_diagnostics);
+                (registered.handler)(&view, &event)
             }));
             self.boundary_profiler.record_handler(
                 handler_started,
@@ -713,6 +710,18 @@ impl Simulation {
                 None,
                 &registered.plugin,
                 &registered.contract.name,
+            );
+            // On `Ok` and on `Err`, before either is looked at.
+            self.boundary_profiler.keep_host_diagnostics(
+                &host_diagnostics,
+                &super::profile::HostDiagnosticOrigin {
+                    kind: super::BoundaryHandlerKind::EventSystem,
+                    phase: None,
+                    boundary_id: None,
+                    at: self.state.scheduler.now,
+                    plugin: &registered.plugin,
+                    system: &registered.contract.name,
+                },
             );
             let directives = outcome.map_err(|_| {
                 CanwuError::new(
@@ -1002,6 +1011,7 @@ impl Simulation {
             transitions: None,
             current_boundary: None,
             boundary_schedule_horizon: SimDuration::ZERO,
+            host_diagnostics: None,
         }
     }
 

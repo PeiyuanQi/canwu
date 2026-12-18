@@ -1507,6 +1507,7 @@ impl ResourceState {
             live: crate::ResourceLiveLedgerV1::default(),
             custodian_accounts: BTreeMap::new(),
             partition_probes: crate::root::PartitionProbes::default(),
+            settling: crate::settle::BoundarySettling::default(),
             archive_horizon: None,
         })
     }
@@ -1755,6 +1756,7 @@ impl ResourceState {
             .or_default()
             .insert(demand.id.clone());
         self.dirty_demands.insert(demand.id.clone());
+        self.settling.note_demand(&demand);
         self.demands.insert(demand.id.clone(), demand);
         Ok(())
     }
@@ -2881,7 +2883,14 @@ impl ResourceState {
             Err(ResourceError::LimitExceeded(_)) => {
                 return Ok(OutputBatchSettlement::NoRoom(RoomShortage::RootLimit));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(self.naming_step(error, || {
+                    format!(
+                        "the production output batch led by `{}`",
+                        requests[0].operation_key.as_str()
+                    )
+                }));
+            }
         }
         *self = candidate;
         Ok(OutputBatchSettlement::Settled(outcomes))
@@ -3160,8 +3169,10 @@ impl ResourceState {
         if !measure {
             return Ok(OperationSettlement::Settled(outcome));
         }
+        #[cfg(test)]
+        crate::settle::switch::inject_fault(self, &outcome.operation_key);
         // An operation leaves the maintenance reserve of the byte cap free.
-        match self.validate_within(self.limits.operation_state_bytes()) {
+        match self.check_operation(self.limits.operation_state_bytes(), &outcome.operation_key) {
             Ok(()) => Ok(OperationSettlement::Settled(outcome)),
             // The counted budgets were measured above, so this is another
             // limit, in practice the state byte cap.
@@ -4088,30 +4099,65 @@ impl ResourceState {
         // whether or not they are attached.
         if requester.is_some_and(|requester| {
             !self.hot_terminal.demand_requesters.contains_key(requester)
-                && !self
-                    .demands
-                    .values()
-                    .any(|demand| &demand.requester == requester)
+                && !self.indexed_requester_demands(requester).map_or_else(
+                    || {
+                        self.demands
+                            .values()
+                            .any(|demand| &demand.requester == requester)
+                    },
+                    |demands| !demands.is_empty(),
+                )
         }) {
             return Err(ResourceError::Authority(
                 "resource allocation requester owns no target demand".to_owned(),
             ));
         }
         self.expire_demands(request.at, request.candidate_limit, requester)?;
-        let candidate_ids: BTreeSet<_> = self
-            .demand_due_index
-            .range(..=request.at)
-            .flat_map(|(_, ids)| ids.iter().cloned())
-            .chain(self.dirty_demands.iter().cloned())
-            .filter(|id| {
-                requester.is_none_or(|requester| {
-                    self.demands
-                        .get(id)
-                        .is_some_and(|demand| &demand.requester == requester)
+        let scanned = || -> BTreeSet<_> {
+            self.demand_due_index
+                .range(..=request.at)
+                .flat_map(|(_, ids)| ids.iter().cloned())
+                .chain(self.dirty_demands.iter().cloned())
+                .filter(|id| {
+                    requester.is_none_or(|requester| {
+                        self.demands
+                            .get(id)
+                            .is_some_and(|demand| &demand.requester == requester)
+                    })
                 })
-            })
-            .take(request.candidate_limit.saturating_add(1))
-            .collect();
+                .take(request.candidate_limit.saturating_add(1))
+                .collect()
+        };
+        // With the requester's demands indexed (G-142), the same sequence
+        // from its own demands: those due by the pass's time in due-index
+        // order, then its dirty ones in identity order.
+        let candidate_ids: BTreeSet<_> =
+            match requester.and_then(|requester| self.indexed_requester_demands(requester)) {
+                Some(demands) => {
+                    let indexed: BTreeSet<_> = crate::settle::indexed_by_time(
+                        &self.demand_due_index,
+                        &demands,
+                        request.at,
+                        |demand| demand.due_at,
+                    )
+                    .into_iter()
+                    .chain(
+                        demands
+                            .iter()
+                            .filter(|demand| self.dirty_demands.contains(&demand.id))
+                            .map(|demand| demand.id.clone()),
+                    )
+                    .take(request.candidate_limit.saturating_add(1))
+                    .collect();
+                    debug_assert_eq!(
+                        indexed,
+                        scanned(),
+                        "the requester index chose other allocation candidates"
+                    );
+                    indexed
+                }
+                None => scanned(),
+            };
         if candidate_ids.len() > request.candidate_limit {
             return Err(ResourceError::LimitExceeded(
                 "allocation due/dirty candidate budget was exceeded".to_owned(),
@@ -7954,19 +8000,41 @@ impl ResourceState {
         candidate_limit: usize,
         requester: Option<&canwu_api::KnowledgeHolderRef>,
     ) -> Result<(), ResourceError> {
-        let expired: Vec<_> = self
-            .demand_expiry_index
-            .range(..=at)
-            .flat_map(|(_, ids)| ids.iter().cloned())
-            .filter(|id| {
-                requester.is_none_or(|requester| {
-                    self.demands
-                        .get(id)
-                        .is_some_and(|demand| &demand.requester == requester)
+        let scanned = || -> Vec<_> {
+            self.demand_expiry_index
+                .range(..=at)
+                .flat_map(|(_, ids)| ids.iter().cloned())
+                .filter(|id| {
+                    requester.is_none_or(|requester| {
+                        self.demands
+                            .get(id)
+                            .is_some_and(|demand| &demand.requester == requester)
+                    })
                 })
-            })
-            .take(candidate_limit.saturating_add(1))
-            .collect();
+                .take(candidate_limit.saturating_add(1))
+                .collect()
+        };
+        // With the requester's demands indexed (G-142), the same sequence
+        // from its own demands, in expiry-index order.
+        let expired: Vec<_> =
+            match requester.and_then(|requester| self.indexed_requester_demands(requester)) {
+                Some(demands) => {
+                    let mut indexed = crate::settle::indexed_by_time(
+                        &self.demand_expiry_index,
+                        &demands,
+                        at,
+                        |demand| demand.expires_at,
+                    );
+                    indexed.truncate(candidate_limit.saturating_add(1));
+                    debug_assert_eq!(
+                        indexed,
+                        scanned(),
+                        "the requester index chose other expiring demands"
+                    );
+                    indexed
+                }
+                None => scanned(),
+            };
         if expired.len() > candidate_limit {
             return Err(ResourceError::LimitExceeded(
                 "resource demand expiry due-work budget was exceeded".to_owned(),
@@ -8336,8 +8404,23 @@ impl ResourceState {
                         self.expire_demand(demand_id, true)?;
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(self.naming_step(error, || "the demand-expiry sweep".to_owned()));
+                }
             }
+        }
+    }
+
+    /// `error`, which the whole validation returned after `step` (a step of
+    /// the boundary that is not one operation), with the step named when
+    /// the settlement names operations
+    /// ([`crate::settle::OperationChecks::Named`]), as
+    /// [`Self::check_operation`] names an operation.
+    fn naming_step(&self, error: ResourceError, step: impl FnOnce() -> String) -> ResourceError {
+        if self.settling.checks == crate::settle::OperationChecks::Named {
+            crate::settle::naming_step(error, &step())
+        } else {
+            error
         }
     }
 
@@ -8566,37 +8649,7 @@ impl ResourceState {
         }
         self.limits.validate()?;
         self.validate_archive_horizon()?;
-        let active_demands = self
-            .demands
-            .values()
-            .filter(|demand| {
-                matches!(
-                    demand.status,
-                    DemandStatus::Open | DemandStatus::PartiallyFulfilled
-                )
-            })
-            .count();
-        let active_reservations = self
-            .reservations
-            .values()
-            .filter(|reservation| reservation.status == ReservationStatus::Active)
-            .count();
-        let active_allocation_legs = self
-            .allocation_legs
-            .values()
-            .filter(|leg| leg.status == AllocationLegStatus::Reserved)
-            .count();
-        if self.definition_count() > self.limits.max_definitions
-            || self.unit_count() > self.limits.max_unit_revisions
-            || self.protected_floor_policies.len() > crate::MAX_PROTECTED_FLOOR_POLICY_REVISIONS
-            || self.account_count() > self.limits.max_accounts
-            || active_demands > self.limits.max_demands
-            || active_reservations > self.limits.max_demands
-            || active_allocation_legs > self.limits.max_demands
-            || self.active_transfers.len() > self.limits.max_transfers
-            || self.observation_heads.len() > self.limits.max_observation_heads
-            || self.dirty_demands.len() > self.limits.max_dirty_demands
-        {
+        if self.record_counts_exceed_limits() {
             return Err(ResourceError::LimitExceeded(
                 "resource authoritative records exceed configured limits".to_owned(),
             ));
@@ -8893,24 +8946,7 @@ impl ResourceState {
                 ));
             }
         }
-        if self.report_grants.len() > ResourceLimitsV1::MAX_HOLDERS
-            || self.observation_head_by_grant.len() != self.observation_heads.len()
-            || self
-                .report_dirty_grants
-                .iter()
-                .chain(self.report_due_index.values().flatten())
-                .any(|grant| !self.report_grants.contains_key(grant))
-            || self
-                .report_cursor
-                .as_ref()
-                .is_some_and(|grant| !self.report_grants.contains_key(grant))
-            || self
-                .report_due_index
-                .values()
-                .map(BTreeSet::len)
-                .sum::<usize>()
-                > ResourceLimitsV1::MAX_HOLDERS
-        {
+        if self.holder_capacity_is_invalid() {
             return Err(ResourceError::LimitExceeded(
                 "resource holder grant or observation-head capacity is invalid".to_owned(),
             ));
@@ -9073,6 +9109,171 @@ impl ResourceState {
             ));
         }
         self.validate_conservation()
+    }
+
+    /// Whether a count of records exceeds its limit: the first limit
+    /// [`Self::validate_within`] checks. A status-filtered count (active
+    /// demands, reservations, and allocation legs) is counted only when its
+    /// whole map exceeds the limit, which it cannot exceed otherwise.
+    fn record_counts_exceed_limits(&self) -> bool {
+        let max_demands = self.limits.max_demands;
+        self.definition_count() > self.limits.max_definitions
+            || self.unit_count() > self.limits.max_unit_revisions
+            || self.protected_floor_policies.len() > crate::MAX_PROTECTED_FLOOR_POLICY_REVISIONS
+            || self.account_count() > self.limits.max_accounts
+            || (self.demands.len() > max_demands
+                && self
+                    .demands
+                    .values()
+                    .filter(|demand| {
+                        matches!(
+                            demand.status,
+                            DemandStatus::Open | DemandStatus::PartiallyFulfilled
+                        )
+                    })
+                    .count()
+                    > max_demands)
+            || (self.reservations.len() > max_demands
+                && self
+                    .reservations
+                    .values()
+                    .filter(|reservation| reservation.status == ReservationStatus::Active)
+                    .count()
+                    > max_demands)
+            || (self.allocation_legs.len() > max_demands
+                && self
+                    .allocation_legs
+                    .values()
+                    .filter(|leg| leg.status == AllocationLegStatus::Reserved)
+                    .count()
+                    > max_demands)
+            || self.active_transfers.len() > self.limits.max_transfers
+            || self.observation_heads.len() > self.limits.max_observation_heads
+            || self.dirty_demands.len() > self.limits.max_dirty_demands
+    }
+
+    /// Whether the holder grants or the observation heads break their
+    /// capacity, which [`Self::validate_within`] refuses as a limit.
+    fn holder_capacity_is_invalid(&self) -> bool {
+        self.report_grants.len() > ResourceLimitsV1::MAX_HOLDERS
+            || self.observation_head_by_grant.len() != self.observation_heads.len()
+            || self
+                .report_dirty_grants
+                .iter()
+                .chain(self.report_due_index.values().flatten())
+                .any(|grant| !self.report_grants.contains_key(grant))
+            || self
+                .report_cursor
+                .as_ref()
+                .is_some_and(|grant| !self.report_grants.contains_key(grant))
+            || self
+                .report_due_index
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>()
+                > ResourceLimitsV1::MAX_HOLDERS
+    }
+
+    /// The check of every limit [`Self::validate_within`] refuses
+    /// (`LimitExceeded`), without the invariants it also checks (G-142): it
+    /// fails whenever the whole validation would fail for a limit, and only
+    /// on a root the whole validation refuses: for a limit, or for a broken
+    /// invariant among those it reads (the limits themselves, the archive
+    /// horizon, the run budget, the leases, and the external participants),
+    /// since it calls the same validations and makes the same comparisons.
+    /// When it fails, [`Self::check_operation`] runs the whole validation,
+    /// which reports the error. Its cost is the live root's encoding and
+    /// the books of leases and budgets, not the records the boundary
+    /// settled.
+    fn check_operation_limits(&self, max_state_bytes: usize) -> Result<(), ResourceError> {
+        let exceeded = || {
+            Err(ResourceError::LimitExceeded(
+                "a resource limit may be exceeded".to_owned(),
+            ))
+        };
+        self.limits.validate()?;
+        self.validate_archive_horizon()?;
+        if self.record_counts_exceed_limits()
+            || self.access_grant_count() > crate::MAX_RESOURCE_ACCESS_GRANTS
+            || self.holder_capacity_is_invalid()
+            || self.hot_terminal_budgets_exceeded()
+        {
+            return exceeded();
+        }
+        // Each refuses its own limits among its invariants.
+        self.run_budget.validate()?;
+        self.validate_run_budget_totals()?;
+        self.completion_leases.validate(&self.run_budget)?;
+        self.external_completion_participants
+            .validate(&self.run_budget)?;
+        if self.encoded_root_bytes()? > max_state_bytes {
+            return exceeded();
+        }
+        Ok(())
+    }
+
+    /// What an operation's result must pass under `max_state_bytes`, by the
+    /// checks the settlement asks for ([`crate::settle::OperationChecks`]).
+    /// A `LimitExceeded` error is the whole validation's, as the caller
+    /// takes the operation back for it. Any other error under
+    /// [`crate::settle::OperationChecks::Named`] names the operation `key`;
+    /// under [`crate::settle::OperationChecks::Limits`] it is returned as
+    /// it is, and ends the fast attempt, which the plugin's fallback then
+    /// replaces.
+    fn check_operation(
+        &self,
+        max_state_bytes: usize,
+        key: &ResourceOperationKey,
+    ) -> Result<(), ResourceError> {
+        use crate::settle::OperationChecks;
+        #[cfg(test)]
+        crate::settle::switch::count_check(self.settling.checks);
+        match self.settling.checks {
+            OperationChecks::Full => self.validate_within(max_state_bytes),
+            OperationChecks::Named => {
+                self.validate_within(max_state_bytes)
+                    .map_err(|error| match error {
+                        ResourceError::LimitExceeded(_) => error,
+                        error => crate::settle::naming_operation(error, key),
+                    })
+            }
+            OperationChecks::Limits => {
+                if self.check_operation_limits(max_state_bytes).is_ok() {
+                    // Debug builds validate the whole root after every
+                    // operation as 0.32.0 did: a limit the check missed is
+                    // a bug, and any other error ends the attempt here, so
+                    // that a break a later operation would repair still
+                    // fails the boundary. This crate's unit tests can skip
+                    // it ([`crate::settle::release_checks`]) to run the
+                    // route a release build takes.
+                    #[cfg(debug_assertions)]
+                    if !crate::settle::release_checks() {
+                        match self.validate_within(max_state_bytes) {
+                            Ok(()) => {}
+                            Err(ResourceError::LimitExceeded(detail)) => panic!(
+                                "the operation's limit check passed a root the whole validation refuses for a limit: {detail}"
+                            ),
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    return Ok(());
+                }
+                // A limit is exceeded, or an invariant the check reads is
+                // broken: the whole validation decides, as it did after
+                // every operation. It never passes here (G-142 gap (c)):
+                // every refusal of the limit check is one of the whole
+                // validation, which calls the same validations and makes
+                // the same comparisons, so a root the check refuses is a
+                // root the whole validation refuses. Debug builds assert
+                // it.
+                let whole = self.validate_within(max_state_bytes);
+                debug_assert!(
+                    whole.is_err(),
+                    "G-142: the limit check refused a root the whole validation passes"
+                );
+                whole
+            }
+        }
     }
 
     /// Access grant identity, shape, and cap accounting: every grant's

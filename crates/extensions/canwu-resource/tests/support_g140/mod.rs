@@ -1485,3 +1485,102 @@ pub fn with_horizon(mut state: ResourceState, min_age: SimDuration) -> ResourceS
     state.limits.archive_horizon = Some(ResourceArchiveHorizonLimitsV1 { min_age });
     state
 }
+
+// ---------------------------------------------------------------------------
+// Completion leases
+// ---------------------------------------------------------------------------
+
+/// The acquisition identity of the fixture's lease under `suffix`.
+pub fn acquisition(suffix: &str) -> CompletionLeaseAcquisitionId {
+    CompletionLeaseAcquisitionId::new(format!("fixture:lease:{suffix}")).expect("acquisition")
+}
+
+/// The identity the next boundary of `run` settles under.
+pub fn next_boundary(run: &CompactedCanwu) -> u64 {
+    run.boundaries()
+        .last()
+        .map_or(1, |boundary| boundary.id.get().saturating_add(1))
+}
+
+/// A single-step lease of the custodian under `suffix`, eligible at `at`,
+/// locking `targets` (its exact evidence being the external records among
+/// them), for `operation_key`, bound to the batch `members` or, when empty,
+/// to `binding`.
+pub fn lease_of(
+    suffix: &str,
+    operation_key: ResourceOperationKey,
+    targets: &[CompletionLockedTargetV1],
+    at: SimTime,
+    members: Vec<CompletionBatchMemberV1>,
+    binding: Option<CompletionOperationBindingV1>,
+    current_boundary: u64,
+) -> ResourceCompletionOperationV1 {
+    let receipts = if members.is_empty() {
+        MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE
+    } else {
+        batch_lease_can_fit(&members).unwrap_or(MAX_BATCH_COMPLETION_RECEIPTS)
+    };
+    let envelope = EligibilityEnvelopeV1::new(
+        targets
+            .iter()
+            .filter_map(|target| match target {
+                CompletionLockedTargetV1::ExternalRecord { version } => Some(version.clone()),
+                _ => None,
+            })
+            .collect(),
+        BTreeMap::new(),
+        BTreeSet::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("envelope");
+    let envelope = if members.is_empty() {
+        binding.map_or(Ok(envelope.clone()), |binding| envelope.bound_to(binding))
+    } else {
+        envelope.bound_to_batch(members)
+    }
+    .expect("bound envelope");
+    ResourceCompletionOperationV1::SingleStepLease(SingleStepCompletionLeaseV1 {
+        lease: RequestCompletionLeaseV1 {
+            id: acquisition(suffix),
+            operation_key,
+            holder: holder(CUSTODIAN),
+            operation_namespace: NAMESPACE.to_owned(),
+            eligibility_time: at,
+            eligibility_envelope: envelope,
+            recipe: CompletionCapacityRecipeV1 {
+                receipts,
+                mutations: 2,
+                reports_per_holder: 0,
+                holders: 0,
+                bytes: 1_024,
+            },
+            expected_participants: BTreeSet::from([PLUGIN_NAME.to_owned()]),
+            policy_class: CompletionPolicyClassV1::Guaranteed,
+        },
+        grant_id: CompletionCapacityGrantId::new(format!("fixture:grant:{suffix}")).expect("grant"),
+        target_versions: targets.to_vec(),
+        current_boundary,
+    })
+}
+
+/// Settles `lease` at the run's time and returns its activation
+/// certificate.
+pub fn activate(
+    fx: &mut Fx<CompactedCanwu>,
+    suffix: &str,
+    lease: &ResourceCompletionOperationV1,
+) -> CompletionLeaseActivationCertificateV1 {
+    let at = fx.now();
+    enqueue_resource_completion_operation(&mut fx.run, at, lease).expect("completion ingress");
+    fx.settle();
+    let state = fx.state();
+    let outcome = &state.outcomes[&lease.operation_key()];
+    assert_eq!(
+        outcome.status,
+        ResourceOperationStatus::Applied,
+        "{:?}",
+        outcome.rejection_reason
+    );
+    state.completion_leases.certificates[&acquisition(suffix)].clone()
+}

@@ -1480,7 +1480,9 @@ impl ResourceState {
                 self.outcomes.remove(id);
             }
             Key::Demand(id) => {
-                self.demands.remove(id);
+                if let Some(demand) = self.demands.remove(id) {
+                    self.settling.forget_demand(&demand);
+                }
                 self.reservation_by_demand.remove(id);
             }
             Key::Reservation(id) => {
@@ -1555,7 +1557,10 @@ impl ResourceState {
                 .outcomes
                 .insert(value.operation_key.clone(), value)
                 .is_some(),
-            Payload::Demand(value) => self.demands.insert(value.id.clone(), value).is_some(),
+            Payload::Demand(value) => {
+                self.settling.note_demand(&value);
+                self.demands.insert(value.id.clone(), value).is_some()
+            }
             Payload::Reservation(value) => {
                 self.reservation_by_demand
                     .entry(value.demand.clone())
@@ -1730,7 +1735,9 @@ impl ResourceState {
     fn take_attached_hot_terminal(&mut self, entry: &ResourceHotTerminalEntryV1) {
         self.terminal_archive_candidates.remove(&entry.sequence);
         if let ResourceTerminalRecordKeyV1::Demand(id) = &entry.key {
-            self.demands.remove(id);
+            if let Some(demand) = self.demands.remove(id) {
+                self.settling.forget_demand(&demand);
+            }
         } else {
             self.detach_hot_terminal(&entry.key);
         }
@@ -1941,17 +1948,22 @@ impl ResourceState {
                 "resource hot terminal ledger differs from the hot terminal records".to_owned(),
             ));
         }
-        if self.hot_terminal_records() > self.limits.max_archive_candidates
-            || self.hot_operation_outcomes() > self.limits.max_operation_outcomes
-            || usize::try_from(self.hot_terminal.applied_archive_maintenance_receipts)
-                .unwrap_or(usize::MAX)
-                > self.limits.max_archive_maintenance_receipts
-        {
+        if self.hot_terminal_budgets_exceeded() {
             return Err(ResourceError::LimitExceeded(
                 "resource authoritative records exceed configured limits".to_owned(),
             ));
         }
         Ok(())
+    }
+
+    /// Whether the hot terminal records exceed the root's budgets: the
+    /// limits [`Self::validate_hot_terminal_ledger`] checks.
+    pub(crate) fn hot_terminal_budgets_exceeded(&self) -> bool {
+        self.hot_terminal_records() > self.limits.max_archive_candidates
+            || self.hot_operation_outcomes() > self.limits.max_operation_outcomes
+            || usize::try_from(self.hot_terminal.applied_archive_maintenance_receipts)
+                .unwrap_or(usize::MAX)
+                > self.limits.max_archive_maintenance_receipts
     }
 
     /// The domain records that persist this whole state: its live root,
@@ -2230,6 +2242,7 @@ fn graft_live_root(
         live,
         custodian_accounts: _,
         partition_probes,
+        settling: _,
         archive_horizon,
     } = new;
     let crate::RunBudgetRevisionV1 {
@@ -2869,6 +2882,13 @@ pub(crate) struct ResourceRootWork<'s, S: HotTerminalSource<'s>> {
     /// Hot terminal records an archive commit removed without attaching
     /// them, by bucket.
     archived: BTreeMap<ResourceTerminalRecordKeyV1, u32>,
+    /// Hot terminal records [`Self::seal`] moved out of the state after a
+    /// packet settled (G-142), as their bucket entries will be written,
+    /// with their encoded sizes, which the ledger's bytes count again. A
+    /// later packet that reads one takes it back as it would read it from
+    /// its bucket ([`Self::attach_terminal`]); [`Self::persist`] writes the
+    /// rest.
+    held: BTreeMap<ResourceTerminalRecordKeyV1, (ResourceHotTerminalEntryV1, u64)>,
     /// Hot terminal buckets a kept root read whose records the source still
     /// holds, not read again yet.
     inherited: BTreeMap<u32, KeptBucket<ResourceTerminalRecordKeyV1>>,
@@ -2914,6 +2934,7 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
             live_buckets: BTreeMap::new(),
             live_attached,
             archived: BTreeMap::new(),
+            held: BTreeMap::new(),
             inherited: BTreeMap::new(),
             live_inherited: BTreeMap::new(),
             parsed: 0,
@@ -3105,6 +3126,13 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
         if self.holds(key) {
             return Ok(self.held_references(key));
         }
+        // Moved aside by an earlier packet of this boundary: taken back as
+        // its bucket entry would be read.
+        if let Some(references) = self.take_back(key)? {
+            #[cfg(test)]
+            crate::settle::switch::count(|counts| counts.take_backs += 1);
+            return Ok(references);
+        }
         // Attached before and no longer held, or archived without being
         // attached: this work archived it.
         if self.attached.contains_key(key) || self.archived.contains_key(key) {
@@ -3210,6 +3238,80 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
         Ok(references)
     }
 
+    /// Moves every attached hot terminal archive candidate out of the state
+    /// (G-142), as [`ResourceState::split_parts`] does when the root
+    /// persists: its bucket entry is built, its encoded size counted in the
+    /// ledger's bytes, and its body and candidate entry removed. The
+    /// plugin's lifecycle settlement calls it after each packet, so that the
+    /// records earlier packets settled no longer weigh on each later
+    /// operation's copy, validation, and byte count; a later packet that
+    /// reads one attaches it, as it would a record of an earlier boundary.
+    /// Records waiting for archive room stay in the live root.
+    pub(crate) fn seal(&mut self) -> Result<(), CanwuError> {
+        let state = &mut self.state;
+        let mut entries = Vec::with_capacity(state.terminal_archive_candidates.len());
+        for (sequence, key) in &state.terminal_archive_candidates {
+            entries.push(
+                state
+                    .hot_terminal_entry(*sequence, key)
+                    .map_err(resource_canwu_error)?,
+            );
+        }
+        let mut bytes = state.hot_terminal.bytes;
+        for entry in entries {
+            let size = entry.encoded_len().map_err(resource_canwu_error)?;
+            bytes = bytes
+                .checked_add(size)
+                .ok_or_else(|| resource_canwu_error(crate::ResourceError::Overflow))?;
+            state.detach_hot_terminal(&entry.key);
+            if self.held.insert(entry.key.clone(), (entry, size)).is_some() {
+                return Err(invalid(
+                    "a resource hot terminal record was moved aside twice",
+                ));
+            }
+            #[cfg(test)]
+            crate::settle::switch::count(|counts| counts.seals += 1);
+        }
+        state.terminal_archive_candidates.clear();
+        state.hot_terminal.bytes = bytes;
+        Ok(())
+    }
+
+    /// Takes back the record [`Self::seal`] moved aside under `key`, if it
+    /// did, and returns what it names: the record is attached again as its
+    /// bucket entry would be read, and its size leaves the ledger's bytes.
+    fn take_back(
+        &mut self,
+        key: &ResourceTerminalRecordKeyV1,
+    ) -> Result<Option<Vec<RootKey>>, CanwuError> {
+        let Some((entry, size)) = self.held.remove(key) else {
+            return Ok(None);
+        };
+        let references = entry.references();
+        self.state
+            .attach_hot_terminal(entry)
+            .map_err(resource_canwu_error)?;
+        self.state.hot_terminal.bytes = self
+            .state
+            .hot_terminal
+            .bytes
+            .checked_sub(size)
+            .ok_or_else(|| invalid("resource hot terminal ledger bytes are short"))?;
+        Ok(Some(references))
+    }
+
+    /// Takes back every record [`Self::seal`] moved aside. The plugin's
+    /// lifecycle settlement calls it before its end validation, which then
+    /// sees every record the boundary settled, as the whole validation after
+    /// its last operation did on 0.32.0.
+    pub(crate) fn unseal(&mut self) -> Result<(), CanwuError> {
+        let keys: Vec<_> = self.held.keys().cloned().collect();
+        for key in &keys {
+            self.take_back(key)?;
+        }
+        Ok(())
+    }
+
     /// Attaches the hot terminal records `keys` name, with their closures,
     /// live records included ([`Self::attach_keys`]).
     pub(crate) fn attach(
@@ -3292,6 +3394,7 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
     /// What the work read, without the source: the state, the attached
     /// records, and every bucket it read or inherited.
     fn keep(self) -> KeptWork {
+        debug_assert!(self.held.is_empty(), "a kept root moves no record aside");
         let mut hot = self.inherited;
         hot.extend(
             self.buckets
@@ -3468,6 +3571,15 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
         pins: &mut dyn FnMut() -> Result<canwu_api::ArchivePinSet, CanwuError>,
     ) -> Result<crate::ResourceArchiveMaintenanceReceiptV1, CanwuError> {
         commit.validate().map_err(resource_canwu_error)?;
+        // Archive maintenance settles first in a boundary, so nothing is
+        // moved aside yet: debug builds hold the plugin to that order.
+        // Should a release build ever break it, the commit meets the root
+        // as a whole settlement does.
+        debug_assert!(
+            self.held.is_empty(),
+            "an archive commit settles before any record is moved aside"
+        );
+        self.unseal()?;
         let mut applied = self
             .state
             .archive_source_root()
@@ -3636,10 +3748,19 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
         let empty = ResourceState::empty(self.state.limits).map_err(resource_canwu_error)?;
         let state = std::mem::replace(&mut self.state, empty);
         let (live, entries, live_entries) = state.split_parts().map_err(resource_canwu_error)?;
-        let present: BTreeMap<_, _> = entries
+        let mut present: BTreeMap<_, _> = entries
             .into_iter()
             .map(|entry| (entry.key.clone(), entry))
             .collect();
+        // What `seal` moved aside persists as what split off the state; the
+        // ledger's bytes counted it at the seal.
+        for (key, (entry, _)) in std::mem::take(&mut self.held) {
+            if present.insert(key, entry).is_some() {
+                return Err(invalid(
+                    "a resource hot terminal record is both attached and moved aside",
+                ));
+            }
+        }
         let mut changed = BTreeMap::<u32, BTreeSet<ResourceTerminalRecordKeyV1>>::new();
         for (key, attached) in &self.attached {
             if present.get(key) != Some(&attached.entry) {

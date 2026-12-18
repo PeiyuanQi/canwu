@@ -46,7 +46,7 @@ resource simulation:
 
 ```toml
 [dependencies]
-canwu-resource = { version = "=0.32.0", optional = true }
+canwu-resource = { version = "=0.33.0", optional = true }
 
 [features]
 resource = ["dep:canwu-resource"]
@@ -1035,6 +1035,69 @@ A tracked `Acquire` must be eligible at the instant it is admitted and cite
 the current version of its evidence; settlement checks it again as the
 completion ingress does.
 
+### Many operations in one boundary
+
+Since 0.33.0 the lifecycle settles one boundary faster: the time for refused
+passes grows in step with their number, and accepted passes are faster but
+not yet linear (the 0.33.0 known limits in `docs/versioning.md`). The plugin
+first tries a fast path:
+
+- after each packet that is not archive maintenance, the hot terminal records
+  it left as archive candidates move aside, out of the working root, and a
+  later packet that reads one takes it back as it would a record settled in
+  an earlier boundary;
+- each operation checks the limits only (record counts, budgets, the lease
+  and participant books, and the byte cap), each decided exactly as before;
+- the whole validation of the root runs once, at the end of the boundary,
+  after every record moved aside has been taken back;
+- an allocation pass reads its requester's demands from an index built for
+  the boundary and never persisted.
+
+Recorded results, state, formats, and `RESOURCE_SEMANTIC_HASH` are unchanged.
+If the fast attempt fails in any way, the plugin settles the boundary again
+from its start state on the per-operation path: the whole validation after
+every operation, nothing moved aside. That result is the boundary's, and a
+failure names the operation that broke an invariant ("resource operation
+`<key>` broke a resource invariant: …"). The per-operation path is production
+code. Valid input never reaches it.
+
+A fallback is never silent. Each one leaves the run's host the plugin host
+diagnostic `RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`
+(`canwu.resource.settle_fallback.v1`), whose detail is a
+`ResourceSettleFallback`:
+
+```rust
+let diagnostics = run.plugin_host_diagnostics();
+assert_eq!(canwu_resource::resource_settle_fallback_count(diagnostics), 0);
+assert_eq!(diagnostics.uncounted(), 0);
+for fallback in canwu_resource::resource_settle_fallbacks(diagnostics) {
+    // boundary_id, at, fast_attempt, failure
+}
+```
+
+- The count is exact while `uncounted()` is 0, so a host that requires no
+  fallback requires both to be 0. A fallback count above 0 is an engine fault
+  to report. `uncounted()` above 0 means some plugin recorded past a cap; if
+  none of the host's own plugins records diagnostics, that is an engine fault
+  too. `failure: None` means the fallback settled the boundary, which is a
+  bug in the fast path; a debug build panics on it.
+- The diagnostics are the run's own and are never saved. A restored run and a
+  fork start with none, so a host that checks a whole session reads a run's
+  count before it drops or replaces the run, reads each fork's, and adds
+  them up.
+- `fast_attempt` differs between a debug and a release build: a debug build
+  ends the fast attempt at the first operation whose whole validation fails,
+  and a release build reports the end-of-boundary validation.
+
+Known limits. An accepted pass still copies the live root for its rollback and
+encodes it for the byte cap, so accepted passes keep a cost that grows with
+the open demands and live records (G-144). And in a release build only, a
+broken invariant that a later operation of the same boundary repairs commits
+if no operation in between fails its limit check, with nothing recording the
+break; a debug build fails the boundary. Such a break is an engine bug, not
+input a host can send. See
+`docs/proposals/resource-lifecycle-settle-linear.md`.
+
 ## Reports and restore
 
 `ResourceReportGrantV1` is an explicit allowlist. `ResourceReportDtoV1` and
@@ -1339,6 +1402,21 @@ still has read for it, and a filter that answers the duplicate checks for the
   cache's cap: measured in a release build at 10^6 filter keys, about 0.44 s
   from an in-memory store and about 75 s from a store that reads each page
   from its own file.
+- **Scope caches.** Since 0.33.0 a scope (one boundary, one command
+  admission, or one detached view) keeps what its archive lookups read: for
+  each filter root, the decoded interior filter pages its walks visited (at
+  most 65,536; leaves stay on the object cache), and for each head directory,
+  the directory and the authenticated lookup pages read (at most 8,192). One
+  budget of 32 MiB bounds everything a scope holds; past a cap a lookup takes
+  the uncached path, with the same answer. Everything held is dropped on
+  every exit of the scope, a failed boundary included. Answers, state,
+  formats, and hashes are unchanged, and the store is read the same or less:
+  a directory once and a held page once in a scope, where 0.32.0 read them
+  for every key. The object cache is left as 0.32.0 left it across
+  boundaries. Count the 32 MiB for each live scope in a memory budget, on top
+  of the object cache. One case differs from 0.32.0: an object the store
+  loses in the middle of a boundary still answers from the scope that holds
+  it, and only the next scope's read fails.
 
 ## Limits
 

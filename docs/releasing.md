@@ -58,6 +58,12 @@ cargo clippy --locked --workspace --all-targets --features canwu-api/continuatio
 cargo test --locked --workspace --features canwu-api/continuation-gate,canwu-technology/continuation-gate
 ```
 
+Also compare the release's resource archive walk with the previous release's
+on a quiet machine (`resource-owed-profile --part walk-direct`; the skill gives
+the command). A warm walk more than 5 % slower than the previous release's, at
+any filter size, blocks the release until the downstream has accepted the
+figures.
+
 Inspect every source package with `cargo package --locked --list -p <crate>`.
 Each package must contain `LICENSE`, `NOTICE`, and `README.md`. Regenerate and
 review the third-party notice bundle according to

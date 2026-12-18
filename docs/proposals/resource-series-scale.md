@@ -476,11 +476,13 @@ Elsewhere:
   when the call accepts a host expiry, and when settlement checks the
   expiry's instant only.
 - `gap_g53_resource_single_step_lease.rs`,
-  `same_place_transfer_leaves_fifteen_records_and_eleven_lookups`: a holder's
-  tracked `Acquire` of a finished single step's identity is a recorded
-  `idempotency_conflict`, while the single step's outcome is hot and again
-  once it is archived; the counts include each lease start's lookup of the
-  other key. It fails without the sibling lookup.
+  `same_place_transfer_leaves_fifteen_records_and_nine_directory_loads`: a
+  holder's tracked `Acquire` of a finished single step's identity is a
+  recorded `idempotency_conflict`, while the single step's outcome is hot and
+  again once it is archived. Each lease start also looks up the other key;
+  since 0.33.0 (G-142 Step 3) that lookup reads the head directory its
+  boundary already holds, so the counts no longer include it. The archived
+  refusal fails without the sibling lookup.
 - `canwu-force-supply-reference` `resource_observation_source.rs`,
   `a_resource_provider_observation_is_checked_against_the_holder_account_stock`:
   a resource provider observation whose interval holds the holder's two

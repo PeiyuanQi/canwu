@@ -251,8 +251,10 @@ pub fn resource_archive_filter_entry(
 }
 
 /// A filter page as a lookup reads it: a leaf's entries in key order, or an
-/// interior page's two children. Children are found by id, never by a direct
-/// link, so a cache may drop any page on its own.
+/// interior page's two children. In the object cache, children are found by
+/// id, never by a direct link, so the cache may drop any page on its own; a
+/// scope's [`ScopeFilterTree`] links the interior pages it holds for the
+/// scope's life only.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DecodedFilterPage {
     Leaf(Vec<FilterEntry>),
@@ -369,12 +371,57 @@ pub(crate) fn load_filter_page(
     })
 }
 
-/// Where a filter walk finds its pages.
+/// Where a lookup finds its horizon filter pages and its window objects.
 pub(crate) trait FilterPages {
     /// The root page `id`.
     fn root(&self, id: &str) -> Result<Arc<DecodedFilterPage>, ResourceError>;
     /// The page `id` below the root, at `prefix`.
     fn page(&self, id: &str, prefix: &str) -> Result<Arc<DecodedFilterPage>, ResourceError>;
+    /// [`Self::page`], and whether it was read from the store (a miss of
+    /// any cache).
+    fn fetch(
+        &self,
+        id: &str,
+        prefix: &str,
+    ) -> Result<(Arc<DecodedFilterPage>, bool), ResourceError> {
+        Ok((self.page(id, prefix)?, false))
+    }
+    /// The page source's count of interior evictions
+    /// (`ArchiveObjectCache::interior_sweeps`): while it stands still, no
+    /// interior page left the cache or lost its reference bit. 0 by default.
+    fn sweeps(&self) -> u64 {
+        0
+    }
+    /// A visit, from a scope's held tree, of a page whose cache state may
+    /// differ from what [`Self::page`] would leave: what that call would do
+    /// to the cache, without reading the store (W1, S4). Returns whether it
+    /// put the page back in, with its reference bit clear. Nothing by
+    /// default. A page the store lost mid-scope and the cache evicted is put
+    /// back from the scope, so later scopes answer it from the cache until
+    /// it is evicted again (S28; 0.32.0 failed the scope at this visit).
+    fn touch(&self, _id: &str, _prefix: &str, _page: &Arc<DecodedFilterPage>) -> bool {
+        false
+    }
+    /// The walk of `key` from the root page `root`: [`walk_from`] the root
+    /// unless a source walks pages it holds itself (a boundary's scope,
+    /// [`ScopeFilterTree`]). Every source answers the same.
+    fn walk(&self, root: &str, key: &[u8; 16]) -> Result<Option<FilterEntry>, ResourceError> {
+        walk_from(self, self.root(root)?, key, 0, &mut 0)
+    }
+    /// The window's lookup-index entry of `key_digest` under the head
+    /// directory `directory_root`: the directory and every page on the
+    /// key's path read and authenticated through `store`, unless a source
+    /// holds them for its scope (G-142 Step 3,
+    /// [`crate::horizon::ScopeWindow`]). Every source answers the same.
+    fn window_lookup(
+        &self,
+        store: &dyn ResourceArchiveStore,
+        directory_root: &str,
+        key_digest: &str,
+    ) -> Result<Option<crate::ResourceArchiveLookupEntryV1>, ResourceError> {
+        let directory = crate::load_resource_archive_directory(store, directory_root)?;
+        crate::find_resource_archive_lookup_entry(store, &directory.lookup_root, key_digest)
+    }
 }
 
 /// Every page read through the store: the host lookups, which bypass the
@@ -399,31 +446,342 @@ pub(crate) fn find_filter_entry(
     key_digest: &str,
 ) -> Result<Option<FilterEntry>, ResourceError> {
     let key = filter_key(key_digest)?;
-    let mut page = pages.root(root)?;
-    for depth in 0..=MAX_RESOURCE_ARCHIVE_FILTER_DEPTH {
-        let child = match page.as_ref() {
-            DecodedFilterPage::Leaf(entries) => {
-                return Ok(entries
-                    .binary_search_by(|entry| entry.key.cmp(&key))
-                    .ok()
-                    .map(|index| entries[index]));
+    pages.walk(root, &key)
+}
+
+/// The step of a walk at `page`, `depth` bits down: the answer of a leaf,
+/// `None` where an interior page has no child on `key`'s next bit, or the
+/// child's id.
+enum Step<'p> {
+    Answer(Option<FilterEntry>),
+    Child(&'p str),
+}
+
+fn step<'p>(page: &'p DecodedFilterPage, key: &[u8; 16], depth: usize) -> Step<'p> {
+    match page {
+        DecodedFilterPage::Leaf(entries) => Step::Answer(
+            entries
+                .binary_search_by(|entry| entry.key.cmp(key))
+                .ok()
+                .map(|index| entries[index]),
+        ),
+        DecodedFilterPage::Interior { zero, one } => {
+            match if bit(key, depth) { one } else { zero } {
+                Some(child) => Step::Child(child),
+                None => Step::Answer(None),
             }
-            DecodedFilterPage::Interior { zero, one } => {
-                if bit(&key, depth) {
-                    one
-                } else {
-                    zero
-                }
-            }
+        }
+    }
+}
+
+/// The walk of `key` on from `page`, which sits `depth` bits down, taking
+/// each page below it from `pages` at its prefix and counting them in
+/// `fetched`.
+pub(crate) fn walk_from<P: FilterPages + ?Sized>(
+    pages: &P,
+    page: Arc<DecodedFilterPage>,
+    key: &[u8; 16],
+    depth: usize,
+    fetched: &mut u64,
+) -> Result<Option<FilterEntry>, ResourceError> {
+    let mut page = page;
+    for depth in depth..=MAX_RESOURCE_ARCHIVE_FILTER_DEPTH {
+        let child = match step(&page, key, depth) {
+            Step::Answer(answer) => return Ok(answer),
+            Step::Child(child) => child.to_owned(),
         };
-        let Some(child) = child else {
-            return Ok(None);
-        };
-        page = pages.page(child, &bits_prefix(&key, depth + 1))?;
+        page = pages.page(&child, &bits_prefix(key, depth + 1))?;
+        *fetched += 1;
     }
     Err(ResourceError::InvalidDefinition(
         "resource archive filter walk exceeded its depth".to_owned(),
     ))
+}
+
+/// The most interior pages below its root one [`ScopeFilterTree`] holds
+/// (W1), **per root**: 65,536. The scope's total is bounded apart, by
+/// [`MAX_SCOPE_HELD_BYTES`] across every tree and window it holds. A filter
+/// of 10^6 keys has about 23,000 interior pages, one of 3·10^6 about
+/// 68,000; 2,048 walks in one scope visit about 8,500 and 10,500 of them.
+pub(crate) const MAX_SCOPE_HELD_FILTER_PAGES: u64 = 1 << 16;
+
+/// The most bytes one scope (a boundary, a command admission, a diagnostic
+/// scope) holds across all its filter trees and windows (W1 fix 1, CM
+/// Design): 32 MiB, charged as [`HELD_FILTER_NODE_BYTES`] a held filter
+/// page and an estimate of each held window object's decoded size. That is
+/// at most about 120,000 filter pages, or about 11,000–22,000 lookup pages,
+/// or a mix. It holds the working set of a 2,048-pass boundary at both
+/// measured filter sizes (about 2.4 MB at 10^6 keys, 2.9 MB at 3·10^6) with
+/// the window of an index of 10^6 records (about 9–18 MB), and is about
+/// 0.5 % of CM's 6 GB peak. Past it, lookups take the uncached path and
+/// answer the same. Each filter root page is held as before W1 and is not
+/// charged (one page a root).
+pub(crate) const MAX_SCOPE_HELD_BYTES: u64 = 32 << 20;
+
+/// What one held filter page is charged: its tree node (56 bytes) and its
+/// decoded page (224 bytes), which the object cache shares unless it
+/// evicted it.
+pub(crate) const HELD_FILTER_NODE_BYTES: u64 = 280;
+
+/// The bytes the scopes created on one thread hold now, and their peak
+/// since the last reset: how a test sees a boundary's scope, which is
+/// private to the boundary. A boundary runs its systems on the calling
+/// thread.
+#[derive(Debug, Default)]
+pub(crate) struct ThreadScopeBytes {
+    live: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
+}
+
+impl ThreadScopeBytes {
+    /// This thread's account.
+    pub(crate) fn current() -> Arc<Self> {
+        thread_local! {
+            static BYTES: Arc<ThreadScopeBytes> = Arc::default();
+        }
+        BYTES.with(Arc::clone)
+    }
+
+    /// Bytes held now, and the peak since the last [`Self::reset_peak`].
+    pub(crate) fn read(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.live.load(Relaxed), self.peak.load(Relaxed))
+    }
+
+    /// Sets the peak to the bytes held now.
+    pub(crate) fn reset_peak(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.peak.store(self.live.load(Relaxed), Relaxed);
+    }
+}
+
+/// The byte budget of one scope, kept in its slot and shared by every tree
+/// and window of the scope; it dies with the slot, and its bytes leave the
+/// thread's account when it does.
+#[derive(Debug)]
+pub(crate) struct ScopeHeldBudget {
+    held: std::sync::atomic::AtomicU64,
+    cap: u64,
+    thread: Arc<ThreadScopeBytes>,
+}
+
+impl ScopeHeldBudget {
+    pub(crate) fn new(cap: u64) -> Self {
+        Self {
+            held: std::sync::atomic::AtomicU64::new(0),
+            cap,
+            thread: ThreadScopeBytes::current(),
+        }
+    }
+
+    /// Bytes held now.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes `bytes` under the cap, if they fit.
+    pub(crate) fn reserve(&self, bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut held = self.held.load(Relaxed);
+        loop {
+            let Some(next) = held.checked_add(bytes).filter(|next| *next <= self.cap) else {
+                return false;
+            };
+            match self
+                .held
+                .compare_exchange_weak(held, next, Relaxed, Relaxed)
+            {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+        let live = self.thread.live.fetch_add(bytes, Relaxed) + bytes;
+        self.thread.peak.fetch_max(live, Relaxed);
+        true
+    }
+}
+
+impl Drop for ScopeHeldBudget {
+    fn drop(&mut self) {
+        self.thread
+            .live
+            .fetch_sub(*self.held.get_mut(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`HeldFilterPage::seen`] of a page whose cache entry has its reference
+/// bit clear (just inserted): its next visit touches the cache, as 0.32.0's
+/// next `get` would set the bit.
+const MUST_TOUCH: u64 = u64::MAX;
+
+/// One interior filter page a scope holds, with the children that walks in
+/// the scope already reached through it. A child is linked here only after
+/// it was read and checked at its position's prefix, which is the same for
+/// every key that reaches it, and its id is the one this page names there.
+///
+/// `seen` is the cache's interior-sweep count at the page's last contact
+/// with the cache, when that contact left it cached with its bit set
+/// ([`MUST_TOUCH`] when it left the bit clear). A held visit touches the
+/// cache only when the count has moved since (or the bit was left clear):
+/// otherwise 0.32.0's `get` of it would change nothing. Exact on one
+/// thread; with forks on other threads sharing the cache, up to
+/// interleaving (the same operations, in an order 0.32.0 could produce).
+/// It rests on interior pages staying in the interior tier, which only a
+/// host breaking the cache contract could change.
+pub(crate) struct HeldFilterPage {
+    page: Arc<DecodedFilterPage>,
+    seen: std::sync::atomic::AtomicU64,
+    children: [std::sync::OnceLock<Box<HeldFilterPage>>; 2],
+}
+
+impl HeldFilterPage {
+    const fn new(page: Arc<DecodedFilterPage>, seen: u64) -> Self {
+        Self {
+            page,
+            seen: std::sync::atomic::AtomicU64::new(seen),
+            children: [std::sync::OnceLock::new(), std::sync::OnceLock::new()],
+        }
+    }
+}
+
+/// What a walk through a [`ScopeFilterTree`] used.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScopeWalkCounts {
+    /// Pages below the root taken from the tree.
+    pub(crate) held: u64,
+    /// Pages below the root taken from the page source: the object cache,
+    /// or the store on its miss.
+    pub(crate) fetched: u64,
+}
+
+/// The filter pages one scope (a boundary, a command admission, a
+/// diagnostic scope) holds from one root, decoded and linked (W1): the root
+/// and the interior pages its walks visited, up to a cap per root and the
+/// scope's byte budget. A walk follows the links without the object cache;
+/// a page not held yet comes from the page source and, if interior and
+/// under both caps, is linked in. Leaves are never held: in 2,048 walks of
+/// a large filter few leaves are reached twice, so holding them would cost
+/// a node per walk to save almost no fetch. Nothing in it outlives the
+/// scope.
+pub(crate) struct ScopeFilterTree {
+    root: HeldFilterPage,
+    held: std::sync::atomic::AtomicU64,
+    cap: u64,
+    budget: Arc<ScopeHeldBudget>,
+}
+
+impl ScopeFilterTree {
+    /// A tree of `root`, holding at most `cap` interior pages below it,
+    /// charged to `budget`.
+    pub(crate) const fn new(
+        root: Arc<DecodedFilterPage>,
+        cap: u64,
+        budget: Arc<ScopeHeldBudget>,
+    ) -> Self {
+        Self {
+            root: HeldFilterPage::new(root, 0),
+            held: std::sync::atomic::AtomicU64::new(0),
+            cap,
+            budget,
+        }
+    }
+
+    /// The root page.
+    pub(crate) fn root(&self) -> Arc<DecodedFilterPage> {
+        self.root.page.clone()
+    }
+
+    /// The bytes its linked nodes account for, recounted by walking the
+    /// links rather than from the budget or the place count (for the
+    /// diagnostics).
+    pub(crate) fn recounted_bytes(&self) -> u64 {
+        let mut linked = 0;
+        let mut pending = vec![&self.root];
+        while let Some(node) = pending.pop() {
+            for child in node.children.iter().filter_map(std::sync::OnceLock::get) {
+                linked += 1;
+                pending.push(child);
+            }
+        }
+        linked * HELD_FILTER_NODE_BYTES
+    }
+
+    /// How many interior pages below the root it holds.
+    pub(crate) fn held_pages(&self) -> u64 {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes one place under the cap and in the scope's budget, if both have
+    /// room; a place the budget refuses is given back.
+    fn reserve(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut held = self.held.load(Relaxed);
+        loop {
+            if held >= self.cap {
+                return false;
+            }
+            match self
+                .held
+                .compare_exchange_weak(held, held + 1, Relaxed, Relaxed)
+            {
+                Ok(_) => break,
+                Err(now) => held = now,
+            }
+        }
+        if self.budget.reserve(HELD_FILTER_NODE_BYTES) {
+            return true;
+        }
+        self.held.fetch_sub(1, Relaxed);
+        false
+    }
+
+    /// The walk of `key`: through the held pages, then through `pages` (at
+    /// each page's prefix, as [`walk_from`] reads them), linking each
+    /// interior page it reads while the caps allow. Answers as
+    /// [`walk_from`] from the root does.
+    pub(crate) fn walk<P: FilterPages + ?Sized>(
+        &self,
+        pages: &P,
+        key: &[u8; 16],
+        counts: &mut ScopeWalkCounts,
+    ) -> Result<Option<FilterEntry>, ResourceError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut held = &self.root;
+        for depth in 0..=MAX_RESOURCE_ARCHIVE_FILTER_DEPTH {
+            let child = match step(&held.page, key, depth) {
+                Step::Answer(answer) => return Ok(answer),
+                Step::Child(child) => child,
+            };
+            let slot = &held.children[usize::from(bit(key, depth))];
+            if let Some(next) = slot.get() {
+                let now = pages.sweeps();
+                if next.seen.load(Relaxed) != now {
+                    let reinserted = pages.touch(child, &bits_prefix(key, depth + 1), &next.page);
+                    next.seen
+                        .store(if reinserted { MUST_TOUCH } else { now }, Relaxed);
+                }
+                counts.held += 1;
+                held = next;
+                continue;
+            }
+            let now = pages.sweeps();
+            let (page, from_store) = pages.fetch(child, &bits_prefix(key, depth + 1))?;
+            counts.fetched += 1;
+            if matches!(page.as_ref(), DecodedFilterPage::Interior { .. }) && self.reserve() {
+                // A store read inserted the page with its bit clear; a cache
+                // hit set it.
+                let seen = if from_store { MUST_TOUCH } else { now };
+                // A concurrent walk may have linked the same page first:
+                // the page is content-addressed, so either is the page.
+                held = slot.get_or_init(|| Box::new(HeldFilterPage::new(page, seen)));
+                continue;
+            }
+            return walk_from(pages, page, key, depth + 1, &mut counts.fetched);
+        }
+        Err(ResourceError::InvalidDefinition(
+            "resource archive filter walk exceeded its depth".to_owned(),
+        ))
+    }
 }
 
 /// A node of a filter being extended in memory: a stored page not read, or

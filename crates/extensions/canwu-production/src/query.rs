@@ -45,12 +45,52 @@ fn runtime_archive_provider(
     })
 }
 
-pub fn validate_production_runtime(canwu: &Canwu) -> Result<(), CanwuError> {
+/// Checks every production root of a run without archive providers: a root
+/// whose archive holds a commit or a pending retention handle is refused, as
+/// is anything the root cites that the run does not hold.
+///
+/// Takes any [`canwu_api::CanwuRun`] handle, live or compacted:
+/// [`canwu_api::Canwu`] or [`canwu_api::CompactedCanwu`]. A save gets the
+/// same answer on the live run and on the compact run restored from its
+/// continuation checkpoint:
+/// - a decision receipt's command attempt is checked to exist through the
+///   run's counters, which answer for an attempt behind a seal or a
+///   continuation base as for a retained one, and refuse an ID never issued;
+/// - an incident receipt evaluated after the handle's history cut (its last
+///   seal, else its continuation base) is checked in full against the draw
+///   journal and the boundary that wrote its source version, which is always
+///   its own evaluation boundary, so both are retained. One at or behind the
+///   cut is not checked: its draws and source boundary are gone. After a
+///   continuation restore, the continuation hash that
+///   [`canwu_api::CompactedCanwu::from_continuation_checkpoint_verified`]
+///   compared covers it; after an unverified restore nothing does. After a
+///   seal or a release, only a re-validation is skipped: the production
+///   boundary that wrote the receipt built it from its own draws.
+///   Activation keeps other receipts out: it refuses one evaluated above the
+///   run's committed boundary count (0 on an initial scenario, so a
+///   host-seeded receipt never forms a run), and, when its evaluation
+///   boundary is retained, one whose source version and digest that
+///   boundary did not write or whose draws it did not make. A receipt whose
+///   boundary is not retained at activation (a continuation restore) is
+///   covered by the continuation hash only if the host verified it. A
+///   [`canwu_api::Canwu`] has no cut, so it checks every receipt in full.
+pub fn validate_production_runtime<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
+) -> Result<(), CanwuError> {
     validate_production_runtime_with_archive_providers(canwu, None, None)
 }
 
-pub fn validate_production_runtime_with_archives(
-    canwu: &Canwu,
+/// Checks every production root of a run against both archives: the
+/// production archive is audited whole from its head, and every production
+/// input, output, and continuation witness that has left hot resource state
+/// is read from the resource archive through its head's lookup index.
+///
+/// Takes any [`canwu_api::CanwuRun`] handle, live or compacted:
+/// [`canwu_api::Canwu`] or [`canwu_api::CompactedCanwu`]. Both read the same
+/// archives and give the same answer for the same save; the receipt checks
+/// read the handle's history as [`validate_production_runtime`] describes.
+pub fn validate_production_runtime_with_archives<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
     production_archive: &dyn crate::ProductionArchiveStore,
     resource_archive: &dyn canwu_resource::ResourceArchiveStore,
 ) -> Result<(), CanwuError> {
@@ -61,8 +101,10 @@ pub fn validate_production_runtime_with_archives(
     )
 }
 
-fn validate_production_runtime_with_archive_providers(
-    canwu: &Canwu,
+/// The check behind both public validators. Takes any
+/// [`canwu_api::CanwuRun`] handle, live or compacted.
+fn validate_production_runtime_with_archive_providers<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
     production_archive: Option<&dyn crate::ProductionArchiveStore>,
     resource_archive: Option<&dyn canwu_resource::ResourceArchiveStore>,
 ) -> Result<(), CanwuError> {
@@ -175,7 +217,10 @@ fn validate_production_runtime_with_archive_providers(
     Ok(())
 }
 
-fn validate_production_decisions(canwu: &Canwu, state: &ProductionState) -> Result<(), CanwuError> {
+fn validate_production_decisions<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
+    state: &ProductionState,
+) -> Result<(), CanwuError> {
     for receipt in state.decision_receipts.values() {
         let ticket = canwu
             .decision_ticket(receipt.ticket_id)
@@ -198,11 +243,11 @@ fn validate_production_decisions(canwu: &Canwu, state: &ProductionState) -> Resu
                 canwu_api::DecisionOutcome::Selected { option_id }
                     if option_id == &receipt.selected_option
             )
+            // Counter-backed: an attempt at or behind a seal or a
+            // continuation base exists as on the unsealed run, and an ID the
+            // run never issued does not.
             || receipt.command_attempt_id.is_some_and(|attempt_id| {
-                !canwu
-                    .command_attempts()
-                    .iter()
-                    .any(|attempt| attempt.id == attempt_id)
+                !canwu.evidence_exists(&EvidenceRef::CommandAttempt(attempt_id))
             })
         {
             return Err(invalid(
@@ -213,15 +258,25 @@ fn validate_production_decisions(canwu: &Canwu, state: &ProductionState) -> Resu
     Ok(())
 }
 
-fn validate_production_incident_draws(
-    canwu: &Canwu,
+fn validate_production_incident_draws<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
     root: &canwu_api::DomainRecordRef,
     state: &ProductionState,
 ) -> Result<(), CanwuError> {
+    // A receipt evaluated at or behind the handle's history cut cites draws
+    // and a source version the handle no longer holds. After a verified
+    // continuation restore the continuation hash covers it; after a seal or a
+    // release the boundary that wrote it built it. Every later receipt is
+    // checked in full: its source version was written by its own evaluation
+    // boundary, so that boundary and its draws are retained.
+    let cut = history_cut(canwu);
     // The receipts of one incident boundary cite one source version: each
     // version is found and hashed once.
     let mut source_digests = std::collections::BTreeMap::<u64, String>::new();
     for receipt in state.incident_receipts.values() {
+        if cut.is_some_and(|cut| receipt.evaluation_boundary.get() <= cut.boundary_count) {
+            continue;
+        }
         let digest = if let Some(digest) = source_digests.get(&receipt.source_record_revision) {
             digest.clone()
         } else {
@@ -258,8 +313,19 @@ fn validate_production_incident_draws(
     Ok(())
 }
 
-fn production_record_at_revision(
-    canwu: &Canwu,
+/// Where a handle's journal history begins: the end of its last seal, else
+/// its continuation base (a continuation restore or a release). Boundaries
+/// and draws at or below it are no longer retained, though their identities
+/// still exist. `None` for a handle that holds its whole history, as a
+/// [`Canwu`] always does.
+fn history_cut<H: canwu_api::CanwuRun + ?Sized>(canwu: &H) -> Option<canwu_api::EvidenceCursor> {
+    canwu
+        .sealed_evidence_cursor()
+        .or_else(|| canwu.continuation_base().map(|base| base.cut))
+}
+
+fn production_record_at_revision<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
     root: &canwu_api::DomainRecordRef,
     revision: u64,
 ) -> Option<canwu_api::DomainRecord> {
@@ -292,8 +358,8 @@ fn production_record_at_revision(
     None
 }
 
-fn validate_execution_restore(
-    canwu: &Canwu,
+fn validate_execution_restore<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
     root: &canwu_api::DomainRecordRef,
     resource_state: Option<&canwu_resource::ResourceState>,
     resource_archive: Option<&dyn canwu_resource::ResourceArchiveStore>,
@@ -437,8 +503,8 @@ fn validate_execution_restore(
     Ok(())
 }
 
-fn validate_project_restore(
-    canwu: &Canwu,
+fn validate_project_restore<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
     resource_state: Option<&canwu_resource::ResourceState>,
     resource_archive: Option<&dyn canwu_resource::ResourceArchiveStore>,
     project: &crate::FacilityProject,
@@ -862,8 +928,8 @@ fn validate_settled_output_restore(
 /// whose observation head it was published from: the root its origin
 /// evidence names. The report bounds count across every root, so the totals
 /// are checked against the largest bound any root configures.
-fn validate_production_knowledge(
-    canwu: &Canwu,
+fn validate_production_knowledge<H: canwu_api::CanwuRun + ?Sized>(
+    canwu: &H,
     roots: &[(canwu_api::DomainRecordRef, ProductionState)],
 ) -> Result<(), CanwuError> {
     let max_total = roots

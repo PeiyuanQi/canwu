@@ -159,7 +159,10 @@ pub use policy::{
 };
 pub use profile::{
     BoundaryEnginePhase, BoundaryEngineTiming, BoundaryHandlerKind, BoundaryHandlerTiming,
-    BoundaryProfile, BoundaryProfileBatch, MAX_RETAINED_BOUNDARY_PROFILES,
+    BoundaryProfile, BoundaryProfileBatch, MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES,
+    MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS, MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES,
+    MAX_RETAINED_BOUNDARY_PROFILES, MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS, PluginHostDiagnostic,
+    PluginHostDiagnostics,
 };
 pub use random::{
     KeyedDrawEntry, KeyedDrawRetirement, RandomAlgorithm, RandomDrawAddress, RandomDrawOutcome,
@@ -1035,9 +1038,9 @@ use scenario::{
 use plugins::PluginComponentKey;
 pub use plugins::{
     KnowledgeReservedPlugin, PLUGIN_DESCRIPTOR_FORMAT_VERSION, PayloadProperty, PayloadSchema,
-    PayloadValueType, PluginActionDescriptor, PluginCommandHandler, PluginComponentRecord,
-    PluginDescriptor, PluginRegistrar, PluginRegistry, SimulationPlugin, SimulationSystemHandler,
-    SystemDirective,
+    PayloadValueType, PluginActionDescriptor, PluginActivationContext, PluginCommandHandler,
+    PluginComponentRecord, PluginDescriptor, PluginRegistrar, PluginRegistry, SimulationPlugin,
+    SimulationSystemHandler, SystemDirective,
 };
 
 pub use view::SimulationView;
@@ -1862,7 +1865,16 @@ impl Simulation {
                 .filter(|record| record.owner == plugin_name)
                 .cloned()
                 .collect::<Vec<_>>();
-            plugin.validate_activation(&activation_records)?;
+            let committed_boundary_count = self.evidence_cursor()?.boundary_count;
+            plugin.validate_activation_in(
+                &activation_records,
+                &plugins::PluginActivationContext::new(
+                    plugin_name,
+                    committed_boundary_count,
+                    &self.state.evidence,
+                    &self.plugins.random_stream_owners,
+                ),
+            )?;
             for stream in self.plugins.random_stream_owners.keys() {
                 self.state
                     .current

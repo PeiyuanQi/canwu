@@ -1,9 +1,12 @@
 //! A host driver for the resource archive horizon (G-140) profiles,
-//! `resource-archive-profile` (§11 test 26) and `resource-filter-profile`
-//! (§11 test 25). Included by both binaries with `#[path]`.
+//! `resource-archive-profile` (§11 test 26), `resource-filter-profile`
+//! (§11 test 25) and `resource-owed-profile` (CM Design's two owed
+//! measurements). Included by each binary with `#[path]`.
 //!
 //! The driver runs a real `Canwu` with the resource plugin, opted into the
-//! horizon at activation, and plays the host's part as CM would:
+//! horizon at activation (or, with [`HostConfig::horizon`] off, activated
+//! without it: ordinary commits only, every archived record in the window),
+//! and plays the host's part as CM would:
 //!
 //! - **Days and slots.** A simulated day has one or more slots. Each slot is
 //!   an *archive boundary* (at most one archive commit, ordinary or horizon
@@ -411,6 +414,10 @@ pub struct HostConfig {
     pub advances: bool,
     /// Months in which no advance opens: `(first month, months)`.
     pub pause: Option<(i64, i64)>,
+    /// Whether the root is activated with `ResourceLimitsV1::archive_horizon`
+    /// (`min_age_days`). Off, the run has no horizon: set `advances` off too,
+    /// and only ordinary commits apply.
+    pub horizon: bool,
 }
 
 impl HostConfig {
@@ -426,12 +433,14 @@ impl HostConfig {
             carry: Carry::NONE,
             advances: true,
             pause: None,
+            horizon: true,
         }
     }
 
     #[must_use]
     pub fn describe(&self) -> Value {
         json!({
+            "horizon": self.horizon,
             "mix": self.mix.label(),
             "records_per_month": self.records_per_month,
             "min_age_days": self.min_age_days,
@@ -745,7 +754,7 @@ pub fn opening_state(config: &HostConfig) -> HostResult<ResourceState> {
     limits.max_demands = active;
     limits.max_due_entries = active;
     limits.max_dirty_demands = ResourceLimitsV1::MAX_ALLOCATION_CANDIDATES;
-    limits.archive_horizon = Some(ResourceArchiveHorizonLimitsV1 {
+    limits.archive_horizon = config.horizon.then(|| ResourceArchiveHorizonLimitsV1 {
         min_age: SimDuration::minutes(config.min_age_days * MINUTES_A_DAY),
     });
     limits.validate()?;
@@ -848,13 +857,94 @@ pub fn run_from_state_with(
     at: SimTime,
     provider: Arc<dyn canwu_api::PluginArchiveObjectProvider + Send + Sync>,
 ) -> HostResult<Canwu> {
+    run_from_state_with_people(state, at, provider, 0)
+}
+
+/// The first person id of the requesters [`with_accepted_demands`] gives a
+/// demand each.
+pub const ACCEPTED_REQUESTER_BASE: u64 = 1_000;
+/// The balance of the stock account [`with_accepted_demands`] opens.
+pub const ACCEPTED_STOCK: u64 = 1_000_000;
+
+/// The requester of accepted allocation pass `index`: a run entity (with
+/// [`run_from_state_with_people`]) that owns one demand of 1 that the stock
+/// covers (with [`with_accepted_demands`]).
+#[must_use]
+pub fn accepted_requester(index: usize) -> KnowledgeHolderRef {
+    KnowledgeHolderRef::Person(PersonId::new(ACCEPTED_REQUESTER_BASE + index as u64))
+}
+
+/// [`run_from_state_with`] with `people` more persons in the run, the
+/// requesters [`accepted_requester`] names.
+pub fn run_from_state_with_people(
+    state: ResourceState,
+    at: SimTime,
+    provider: Arc<dyn canwu_api::PluginArchiveObjectProvider + Send + Sync>,
+    people: usize,
+) -> HostResult<Canwu> {
     let resource = ResourcePlugin::default();
     let pins = PinPlugin;
-    let scenario = Scenario::new(at, entities()).with_domain_records(state.into_records()?);
+    let mut entities = entities();
+    entities.extend(
+        (0..people)
+            .map(|index| EntityRef::Person(PersonId::new(ACCEPTED_REQUESTER_BASE + index as u64))),
+    );
+    let scenario = Scenario::new(at, entities).with_domain_records(state.into_records()?);
     let plugins: [&dyn SimulationPlugin; 2] = [&resource, &pins];
     let mut run = Canwu::new_with_plugins(SEED, scenario, &plugins)?;
     run.set_plugin_archive_object_provider(provider);
     Ok(run)
+}
+
+/// The root with what accepted allocation passes need: a stock account of
+/// the custodian holding [`ACCEPTED_STOCK`], and `count` open `Pooled`
+/// demands of 1, due already and expiring ten years after `at`, one for each
+/// requester [`accepted_requester`]`(0..count)`. A pass of requester `i` then
+/// has exactly one candidate (its own demand), which the stock covers, so it
+/// is applied, provided it names the state revision it settles at.
+pub fn with_accepted_demands(
+    mut state: ResourceState,
+    count: usize,
+    at: SimTime,
+) -> HostResult<ResourceState> {
+    state.install_opening_account(ResourceAccount {
+        id: account("stock")?,
+        revision: ResourceRevision::INITIAL,
+        custodian: custodian(),
+        resource_revision: resource()?,
+        unit_revision: unit()?,
+        balance: ACCEPTED_STOCK,
+        capacity: None,
+        protected_floor_policy: None,
+        closed: false,
+        place_scope: None,
+    })?;
+    let expires_at = at + SimDuration::minutes(10 * 365 * MINUTES_A_DAY);
+    for index in 0..count {
+        state.install_demand(ResourceDemand {
+            id: ResourceDemandId::new(format!("profile:accepted:{index}"))?,
+            revision: ResourceRevision::INITIAL,
+            requester: accepted_requester(index),
+            source_policy: ResourceDemandSourcePolicyV1::Pooled,
+            resource_revision: resource()?,
+            unit_revision: unit()?,
+            requested: 1,
+            fulfilled: 0,
+            minimum_useful: 1,
+            partial_fulfillment: PartialFulfillmentPolicy::AcceptPartial,
+            alternative_group: None,
+            due_at: SimTime::EPOCH,
+            expires_at,
+            priority: 1,
+            tie_break: ResourceTieBreakKey::new(format!("profile:accepted-tie:{index}"))?,
+            admitted_sequence: 0,
+            protected_floor_policy: None,
+            protection_override_class: None,
+            status: DemandStatus::Open,
+            rejection_reason: None,
+        })?;
+    }
+    Ok(state)
 }
 
 /// The time of slot `slot`'s archive boundary on `day`; its operations

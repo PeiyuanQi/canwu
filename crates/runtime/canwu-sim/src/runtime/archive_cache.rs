@@ -8,7 +8,7 @@
 use super::{CanwuError, PluginArchiveObjectProvider};
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// The default cap of an attachment's [`ArchiveObjectCache`]: 128 MiB of
@@ -129,8 +129,10 @@ impl CacheInner {
     /// first, the interior tier only once no leaf is left; within a tier
     /// approximate LRU, by a clock over the entries' reference bits (second
     /// chance). A referenced entry has its bit cleared and moves to the back
-    /// of its tier; an unreferenced one leaves.
-    fn evict_for(&mut self, incoming: u64) {
+    /// of its tier; an unreferenced one leaves. Returns how many entries it
+    /// took from the interior tier's clock, each cleared or evicted.
+    fn evict_for(&mut self, incoming: u64) -> u64 {
+        let mut interior_pops = 0;
         while self.cached_bytes.saturating_add(incoming) > self.cap_bytes {
             let (clock, tier) = if self.leaves.is_empty() {
                 (&mut self.interior, ArchiveObjectTier::Interior)
@@ -140,6 +142,9 @@ impl CacheInner {
             let Some((namespace, id)) = clock.pop_front() else {
                 break;
             };
+            if tier == ArchiveObjectTier::Interior {
+                interior_pops += 1;
+            }
             let Some(objects) = self.entries.get_mut(&namespace) else {
                 continue;
             };
@@ -157,6 +162,7 @@ impl CacheInner {
                 self.entries.remove(&namespace);
             }
         }
+        interior_pops
     }
 
     fn clock_of(&mut self, tier: ArchiveObjectTier) -> &mut VecDeque<(String, String)> {
@@ -183,6 +189,9 @@ impl CacheInner {
 /// discipline; `canwu-resource` keeps it by caching filter pages only.
 pub struct ArchiveObjectCache {
     inner: RwLock<CacheInner>,
+    /// How many entries eviction has taken from the interior tier's clock;
+    /// see [`Self::interior_sweeps`].
+    interior_sweeps: AtomicU64,
 }
 
 impl ArchiveObjectCache {
@@ -192,6 +201,26 @@ impl ArchiveObjectCache {
                 cap_bytes,
                 ..CacheInner::default()
             }),
+            interior_sweeps: AtomicU64::new(0),
+        }
+    }
+
+    /// How many entries eviction has taken from the interior tier's clock
+    /// since the cache was made: each such step either cleared an interior
+    /// entry's reference bit or evicted it, and nothing else clears an
+    /// interior entry's bit or removes it. So a holder of an interior object
+    /// that sees the same count as at its last [`Self::get`] or insert knows
+    /// that the object is still cached with its bit as that call left it.
+    /// Changes nothing; never hashed or saved.
+    #[must_use]
+    pub fn interior_sweeps(&self) -> u64 {
+        self.interior_sweeps.load(Ordering::Acquire)
+    }
+
+    /// Publishes the interior steps of one eviction.
+    fn count_interior(&self, pops: u64) {
+        if pops > 0 {
+            self.interior_sweeps.fetch_add(pops, Ordering::Release);
         }
     }
 
@@ -250,7 +279,8 @@ impl ArchiveObjectCache {
         {
             return;
         }
-        inner.evict_for(bytes);
+        let pops = inner.evict_for(bytes);
+        self.count_interior(pops);
         inner
             .entries
             .entry(namespace.to_owned())
@@ -305,7 +335,8 @@ impl ArchiveObjectCache {
     fn set_cap_bytes(&self, cap: u64) {
         let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         inner.cap_bytes = cap;
-        inner.evict_for(0);
+        let pops = inner.evict_for(0);
+        self.count_interior(pops);
     }
 }
 
@@ -317,6 +348,7 @@ impl std::fmt::Debug for ArchiveObjectCache {
             .field("len", &(inner.leaves.len() + inner.interior.len()))
             .field("cached_bytes", &inner.cached_bytes)
             .field("cap_bytes", &inner.cap_bytes)
+            .field("interior_sweeps", &self.interior_sweeps())
             .finish()
     }
 }
@@ -326,8 +358,12 @@ impl std::fmt::Debug for ArchiveObjectCache {
 /// dropped at the scope's end. Keyed like [`ArchiveObjectCache`], by
 /// namespace and the id of the object it holds.
 ///
-/// `canwu-resource` keeps the filter roots it read through the provider in
-/// it, so each scope reads each root it looks up exactly once.
+/// `canwu-resource` keeps in it, per filter root, a tree of that root and the
+/// interior filter pages the scope's walks visited (0.33.0, W1); per head
+/// directory, the directory and the lookup pages the scope's lookups read
+/// (G-142 Step 3); and one byte budget bounding both. So each scope reads
+/// each root and directory it looks up exactly once, and every page it holds
+/// at most once.
 #[derive(Default)]
 pub struct ArchiveScopeSlot {
     objects: Mutex<BTreeMap<String, BTreeMap<String, ArchiveObject>>>,

@@ -107,6 +107,11 @@ pub struct SimulationView<'a> {
     /// How far back this reader may look: the boundary system's own declared
     /// horizon, or zero for views that cannot declare the read.
     pub(super) boundary_schedule_horizon: canwu_time::SimDuration,
+    /// Where this view's handler leaves host diagnostics
+    /// ([`Self::record_host_diagnostic`]): a boundary system's and an
+    /// event-driven system's view have one, which the runtime empties into
+    /// the run after the handler returns; any other view has none.
+    pub(super) host_diagnostics: Option<&'a super::profile::HostDiagnosticSink>,
 }
 
 impl SimulationView<'_> {
@@ -196,12 +201,44 @@ impl SimulationView<'_> {
             transitions: None,
             current_boundary: self.current_boundary,
             boundary_schedule_horizon: canwu_time::SimDuration::ZERO,
+            host_diagnostics: None,
         }
     }
 
     #[must_use]
     pub const fn time(&self) -> SimTime {
         self.state.now()
+    }
+
+    /// Leaves the run's host a diagnostic named `name` with `detail`, in the
+    /// form the plugin documents for `name`: something the host should know
+    /// about how this system settled, which is not simulation state. The
+    /// host reads it with [`super::Simulation::plugin_host_diagnostics`],
+    /// counted under this view's plugin and `name`.
+    ///
+    /// Returns whether the run keeps it. A boundary system's view and an
+    /// event-driven system's view keep it; the runtime takes it into the run
+    /// when the handler returns, whether it returns `Ok` or `Err`, so a
+    /// failed boundary still keeps it. Any other view (a command handler, a
+    /// callback, a query, a maintenance participant) drops it. One handler
+    /// call keeps at most [`super::MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`];
+    /// the rest return `false` and count as uncounted. So does one whose
+    /// plugin and name would be a key past
+    /// [`super::MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS`], though it returns `true`,
+    /// since the run sees it only after the handler returns. A name longer
+    /// than [`super::MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES`] or a detail
+    /// longer than [`super::MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES`] is cut
+    /// at a character boundary.
+    ///
+    /// No handler reads it back, and nothing about it enters the
+    /// simulation, its evidence, a snapshot, or a checkpoint.
+    pub fn record_host_diagnostic(
+        &self,
+        name: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> bool {
+        self.host_diagnostics
+            .is_some_and(|sink| sink.record(name.into(), detail.into()))
     }
 
     /// The host calendar marks of the boundary being settled, in canonical

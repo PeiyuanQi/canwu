@@ -15,11 +15,12 @@
 //!
 //! The second fixture counts, in a plugin-owned run with an archive, what a
 //! same-place transfer leaves and reads with each path: 27 terminal records
-//! and 17 archive lookups with four-step leases, 15 and 11 with single steps.
-//! Each lease start also looks up the key of the other way of starting the
-//! same lease, so an acquisition identity is used once for the run: a
+//! and 15 archive directory loads with four-step leases, 15 and 9 with single
+//! steps. Each lease start also looks up the key of the other way of starting
+//! the same lease, so an acquisition identity is used once for the run: a
 //! finished lease's identity is refused to a later `Acquire`, hot or
-//! archived.
+//! archived. That second lookup reads the head directory its boundary's
+//! scope already holds (G-142 Step 3), so it loads no directory.
 //! A refusal the simulation view finds settles as a recorded rejection without
 //! failing its boundary, a tracked command cannot carry the single step, an
 //! archive commit and a single step settle in one boundary, a resend changes
@@ -752,18 +753,20 @@ fn single_step_lease_equals_the_four_steps_and_refuses_what_they_refuse() {
 type ArchiveObjects = BTreeMap<(String, String), Vec<u8>>;
 
 /// A content-addressed archive store that counts the archive directories the
-/// runtime loads through its archive provider. Every archive lookup of an
-/// operation key loads the head directory exactly once.
+/// runtime loads through its archive provider. The first archive lookup of an
+/// operation key in a boundary or a command admission loads the head
+/// directory once; later lookups in the same scope read the directory the
+/// scope holds (G-142 Step 3) and load no directory.
 #[derive(Clone, Default)]
 struct CountingArchive {
     objects: Arc<RwLock<ArchiveObjects>>,
     retention: Arc<RwLock<BTreeMap<String, ResourceArchiveRetentionHandleV1>>>,
-    lookups: Arc<RwLock<usize>>,
+    loads: Arc<RwLock<usize>>,
 }
 
 impl CountingArchive {
-    fn lookups(&self) -> usize {
-        *self.lookups.read().unwrap()
+    fn loads(&self) -> usize {
+        *self.loads.read().unwrap()
     }
 }
 
@@ -827,7 +830,7 @@ impl PluginArchiveObjectProvider for CountingArchive {
         object_id: &str,
     ) -> Result<Option<Vec<u8>>, CanwuError> {
         if namespace == RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE {
-            *self.lookups.write().unwrap() += 1;
+            *self.loads.write().unwrap() += 1;
         }
         Ok(self
             .objects
@@ -1055,12 +1058,12 @@ impl Run {
 struct TransferCost {
     /// Terminal records its two leases left before any completion.
     lease_records: usize,
-    /// Archive lookups its two leases made.
-    lease_lookups: usize,
+    /// Archive directories its two leases loaded.
+    lease_loads: usize,
     /// Every terminal record of the transfer.
     records: usize,
-    /// Every archive lookup of the transfer.
-    lookups: usize,
+    /// Every archive directory the transfer loaded.
+    loads: usize,
 }
 
 /// Runs one same-place transfer of ten units: demand, allocation, start under
@@ -1069,9 +1072,9 @@ struct TransferCost {
 fn same_place_transfer(run: &mut Run, name: &str, at: SimTime, single: bool) -> TransferCost {
     let handover = evidence(name, 1);
     let records_before = run.hot_records();
-    let lookups_before = run.archive.lookups();
+    let loads_before = run.archive.loads();
     let mut lease_records = 0;
-    let mut lease_lookups = 0;
+    let mut lease_loads = 0;
 
     let request = demand(&state(&run.canwu), name, at);
     run.applied_command(
@@ -1100,7 +1103,7 @@ fn same_place_transfer(run: &mut Run, name: &str, at: SimTime, single: bool) -> 
     let current = state(&run.canwu);
     let leg = leg_of(&current, name);
     let start_key = key(&format!("fixture:start:{name}"));
-    let (records, lookups) = (run.hot_records(), run.archive.lookups());
+    let (records, loads) = (run.hot_records(), run.archive.loads());
     let start_certificate = run.lease(
         single,
         SOURCE_CUSTODIAN,
@@ -1110,7 +1113,7 @@ fn same_place_transfer(run: &mut Run, name: &str, at: SimTime, single: bool) -> 
         at,
     );
     lease_records += run.hot_records() - records;
-    lease_lookups += run.archive.lookups() - lookups;
+    lease_loads += run.archive.loads() - loads;
     let transfer = ResourceTransferId::new(format!("fixture:transfer:{name}")).expect("transfer");
     run.applied_command(
         SOURCE_CUSTODIAN,
@@ -1130,7 +1133,7 @@ fn same_place_transfer(run: &mut Run, name: &str, at: SimTime, single: bool) -> 
     let expected_transfer_revision = current.transfers[&transfer].revision;
     let expected_destination_revision = current.accounts[&account("destination")].revision;
     let accept_key = key(&format!("fixture:accept:{name}"));
-    let (records, lookups) = (run.hot_records(), run.archive.lookups());
+    let (records, loads) = (run.hot_records(), run.archive.loads());
     let accept_certificate = run.lease(
         single,
         DESTINATION_CUSTODIAN,
@@ -1152,7 +1155,7 @@ fn same_place_transfer(run: &mut Run, name: &str, at: SimTime, single: bool) -> 
         at,
     );
     lease_records += run.hot_records() - records;
-    lease_lookups += run.archive.lookups() - lookups;
+    lease_loads += run.archive.loads() - loads;
     let accepted = run.applied_command(
         DESTINATION_CUSTODIAN,
         at,
@@ -1189,14 +1192,14 @@ fn same_place_transfer(run: &mut Run, name: &str, at: SimTime, single: bool) -> 
     assert_eq!(settled.completion_leases.reserved_units, 0);
     TransferCost {
         lease_records,
-        lease_lookups,
+        lease_loads,
         records: run.hot_records() - records_before,
-        lookups: run.archive.lookups() - lookups_before,
+        loads: run.archive.loads() - loads_before,
     }
 }
 
 #[test]
-fn same_place_transfer_leaves_fifteen_records_and_eleven_lookups() {
+fn same_place_transfer_leaves_fifteen_records_and_nine_directory_loads() {
     let handovers = [evidence("four", 1), evidence("single", 1)];
     let resource_plugin =
         ResourcePlugin::new([DomainRecordKind::new(EVIDENCE_NAMESPACE, "evidence")]);
@@ -1249,22 +1252,28 @@ fn same_place_transfer_leaves_fifteen_records_and_eleven_lookups() {
     // The same transfer with four-step leases and with single steps.
     let four = same_place_transfer(&mut run, "four", minute(1), false);
     let single = same_place_transfer(&mut run, "single", minute(2), true);
+    // Directory loads, not lookups: a lease start looks up its own key and
+    // its sibling key in one boundary, and since G-142 Step 3 the second
+    // reads the directory the boundary's scope holds. One load fewer a lease
+    // than 0.32.0 pinned (lease loads 10 and 4, totals 17 and 11), with the
+    // same answers: the sibling lookup still runs, and the archived
+    // `idempotency_conflict` refusal below still fails without it.
     assert_eq!(
         four,
         TransferCost {
             lease_records: 16,
-            lease_lookups: 10,
+            lease_loads: 8,
             records: 27,
-            lookups: 17,
+            loads: 15,
         }
     );
     assert_eq!(
         single,
         TransferCost {
             lease_records: 4,
-            lease_lookups: 4,
+            lease_loads: 2,
             records: 15,
-            lookups: 11,
+            loads: 9,
         }
     );
     // A lease also leaves one receipt when its operation completes, on

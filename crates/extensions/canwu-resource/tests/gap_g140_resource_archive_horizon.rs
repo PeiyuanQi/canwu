@@ -208,89 +208,6 @@ fn opted_with_evidence(seed: u64, ids: &[&str]) -> Fx<CompactedCanwu> {
     )
 }
 
-/// A single-step lease of the custodian under `suffix`, eligible at `at`,
-/// locking `targets` (its exact evidence being the external records among
-/// them), for `operation_key`, bound to the batch `members` or, when empty,
-/// to `binding`.
-fn lease_of(
-    suffix: &str,
-    operation_key: ResourceOperationKey,
-    targets: &[CompletionLockedTargetV1],
-    at: SimTime,
-    members: Vec<CompletionBatchMemberV1>,
-    binding: Option<CompletionOperationBindingV1>,
-    current_boundary: u64,
-) -> ResourceCompletionOperationV1 {
-    let receipts = if members.is_empty() {
-        MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE
-    } else {
-        batch_lease_can_fit(&members).unwrap_or(MAX_BATCH_COMPLETION_RECEIPTS)
-    };
-    let envelope = EligibilityEnvelopeV1::new(
-        targets
-            .iter()
-            .filter_map(|target| match target {
-                CompletionLockedTargetV1::ExternalRecord { version } => Some(version.clone()),
-                _ => None,
-            })
-            .collect(),
-        BTreeMap::new(),
-        BTreeSet::new(),
-        Vec::new(),
-        Vec::new(),
-    )
-    .expect("envelope");
-    let envelope = if members.is_empty() {
-        binding.map_or(Ok(envelope.clone()), |binding| envelope.bound_to(binding))
-    } else {
-        envelope.bound_to_batch(members)
-    }
-    .expect("bound envelope");
-    ResourceCompletionOperationV1::SingleStepLease(SingleStepCompletionLeaseV1 {
-        lease: RequestCompletionLeaseV1 {
-            id: acquisition(suffix),
-            operation_key,
-            holder: holder(CUSTODIAN),
-            operation_namespace: NAMESPACE.to_owned(),
-            eligibility_time: at,
-            eligibility_envelope: envelope,
-            recipe: CompletionCapacityRecipeV1 {
-                receipts,
-                mutations: 2,
-                reports_per_holder: 0,
-                holders: 0,
-                bytes: 1_024,
-            },
-            expected_participants: BTreeSet::from([PLUGIN_NAME.to_owned()]),
-            policy_class: CompletionPolicyClassV1::Guaranteed,
-        },
-        grant_id: CompletionCapacityGrantId::new(format!("fixture:grant:{suffix}")).expect("grant"),
-        target_versions: targets.to_vec(),
-        current_boundary,
-    })
-}
-
-/// Settles `lease` at the run's time and returns its activation
-/// certificate.
-fn activate(
-    fx: &mut Fx<CompactedCanwu>,
-    suffix: &str,
-    lease: &ResourceCompletionOperationV1,
-) -> CompletionLeaseActivationCertificateV1 {
-    let at = fx.now();
-    enqueue_resource_completion_operation(&mut fx.run, at, lease).expect("completion ingress");
-    fx.settle();
-    let state = fx.state();
-    let outcome = &state.outcomes[&lease.operation_key()];
-    assert_eq!(
-        outcome.status,
-        ResourceOperationStatus::Applied,
-        "{:?}",
-        outcome.rejection_reason
-    );
-    state.completion_leases.certificates[&acquisition(suffix)].clone()
-}
-
 /// A loss of one unit of the source account under `operation_key`.
 fn loss_request(
     operation_key: &ResourceOperationKey,
@@ -501,10 +418,6 @@ fn a_duplicate_behind_the_horizon_is_refused_in_a_credit_batch() {
 // Test 3
 // ---------------------------------------------------------------------------
 
-fn acquisition(suffix: &str) -> CompletionLeaseAcquisitionId {
-    CompletionLeaseAcquisitionId::new(format!("fixture:lease:{suffix}")).expect("acquisition")
-}
-
 fn lease_request(suffix: &str, at: SimTime) -> RequestCompletionLeaseV1 {
     RequestCompletionLeaseV1 {
         id: acquisition(suffix),
@@ -530,12 +443,6 @@ fn lease_request(suffix: &str, at: SimTime) -> RequestCompletionLeaseV1 {
         expected_participants: BTreeSet::from([PLUGIN_NAME.to_owned()]),
         policy_class: CompletionPolicyClassV1::Guaranteed,
     }
-}
-
-fn next_boundary(run: &CompactedCanwu) -> u64 {
-    run.boundaries()
-        .last()
-        .map_or(1, |boundary| boundary.id.get().saturating_add(1))
 }
 
 /// Settles a single-step lease of the custodian on the source account at
@@ -3233,8 +3140,10 @@ fn the_filter_cache_is_per_store_and_never_serves_a_missing_root() {
 /// cache: a miss reads one head directory and the lookup path; a missing or
 /// forged lookup page fails the boundary instead of admitting the
 /// operation, and the queued operation settles once the page is back, since
-/// lookup pages are never cached. A build that caches lookup pages applies
-/// the failing boundaries, so it fails.
+/// lookup pages are never cached between boundaries (a boundary's scope
+/// holds only the pages it read itself, G-142 Step 3). A build that caches
+/// lookup pages across boundaries applies the failing boundaries, so it
+/// fails.
 #[test]
 fn gap_g52_lookup_cases_hold_with_the_opt_in_and_a_warm_cache() {
     let mut fx = warm_run(1428);
@@ -4949,4 +4858,893 @@ fn the_resource_store_levels_off_past_the_horizon_at_all_outcomes() {
     );
     let failures: Vec<_> = binding.failures.iter().chain(&refused.failures).collect();
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The diagnostic lookups (G-140 owed measurements)
+// ---------------------------------------------------------------------------
+
+/// The diagnostic lookups the owed measurements time (0.33.0). Proves that
+/// `diagnostic_resource_archive_filter_lookup` (the filter walk a
+/// boundary's duplicate check makes, through the run's object cache and a
+/// scope slot) and `diagnostic_resource_duplicate_check` (the whole archive
+/// part of that check) answer as the host's
+/// `archived_resource_terminal_record` and `archived_resource_operation_outcome`
+/// for keys behind the cut (in the filter) and keys never archived; and that
+/// once a lookup has cached its pages, the same lookup again reads no filter
+/// page from the store in the same scope, and only the root, once, in a new
+/// one. A diagnostic that walked another page source, kept the root
+/// elsewhere, or cached nothing, fails.
+#[test]
+fn the_diagnostic_lookups_answer_as_the_host_and_read_cached_pages_once() {
+    let mut fx = opted(1431);
+    let names: Vec<String> = (0..400).map(|index| format!("diag:{index}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    behind_the_cut(&mut fx, &refs);
+    let root = fx
+        .horizon()
+        .expect("horizon")
+        .filter_root
+        .expect("a filter");
+    let (pages, _) = filter_tree(&fx.store, Some(&root));
+    assert!(pages.len() > 2, "the filter has pages below its root");
+    let handle = fx.run.cache_handle().expect("attached");
+    let whole = fx.state();
+    // Not every allocation of the first day leaves before the first cut, so
+    // the present keys are the first, middle and last of those the host
+    // answers from behind the horizon.
+    let behind: Vec<&str> = refs
+        .iter()
+        .copied()
+        .filter(|name| {
+            matches!(
+                archived_resource_terminal_record(&whole, &fx.store, &outcome_key(name))
+                    .expect("lookup"),
+                ArchivedRecordV1::BehindHorizon(_)
+            )
+        })
+        .collect();
+    assert!(
+        behind.len() >= 3,
+        "keys lie behind the cut: {}",
+        behind.len()
+    );
+    let present = [
+        behind[0],
+        behind[behind.len() / 2],
+        behind[behind.len() - 1],
+    ];
+    let absent = ["diag:never:0", "diag:never:1", "diag:never:2"];
+    for (name, in_filter) in present
+        .iter()
+        .map(|name| (*name, true))
+        .chain(absent.iter().map(|name| (*name, false)))
+    {
+        let record = outcome_key(name);
+        let operation_key = key(name);
+        let host = archived_resource_terminal_record(&whole, &fx.store, &record).expect("lookup");
+        let expected = match host {
+            ArchivedRecordV1::BehindHorizon(behind) => Some(behind),
+            ArchivedRecordV1::Absent => None,
+            ArchivedRecordV1::Found(_) => panic!("{name} is in the window"),
+        };
+        assert_eq!(expected.is_some(), in_filter, "{name}");
+
+        let scope = ResourceArchiveDiagnosticScope::new(&handle);
+        let walked = diagnostic_resource_archive_filter_lookup(&scope, &root, &record)
+            .expect("diagnostic walk");
+        assert_eq!(walked.answer, expected, "{name}");
+        assert!(
+            walked.filter_pages_read >= 1,
+            "{name}: a new scope reads its root through the provider"
+        );
+        let checked = diagnostic_resource_duplicate_check(&scope, &whole, &operation_key)
+            .expect("diagnostic duplicate check");
+        assert_eq!(
+            checked.answer,
+            archived_resource_operation_outcome(&whole, &fx.store, &operation_key)
+                .expect("host outcome lookup"),
+            "{name}"
+        );
+        assert!(checked.objects_read > 0, "{name}: the window is read");
+        assert_eq!(
+            checked.filter_pages_read, 0,
+            "{name}: the same scope reads no filter page again"
+        );
+        let again = diagnostic_resource_archive_filter_lookup(&scope, &root, &record)
+            .expect("diagnostic walk");
+        assert_eq!(again.answer, walked.answer, "{name}");
+        assert_eq!(again.filter_pages_read, 0, "{name}: every page is cached");
+        let next = ResourceArchiveDiagnosticScope::new(&handle);
+        let fresh = diagnostic_resource_archive_filter_lookup(&next, &root, &record)
+            .expect("diagnostic walk");
+        assert_eq!(fresh.answer, walked.answer, "{name}");
+        assert_eq!(
+            fresh.filter_pages_read, 1,
+            "{name}: a new scope reads only the root"
+        );
+    }
+}
+
+/// A filter of 400 `scope:<i>` keys behind the cut, its root, the keys the
+/// host answers from behind the horizon, and 64 keys never archived.
+fn scope_fixture(seed: u64) -> (Fx<CompactedCanwu>, String, Vec<String>, Vec<String>) {
+    let mut fx = opted(seed);
+    let names: Vec<String> = (0..400).map(|index| format!("scope:{index}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    behind_the_cut(&mut fx, &refs);
+    let root = fx
+        .horizon()
+        .expect("horizon")
+        .filter_root
+        .expect("a filter");
+    let (pages, _) = filter_tree(&fx.store, Some(&root));
+    assert!(pages.len() > 2, "the filter has pages below its root");
+    let whole = fx.state();
+    let behind: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            matches!(
+                archived_resource_terminal_record(&whole, &fx.store, &outcome_key(name))
+                    .expect("lookup"),
+                ArchivedRecordV1::BehindHorizon(_)
+            )
+        })
+        .cloned()
+        .collect();
+    assert!(
+        behind.len() >= 3,
+        "keys lie behind the cut: {}",
+        behind.len()
+    );
+    let absent = (0..64)
+        .map(|index| format!("scope:never:{index}"))
+        .collect();
+    (fx, root, behind, absent)
+}
+
+/// The host's filter answer of `name`: `Some` behind the horizon, `None`
+/// when absent.
+fn host_filter_answer(
+    fx: &Fx<CompactedCanwu>,
+    name: &str,
+) -> Option<ResourceArchiveBehindHorizonV1> {
+    match archived_resource_terminal_record(&fx.state(), &fx.store, &outcome_key(name))
+        .expect("lookup")
+    {
+        ArchivedRecordV1::BehindHorizon(behind) => Some(behind),
+        ArchivedRecordV1::Absent => None,
+        ArchivedRecordV1::Found(_) => panic!("{name} is in the window"),
+    }
+}
+
+// W1: a scope's held filter tree answers as the host does, whether the
+// tree has room or is full from the start (cap 0) or after one page.
+#[test]
+fn a_scope_held_filter_tree_answers_as_the_host_full_or_not() {
+    let (fx, root, behind, absent) = scope_fixture(1432);
+    let handle = fx.run.cache_handle().expect("attached");
+    let names: Vec<&String> = behind.iter().chain(absent.iter()).collect();
+    for caps in [
+        ResourceArchiveScopeCapsV1::default(),
+        // The filter walk never reads the window: only the tree's cap
+        // matters here.
+        ResourceArchiveScopeCapsV1 {
+            filter_pages: 0,
+            ..ResourceArchiveScopeCapsV1::default()
+        },
+        ResourceArchiveScopeCapsV1 {
+            filter_pages: 1,
+            ..ResourceArchiveScopeCapsV1::default()
+        },
+    ] {
+        let scope = ResourceArchiveDiagnosticScope::new(&handle);
+        // Twice through in one scope: the second pass walks held pages.
+        for round in 0..2 {
+            for name in &names {
+                let walked = diagnostic_resource_archive_filter_lookup_capped(
+                    &scope,
+                    &root,
+                    &outcome_key(name),
+                    caps,
+                )
+                .expect("diagnostic walk");
+                assert_eq!(
+                    walked.answer,
+                    host_filter_answer(&fx, name),
+                    "{name}, {caps:?}, round {round}"
+                );
+                assert!(
+                    walked.scope_filter_pages_held <= caps.filter_pages,
+                    "{name}, {caps:?}: the tree stays under its cap"
+                );
+            }
+        }
+    }
+}
+
+// W1: once a walk's path is held, a second walk of the same key in the
+// same scope touches the shared cache only for its leaf, and reads nothing
+// from the store.
+#[test]
+fn a_second_walk_in_one_scope_touches_the_shared_cache_only_for_its_leaf() {
+    let (fx, root, behind, absent) = scope_fixture(1433);
+    let handle = fx.run.cache_handle().expect("attached");
+    for name in behind.iter().take(8) {
+        let scope = ResourceArchiveDiagnosticScope::new(&handle);
+        let record = outcome_key(name);
+        let first = diagnostic_resource_archive_filter_lookup(&scope, &root, &record)
+            .expect("diagnostic walk");
+        assert!(first.answer.is_some(), "{name} is in the filter");
+        assert_eq!(first.scope_filter_pages_hit, 0, "{name}: a new scope");
+        let depth = first.filter_pages_fetched;
+        assert!(depth >= 1, "{name}: its leaf lies below the root");
+        let again = diagnostic_resource_archive_filter_lookup(&scope, &root, &record)
+            .expect("diagnostic walk");
+        assert_eq!(again.answer, first.answer, "{name}");
+        assert_eq!(again.filter_pages_read, 0, "{name}: no store read");
+        assert_eq!(
+            again.filter_pages_fetched, 1,
+            "{name}: only the leaf comes from the shared cache"
+        );
+        assert_eq!(
+            again.scope_filter_pages_hit,
+            depth - 1,
+            "{name}: every interior page below the root is held"
+        );
+    }
+    for name in absent.iter().take(8) {
+        let scope = ResourceArchiveDiagnosticScope::new(&handle);
+        let record = outcome_key(name);
+        let first = diagnostic_resource_archive_filter_lookup(&scope, &root, &record)
+            .expect("diagnostic walk");
+        let again = diagnostic_resource_archive_filter_lookup(&scope, &root, &record)
+            .expect("diagnostic walk");
+        assert_eq!(again.answer, None, "{name}");
+        assert_eq!(first.answer, None, "{name}");
+        assert_eq!(again.filter_pages_read, 0, "{name}: no store read");
+        assert!(
+            again.filter_pages_fetched <= 1,
+            "{name}: at most a leaf comes from the shared cache"
+        );
+        assert_eq!(
+            again.scope_filter_pages_hit + again.filter_pages_fetched,
+            first.filter_pages_fetched,
+            "{name}: the same path"
+        );
+    }
+}
+
+// W1: at the cap, the tree holds no more pages, later walks take the rest
+// of their path from the shared cache, and every answer is unchanged.
+#[test]
+fn at_the_scope_cap_walks_fall_back_and_answer_the_same() {
+    let (fx, root, behind, absent) = scope_fixture(1434);
+    let handle = fx.run.cache_handle().expect("attached");
+    let names: Vec<&String> = behind.iter().chain(absent.iter()).collect();
+    let walk = |scope: &ResourceArchiveDiagnosticScope, name: &str, caps| {
+        diagnostic_resource_archive_filter_lookup_capped(scope, &root, &outcome_key(name), caps)
+            .expect("diagnostic walk")
+    };
+    // Cap 0: full from the start. The second time through, no page comes
+    // from the scope: every walk takes its whole path below the root from
+    // the shared cache, as the first time.
+    let none = ResourceArchiveScopeCapsV1 {
+        filter_pages: 0,
+        ..ResourceArchiveScopeCapsV1::default()
+    };
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    let first: Vec<_> = names.iter().map(|name| walk(&scope, name, none)).collect();
+    for (name, first) in names.iter().zip(&first) {
+        let again = walk(&scope, name, none);
+        assert_eq!(again.answer, host_filter_answer(&fx, name), "{name}");
+        assert_eq!(again.answer, first.answer, "{name}");
+        assert_eq!(again.scope_filter_pages_held, 0, "{name}: nothing held");
+        assert_eq!(again.scope_filter_pages_hit, 0, "{name}: nothing held");
+        assert_eq!(
+            again.filter_pages_fetched, first.filter_pages_fetched,
+            "{name}: the whole path from the shared cache"
+        );
+    }
+    // Cap 1: one page held, at most one taken from the scope a walk; the
+    // rest of each path from the shared cache.
+    let one = ResourceArchiveScopeCapsV1 {
+        filter_pages: 1,
+        window_pages: 1,
+        ..ResourceArchiveScopeCapsV1::default()
+    };
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    for round in 0..2 {
+        for (name, uncapped) in names.iter().zip(&first) {
+            let walked = walk(&scope, name, one);
+            assert_eq!(walked.answer, host_filter_answer(&fx, name), "{name}");
+            assert!(
+                walked.scope_filter_pages_held <= 1,
+                "{name}: at most the cap"
+            );
+            assert!(walked.scope_filter_pages_hit <= 1, "{name}, round {round}");
+            assert_eq!(
+                walked.scope_filter_pages_hit + walked.filter_pages_fetched,
+                uncapped.filter_pages_fetched,
+                "{name}: the same path"
+            );
+        }
+    }
+    // The duplicate check under the same caps answers as the host.
+    let whole = fx.state();
+    for name in behind.iter().take(16).chain(absent.iter().take(16)) {
+        let checked = diagnostic_resource_duplicate_check_capped(&scope, &whole, &key(name), one)
+            .expect("diagnostic duplicate check");
+        assert_eq!(
+            checked.answer,
+            archived_resource_operation_outcome(&whole, &fx.store, &key(name))
+                .expect("host outcome lookup"),
+            "{name}"
+        );
+        assert!(
+            checked.scope_window_pages_held <= 1,
+            "{name}: at most the cap"
+        );
+    }
+}
+
+// G-142 Step 3: a repeat duplicate check in one scope reads no window
+// object (the head directory or a lookup page) from the store again, and a
+// new key in the same scope does not read the directory again.
+#[test]
+fn a_repeat_duplicate_check_in_one_scope_reads_no_window_object_again() {
+    let (mut fx, _, behind, absent) = scope_fixture(1435);
+    // Keys archived after the cut, so in the window: they answer `Found`,
+    // from their blob.
+    let window: Vec<String> = (0..4)
+        .map(|index| format!("scope:window:{index}"))
+        .collect();
+    for name in &window {
+        fx.allocate(name);
+    }
+    fx.commit();
+    fx.commit_all();
+    let handle = fx.run.cache_handle().expect("attached");
+    let whole = fx.state();
+    let found: Vec<String> = window
+        .iter()
+        .filter(|name| {
+            matches!(
+                archived_resource_terminal_record(&whole, &fx.store, &outcome_key(name))
+                    .expect("lookup"),
+                ArchivedRecordV1::Found(_)
+            )
+        })
+        .cloned()
+        .collect();
+    assert!(
+        !found.is_empty(),
+        "keys archived after the cut are in the window"
+    );
+    for (name, in_window) in behind
+        .iter()
+        .take(4)
+        .chain(absent.iter().take(4))
+        .map(|name| (name, false))
+        .chain(found.iter().map(|name| (name, true)))
+    {
+        let scope = ResourceArchiveDiagnosticScope::new(&handle);
+        let host = archived_resource_operation_outcome(&whole, &fx.store, &key(name))
+            .expect("host outcome lookup");
+        let first = diagnostic_resource_duplicate_check(&scope, &whole, &key(name))
+            .expect("diagnostic duplicate check");
+        assert_eq!(first.answer, host, "{name}");
+        assert!(
+            first.window_objects_read >= 2,
+            "{name}: a new scope reads the directory and the index root"
+        );
+        let again = diagnostic_resource_duplicate_check(&scope, &whole, &key(name))
+            .expect("diagnostic duplicate check");
+        assert_eq!(again.answer, host, "{name}");
+        assert_eq!(
+            again.window_objects_read, 0,
+            "{name}: every window object is held"
+        );
+        assert!(again.scope_window_pages_hit >= 1, "{name}");
+        assert_eq!(again.filter_pages_read, 0, "{name}");
+        // Only a record in the window reads its blob, every time.
+        assert_eq!(again.objects_read, u64::from(in_window), "{name}");
+    }
+    // A new key in a scope that already read the window: the directory is
+    // not read again, and of its path only the pages not held are read.
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    diagnostic_resource_duplicate_check(&scope, &whole, &key(&absent[0]))
+        .expect("diagnostic duplicate check");
+    let next = diagnostic_resource_duplicate_check(&scope, &whole, &key(&absent[1]))
+        .expect("diagnostic duplicate check");
+    let alone = diagnostic_resource_duplicate_check(
+        &ResourceArchiveDiagnosticScope::new(&handle),
+        &whole,
+        &key(&absent[1]),
+    )
+    .expect("diagnostic duplicate check");
+    assert!(next.scope_window_pages_hit >= 1, "the index root is held");
+    assert_eq!(
+        next.window_objects_read + next.scope_window_pages_hit + 1,
+        alone.window_objects_read,
+        "the directory once, and each page of the path once, per scope"
+    );
+    assert_eq!(next.answer, alone.answer);
+    assert_eq!(
+        next.answer,
+        archived_resource_operation_outcome(&whole, &fx.store, &key(&absent[1]))
+            .expect("host outcome lookup")
+    );
+}
+
+// W1 fix 1, S1: two head directories in one scope. A lookup before an
+// archive commit holds the old directory's window; the same scope's lookup
+// after the commit reads the new directory, never the old one, so a key the
+// commit archived answers `Found`, not `Absent`.
+#[test]
+fn two_directories_in_one_scope_answer_each_from_its_own_window() {
+    let (mut fx, _, _, _) = scope_fixture(1436);
+    let handle = fx.run.cache_handle().expect("attached");
+    let names: Vec<String> = (0..4).map(|index| format!("scope:later:{index}")).collect();
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    let s1 = fx.state();
+    for name in &names {
+        let before = diagnostic_resource_duplicate_check(&scope, &s1, &key(name))
+            .expect("diagnostic duplicate check");
+        assert_eq!(
+            before.answer,
+            archived_resource_operation_outcome(&s1, &fx.store, &key(name))
+                .expect("host outcome lookup"),
+            "{name}"
+        );
+        assert_eq!(before.answer, ArchivedRecordV1::Absent, "{name}");
+    }
+    for name in &names {
+        fx.allocate(name);
+    }
+    fx.commit();
+    fx.commit_all();
+    let s2 = fx.state();
+    assert_ne!(
+        s1.archive_head.directory_root, s2.archive_head.directory_root,
+        "the commit made a new head directory"
+    );
+    let mut found = 0;
+    for name in &names {
+        let host = archived_resource_operation_outcome(&s2, &fx.store, &key(name))
+            .expect("host outcome lookup");
+        let after = diagnostic_resource_duplicate_check(&scope, &s2, &key(name))
+            .expect("diagnostic duplicate check");
+        assert_eq!(after.answer, host, "{name}");
+        found += usize::from(matches!(host, ArchivedRecordV1::Found(_)));
+    }
+    assert!(
+        found > 0,
+        "the commit archived the keys into the new window"
+    );
+}
+
+// W1 fix 1, S1 (the close): a lookup before the first moving cut answers
+// from the old window; the same scope's lookup after the cut answers from
+// the new directory (and the new filter), so keys answer `BehindHorizon`
+// where they answered `Found`. Before the first cut there is no filter, so
+// this covers the window side only: the scope held no tree that the cut
+// could leave stale. A tree is keyed by its root id, so a new root is a new
+// tree (`two_directories_in_one_scope_answer_each_from_its_own_window`
+// covers the same keying for windows).
+#[test]
+fn a_cut_in_one_scope_answers_each_side_from_its_own_window() {
+    let mut fx = opted(1437);
+    let names: Vec<String> = (0..400).map(|index| format!("close:{index}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    archive_early(&mut fx, &refs);
+    first_line(&mut fx);
+    let handle = fx.run.cache_handle().expect("attached");
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    let s1 = fx.state();
+    let before: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let checked = diagnostic_resource_duplicate_check(&scope, &s1, &key(name))
+                .expect("diagnostic duplicate check");
+            assert_eq!(
+                checked.answer,
+                archived_resource_operation_outcome(&s1, &fx.store, &key(name))
+                    .expect("host outcome lookup"),
+                "{name}"
+            );
+            checked.answer
+        })
+        .collect();
+    first_cut(&mut fx);
+    let s2 = fx.state();
+    let mut moved = 0;
+    for (name, before) in names.iter().zip(&before) {
+        let checked = diagnostic_resource_duplicate_check(&scope, &s2, &key(name))
+            .expect("diagnostic duplicate check");
+        assert_eq!(
+            checked.answer,
+            archived_resource_operation_outcome(&s2, &fx.store, &key(name))
+                .expect("host outcome lookup"),
+            "{name}"
+        );
+        moved += usize::from(
+            matches!(before, ArchivedRecordV1::Found(_))
+                && matches!(checked.answer, ArchivedRecordV1::BehindHorizon(_)),
+        );
+    }
+    assert!(
+        moved > 0,
+        "the cut moved keys from the window behind the horizon"
+    );
+}
+
+// W1 fix 1, S4: a page a scope read from the store is put back in the
+// shared cache on its first visit from the scope's tree if the cache lost
+// it meanwhile, so a later scope finds it there, as after 0.32.0.
+#[test]
+fn a_page_read_cold_in_a_scope_is_put_back_on_its_first_held_visit() {
+    let (mut fx, root, behind, _) = scope_fixture(1438);
+    let handle = fx.run.cache_handle().expect("attached");
+    // A key whose path has an interior page below the root.
+    let deep = behind
+        .iter()
+        .find(|name| {
+            diagnostic_resource_archive_filter_lookup(
+                &ResourceArchiveDiagnosticScope::new(&handle),
+                &root,
+                &outcome_key(name),
+            )
+            .expect("diagnostic walk")
+            .filter_pages_fetched
+                >= 2
+        })
+        .expect("a key two pages below the root")
+        .clone();
+    let record = outcome_key(&deep);
+    fx.run.set_cache_cap(0);
+    fx.run
+        .set_cache_cap(canwu_api::DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES);
+    assert!(handle.cache().is_empty());
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    let first =
+        diagnostic_resource_archive_filter_lookup(&scope, &root, &record).expect("diagnostic walk");
+    let depth = first.filter_pages_fetched;
+    assert_eq!(
+        first.filter_pages_read,
+        1 + depth,
+        "all cold: the root and the path"
+    );
+    // The cache loses every page; the scope still holds the interior ones.
+    fx.run.set_cache_cap(0);
+    fx.run
+        .set_cache_cap(canwu_api::DEFAULT_ARCHIVE_OBJECT_CACHE_BYTES);
+    assert!(handle.cache().is_empty());
+    let again =
+        diagnostic_resource_archive_filter_lookup(&scope, &root, &record).expect("diagnostic walk");
+    assert_eq!(again.answer, first.answer);
+    assert_eq!(again.scope_filter_pages_hit, depth - 1);
+    assert_eq!(again.filter_pages_read, 1, "only the leaf, never held");
+    // A new scope finds the path in the cache: only its root from the store.
+    let next = diagnostic_resource_archive_filter_lookup(
+        &ResourceArchiveDiagnosticScope::new(&handle),
+        &root,
+        &record,
+    )
+    .expect("diagnostic walk");
+    assert_eq!(next.answer, first.answer);
+    assert_eq!(
+        next.filter_pages_read, 1,
+        "the held pages were put back in the cache on their first held visit"
+    );
+}
+
+// W1 fix 1 (CM Design): a scope at its total byte cap, or with none at
+// all, still answers as the host, and never holds more than the cap.
+#[test]
+fn a_scope_at_its_total_cap_answers_as_the_host() {
+    let (fx, root, behind, absent) = scope_fixture(1439);
+    let handle = fx.run.cache_handle().expect("attached");
+    let whole = fx.state();
+    let names: Vec<&String> = behind
+        .iter()
+        .take(32)
+        .chain(absent.iter().take(32))
+        .collect();
+    for total_bytes in [0, 2_000, 20_000] {
+        let caps = ResourceArchiveScopeCapsV1 {
+            total_bytes,
+            ..ResourceArchiveScopeCapsV1::default()
+        };
+        let scope = ResourceArchiveDiagnosticScope::new(&handle);
+        let mut most = 0;
+        let mut window_held = 0;
+        for round in 0..2 {
+            for name in &names {
+                let walked = diagnostic_resource_archive_filter_lookup_capped(
+                    &scope,
+                    &root,
+                    &outcome_key(name),
+                    caps,
+                )
+                .expect("diagnostic walk");
+                assert_eq!(walked.answer, host_filter_answer(&fx, name), "{name}");
+                let checked =
+                    diagnostic_resource_duplicate_check_capped(&scope, &whole, &key(name), caps)
+                        .expect("diagnostic duplicate check");
+                assert_eq!(
+                    checked.answer,
+                    archived_resource_operation_outcome(&whole, &fx.store, &key(name))
+                        .expect("host outcome lookup"),
+                    "{name}, cap {total_bytes}, round {round}"
+                );
+                assert!(checked.scope_held_bytes <= total_bytes, "{name}");
+                // What the holders hold, counted by the holders, against
+                // what the budget charged: a holder that skipped the budget
+                // fails this. Each lookup page is charged at least 288
+                // bytes (224 + a 64-byte id), each filter node 280, a held
+                // window's directory 512.
+                if checked.scope_window_pages_held > 0 {
+                    assert!(
+                        checked.scope_held_bytes
+                            >= 512
+                                + 288 * checked.scope_window_pages_held
+                                + 280 * checked.scope_filter_pages_held,
+                        "{name}, cap {total_bytes}: {} bytes for {} lookup pages and {} \
+                         filter pages",
+                        checked.scope_held_bytes,
+                        checked.scope_window_pages_held,
+                        checked.scope_filter_pages_held
+                    );
+                }
+                assert!(
+                    walked.scope_held_bytes >= 280 * walked.scope_filter_pages_held,
+                    "{name}, cap {total_bytes}"
+                );
+                // Exact: the scope has one root and one directory, so the
+                // bytes recounted from its tree's links and its window's
+                // pages are the budget's, whichever path skipped a charge.
+                assert_eq!(
+                    scope.held_bytes_recounted(
+                        whole
+                            .archive_horizon
+                            .as_ref()
+                            .and_then(|horizon| horizon.filter_root.as_deref()),
+                        whole.archive_head.directory_root.as_deref(),
+                    ),
+                    checked.scope_held_bytes,
+                    "{name}, cap {total_bytes}: held vs charged"
+                );
+                most = most.max(checked.scope_held_bytes);
+                window_held = window_held.max(checked.scope_window_pages_held);
+                if total_bytes == 0 {
+                    assert!(
+                        checked.window_objects_read >= 2,
+                        "{name}: nothing held, the window is read each time"
+                    );
+                    if round == 1 {
+                        assert_eq!(walked.scope_filter_pages_hit, 0, "{name}: no held page");
+                        assert_eq!(checked.scope_filter_pages_hit, 0, "{name}: no held page");
+                        assert_eq!(checked.scope_window_pages_hit, 0, "{name}: no held page");
+                    }
+                }
+            }
+        }
+        if total_bytes == 0 {
+            assert_eq!(most, 0);
+        } else {
+            assert!(most > 0, "cap {total_bytes}: something was held");
+        }
+        if total_bytes == 20_000 {
+            assert!(window_held > 0, "a window held lookup pages");
+        }
+    }
+    // A cap above the default is clamped to it.
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    let checked = diagnostic_resource_duplicate_check_capped(
+        &scope,
+        &whole,
+        &key(&absent[0]),
+        ResourceArchiveScopeCapsV1 {
+            filter_pages: u64::MAX,
+            window_pages: usize::MAX,
+            total_bytes: u64::MAX,
+        },
+    )
+    .expect("diagnostic duplicate check");
+    assert_eq!(
+        checked.scope_caps,
+        ResourceArchiveScopeCapsV1::default(),
+        "the caps the scope was given"
+    );
+    let lower = ResourceArchiveScopeCapsV1 {
+        filter_pages: 3,
+        window_pages: 2,
+        total_bytes: 1_000,
+    };
+    let checked =
+        diagnostic_resource_duplicate_check_capped(&scope, &whole, &key(&absent[1]), lower)
+            .expect("diagnostic duplicate check");
+    assert_eq!(checked.scope_caps, lower, "a cap below the default stays");
+}
+
+// W1 fix 1 (CM Design): a boundary that fails after its lookups filled its
+// scope leaves nothing held, and the next boundary's scope starts empty and
+// reads the head directory again.
+#[test]
+fn a_failed_boundary_drops_what_its_scope_held() {
+    let (mut fx, root, _, absent) = scope_fixture(1440);
+    let save = fx.save();
+    let damaged = fx.store.deep_copy();
+    let mut removed = BTreeMap::new();
+    for id in damaged.ids(RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE) {
+        if id != root {
+            removed.insert(
+                id.clone(),
+                damaged.swap(RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, &id, None),
+            );
+        }
+    }
+    // A cold restore: its cache is empty, so a walk below the root fails.
+    let mut cold = Fx::new(save.restore(&damaged).expect("restores"), damaged.clone());
+    assert_eq!(diagnostic_resource_archive_scope_bytes().live, 0);
+    diagnostic_reset_resource_archive_scope_peak();
+    for name in absent.iter().take(16) {
+        let request = cold.allocation(name);
+        cold.enqueue_allocation(&request);
+    }
+    let at = cold.now();
+    assert!(
+        cold.try_settle_at(at).is_err(),
+        "a walk below the root fails the boundary"
+    );
+    let failed = diagnostic_resource_archive_scope_bytes();
+    assert!(
+        failed.peak > 0,
+        "the boundary's lookups held window objects before it failed"
+    );
+    assert_eq!(failed.live, 0, "the failed boundary's scope is dropped");
+
+    for (id, bytes) in removed {
+        damaged.swap(RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, &id, bytes);
+    }
+    diagnostic_reset_resource_archive_scope_peak();
+    assert_eq!(
+        diagnostic_resource_archive_scope_bytes(),
+        ResourceArchiveScopeBytesV1 { live: 0, peak: 0 },
+        "nothing on this thread is held between the boundaries"
+    );
+    cold.store.take_provider_loads();
+    cold.try_settle_at(at)
+        .expect("the queued operations settle once the pages are back");
+    let loads = cold.store.take_provider_loads();
+    assert_eq!(
+        Store::in_namespace(&loads, RESOURCE_ARCHIVE_INDEX_DIRECTORY_NAMESPACE),
+        1,
+        "the next boundary's scope starts empty: it reads the head directory, once for all \
+         its lookups"
+    );
+    let settled = diagnostic_resource_archive_scope_bytes();
+    assert!(settled.peak > 0);
+    assert_eq!(
+        settled.live, 0,
+        "the settled boundary's scope is dropped too"
+    );
+}
+
+// W1 fix 2, S4 (b) exact: with a cache cap low enough that interior pages
+// are evicted mid-boundary, a scope that holds its tree leaves the shared
+// cache as the 0.32.0 path leaves it (the same walks with the tree off,
+// `filter_pages: 0`): the same bytes, entries and interior sweeps. So the
+// next boundary reads the same pages from the store after either.
+#[test]
+fn a_held_tree_leaves_the_cache_as_0_32_0_when_interior_pages_are_evicted() {
+    let (mut fx, root, behind, absent) = scope_fixture(1441);
+    let handle = fx.run.cache_handle().expect("attached");
+    let names: Vec<&String> = behind.iter().chain(absent.iter()).collect();
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| host_filter_answer(&fx, name))
+        .collect();
+    let off = ResourceArchiveScopeCapsV1 {
+        filter_pages: 0,
+        ..ResourceArchiveScopeCapsV1::default()
+    };
+    // The bytes of every page the walks reach, at the default cap.
+    let scope = ResourceArchiveDiagnosticScope::new(&handle);
+    for name in &names {
+        diagnostic_resource_archive_filter_lookup(&scope, &root, &outcome_key(name))
+            .expect("diagnostic walk");
+    }
+    drop(scope);
+    let all = handle.cache().cached_bytes();
+    assert!(all > 0, "the walks cached pages");
+    // Which of the filter's pages the cache holds (each probe is a `get`,
+    // the same in both arms).
+    let (ids, _) = filter_tree(&fx.store, Some(&root));
+    let cached = |handle: &canwu_api::ArchiveObjectCacheHandle| -> BTreeSet<String> {
+        ids.iter()
+            .filter(|id| {
+                handle
+                    .cache()
+                    .get(RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE, id)
+                    .is_some()
+            })
+            .cloned()
+            .collect()
+    };
+    let mut evicted_while_held = false;
+    for cap in [all / 2, all / 3, all / 4] {
+        let mut arms = Vec::new();
+        for caps in [ResourceArchiveScopeCapsV1::default(), off] {
+            fx.run.set_cache_cap(0);
+            fx.run.set_cache_cap(cap);
+            let sweeps = handle.cache().interior_sweeps();
+            // One boundary: every key walked twice in one scope, so the
+            // second pass visits held pages after the cache evicted.
+            let scope = ResourceArchiveDiagnosticScope::new(&handle);
+            let (mut read, mut hit) = (0, 0);
+            for _ in 0..2 {
+                for (name, expected) in names.iter().zip(&expected) {
+                    let walked = diagnostic_resource_archive_filter_lookup_capped(
+                        &scope,
+                        &root,
+                        &outcome_key(name),
+                        caps,
+                    )
+                    .expect("diagnostic walk");
+                    assert_eq!(&walked.answer, expected, "{name}, cap {cap}");
+                    read += walked.filter_pages_read;
+                    hit += walked.scope_filter_pages_hit;
+                }
+            }
+            drop(scope);
+            let cache = handle.cache();
+            let left = (
+                cache.cached_bytes(),
+                cache.len(),
+                cache.interior_sweeps() - sweeps,
+            );
+            let kept = cached(&handle);
+            // The next boundary, the same in both arms (tree off): its
+            // store reads show what the cache kept.
+            let next = ResourceArchiveDiagnosticScope::new(&handle);
+            let mut next_read = 0;
+            for name in &names {
+                next_read += diagnostic_resource_archive_filter_lookup_capped(
+                    &next,
+                    &root,
+                    &outcome_key(name),
+                    off,
+                )
+                .expect("diagnostic walk")
+                .filter_pages_read;
+            }
+            arms.push((read, hit, left, next_read, kept, cached(&handle)));
+        }
+        let (held, plain) = (&arms[0], &arms[1]);
+        assert_eq!(plain.1, 0, "cap {cap}: the tree off holds nothing");
+        assert!(
+            held.0 <= plain.0,
+            "cap {cap}: the same store reads or fewer"
+        );
+        assert_eq!(
+            held.2, plain.2,
+            "cap {cap}: the cache as the 0.32.0 path leaves it"
+        );
+        assert_eq!(
+            held.3, plain.3,
+            "cap {cap}: the next boundary reads as after the 0.32.0 path"
+        );
+        assert_eq!(held.4, plain.4, "cap {cap}: the same pages cached");
+        assert_eq!(
+            held.5, plain.5,
+            "cap {cap}: the same pages cached after the next boundary"
+        );
+        evicted_while_held |= held.1 > 0 && held.2.2 > 0;
+    }
+    assert!(
+        evicted_while_held,
+        "a cap evicted interior pages in a boundary whose scope held pages"
+    );
 }

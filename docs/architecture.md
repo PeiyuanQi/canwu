@@ -1360,6 +1360,50 @@ boundaries for all its steps, cuts that remove whole months, and a month-end
 save taken after the prune pass ends) are in the [resource archive horizon
 proposal](proposals/resource-archive-horizon.md).
 
+Since 0.33.0 a scope also keeps what its archive lookups read. A scope is one
+boundary, one command admission, or one detached view. For each filter root it
+holds the decoded interior filter pages its walks visited (leaves stay on the
+shared object cache), and for each head directory the directory and the
+authenticated lookup pages its lookups read, so a boundary's duplicate checks
+read a directory once and a held page once, where 0.32.0 read them for every
+key. One budget of 32 MiB bounds everything a scope holds (with 65,536 filter
+pages for one root and 8,192 lookup pages for one directory); past a cap a
+lookup takes the uncached path with the same answer, and everything held is
+dropped on every exit of the scope, a failed boundary included. Each lookup
+still takes its root and directory ids from the state it reads, and a held
+object is content-addressed and was authenticated before it was held, so
+answers, state, formats, and hashes are unchanged, and the store is read the
+same or less. The shared object cache is left as 0.32.0 left it across
+boundaries (`ArchiveObjectCache::interior_sweeps` tells a held page when to
+touch the cache again). One case differs: a held object that the store loses
+in the middle of a boundary still answers for the rest of that scope.
+
+Since 0.33.0 the resource lifecycle settles a boundary faster: the time for
+refused passes grows in step with their number, and accepted passes are
+faster but not yet linear (see the 0.33.0 known limits in
+`docs/versioning.md`). After each packet that is not
+archive maintenance, the hot terminal records it left as archive candidates
+move aside, out of the working root; a later packet that reads one takes it
+back under the attach rules above, as it reads a record settled in an earlier
+boundary. Each operation checks the limits only (the record counts, the
+budgets, the lease and participant books, and the byte cap, each decided
+exactly as before), and the whole validation of the root runs once, at the
+end of the boundary, after the records moved aside are taken back. An
+allocation pass reads its requester's demands from an index built for the
+boundary and never persisted. If this fast attempt fails in any way, the
+plugin settles the boundary again from its start state on the per-operation
+path (the whole validation after every operation, nothing moved aside), and
+that result is the boundary's; a failure there names the operation that broke
+an invariant. The per-operation path is production code, and valid input
+never reaches it. Each fallback leaves the host the plugin host diagnostic
+`canwu.resource.settle_fallback.v1` (see "plugin host diagnostics" below),
+which `resource_settle_fallback_count` counts for a run: any count above 0 is
+an engine fault. Recorded results, state, formats, and the semantic hash are
+unchanged. An accepted pass still copies and encodes the live root, so
+accepted passes keep a cost that grows with the open demands (G-144). See the
+[linear resource lifecycle settle
+proposal](proposals/resource-lifecycle-settle-linear.md).
+
 No packet a host application or a holder can send fails a resource boundary.
 Room is measured on the result: a refused operation needs room for its
 outcome only, an applied one for the records it adds and the reservations it
@@ -1742,6 +1786,26 @@ life: ended work orders, ended leases, and unclaimed outcomes archive as
 residues, incident receipts fold into a digest chain, and dominated
 rolled-out observation heads are pruned. See the
 [production at series scale proposal](proposals/production-series-scale.md).
+
+Since 0.33.0 the production restore validators (`validate_production_runtime`
+and `validate_production_runtime_with_archives`) take any `CanwuRun`, and a
+save gets the same answer on the live run and on the compact run restored from
+its continuation checkpoint. A handle's history cut is the end of its last
+seal, else its continuation base. A decision receipt's command attempt is
+checked through the counter-backed `evidence_exists`, so an attempt behind
+the cut exists and an ID never issued is refused on either handle. An incident
+receipt evaluated after the cut is checked in full against the draw journal
+and the boundary that wrote its source version, which is always its own
+evaluation boundary; one at or behind the cut is not re-read. Production's
+activation check keeps unchecked receipts away from a cut: it refuses a
+receipt evaluated above the run's committed boundary count (0 on an initial
+scenario) and, when the evaluation boundary is retained, one whose source
+version and digest that boundary did not write or whose trigger and severity
+draws it did not make, each with `InvalidDomainRecord`. A continuation restore
+retains no boundary, so there a receipt rests on the continuation hash, which
+only `from_continuation_checkpoint_verified` compares. See the [production
+validators on any run handle
+proposal](proposals/production-validators-any-run.md).
 
 `canwu-force-supply-reference` proves that a second independent domain can
 consume the same resource API. It owns force-local recurring demand,
@@ -2827,6 +2891,23 @@ phased handlers cannot write the same `StateKey`. Every executable plugin also
 declares a package version and a 64-character semantic hash; either value or
 any serialized contract mismatch blocks snapshot rehydration and replay.
 
+Before a plugin becomes executable the kernel validates the records it owns.
+Since 0.33.0 it calls `SimulationPlugin::validate_activation_in(records,
+&PluginActivationContext)` at every activation: a run's creation from its
+initial scenario and the start of an exact replay (both with no committed
+boundary), a snapshot or checkpoint-and-journal rehydration, and a
+continuation restore. The default runs `validate_activation`, which sees the
+records only. The context adds the run's committed boundary count, whether a
+boundary is in the retained journal, the version of one of the plugin's own
+records that a retained boundary wrote, and the draws a retained boundary made
+on the plugin's own streams, so a plugin whose records cite the boundary that
+wrote them can check that citation. Every read is limited to the activating
+plugin's records and streams and comes from committed evidence, so a live run
+and its compact restore answer alike. A plugin that delegates to another must
+forward `validate_activation_in` as well, as `KnowledgeReservedPlugin` does;
+a wrapper that forwards only `validate_activation` drops the inner plugin's
+context checks without an error.
+
 The runtime enforces declared reads for core collections, plugin components,
 and reservation results. It rejects every component write that is undeclared or
 targets another owner's `StateKey`. Persisted component identity is the typed
@@ -2991,6 +3072,23 @@ at most `MAX_RETAINED_BOUNDARY_PROFILES` (1,024) profiles that were not taken
 yet. Owner-authorized maintenance participants run outside settlement and
 appear in no profile.
 
+Since 0.33.0 a plugin can also leave the host plugin host diagnostics:
+something the host should know about how a system settled, which is not
+simulation state. A boundary system or an event-driven system records one
+with `SimulationView::record_host_diagnostic(name, detail)`, and the runtime
+takes it into the run when the handler returns, whether it returns `Ok` or
+`Err`, so a failed boundary keeps it; any other view drops it. The host reads
+them with `plugin_host_diagnostics()` on `Canwu` and `CompactedCanwu`
+(`PluginHostDiagnostics`: a count by plugin and name, the latest 64 kept
+whole, and `uncounted()` for those refused at a cap). A run counts at most
+256 (plugin, name) keys, takes at most 64 from one handler call, and cuts a
+name at 128 bytes and a detail at 64 KiB. Like the profiler they are host
+context outside authoritative state: never persisted, committed, or hashed,
+read by no handler, and empty in a new, restored, or forked runtime, though
+`into_compacted` keeps them. What a run records is a function of its input,
+so an exact replay records the same again. The resource plugin's settlement
+fallback is the first user (`RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`).
+
 The kernel owns ingress, snapshot, ordinary commit, and conditional-transition
 commit. Phase-six systems publish resource capacity and competing claims.
 Allocation sorts by pool, descending priority, explicit tie-break key, and
@@ -3132,6 +3230,14 @@ by every write and shared by forks, so a host that keeps it tells an
 unchanged record from a changed one by `Arc::ptr_eq`, never by a version
 number, which a diverged fork reuses. An implementation that returns another
 copy is read correctly but lets a kept reader reuse nothing.
+Since 0.33.0 the contract also holds the nine reads the production restore
+validators need on either handle: `domain_record_version` (`None` for a body a
+seal or a continuation restore removed), the complete `knowledge` snapshot,
+`boundaries`, `command_attempts`, and `random_draws` (every record on a run
+that has never sealed, been restored from a continuation checkpoint, or
+released its evidence, and the retained tail otherwise), `decision_ticket`,
+`decision_trace`, `continuation_base` (always `None` on a `Canwu`), and the
+counter-backed `evidence_exists`. All are trusted-host reads.
 
 Sealing is fail-closed but works with work in flight. A seal moves events,
 commands, and command attempts up to the boundary admission cursors and

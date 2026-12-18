@@ -1389,6 +1389,118 @@ fn a_plugin_scheduled_output_batch_without_room_is_deferred_until_it_fits() {
     assert_eq!(unsealed.snapshot(), reconstructed);
 }
 
+/// Queues, due at `minute`, an allocation pass of the custodian under
+/// `name` at a state revision the root never reaches: settlement records
+/// its rejection, an outcome that takes a slot of the archive room.
+fn queue_rejected_pass(canwu: &mut Canwu, name: &str, minute: i64) {
+    let stale = (0..100).fold(state(canwu).state_revision, |revision, _| {
+        revision.next().expect("revision advances")
+    });
+    let at = SimTime::from_minutes(minute);
+    enqueue_resource_allocation(
+        canwu,
+        at,
+        &holder(),
+        &ResourceAllocationRequestV1 {
+            operation_key: key(name),
+            expected_state_revision: stale,
+            at,
+            candidate_limit: 1,
+        },
+    )
+    .expect("allocation enqueues");
+}
+
+/// G-142 gap (b): a plugin-scheduled output batch that settles behind an
+/// outcome an earlier packet of its boundary recorded, which the fast path
+/// moves aside after that packet. The room is full, so the batch is
+/// deferred at minute 0 and again at minute 1. An archive commit then
+/// makes room at minute 1, beside `fillers` rejected passes that take some
+/// of it back. With `ahead`, one more rejected pass, queued before the
+/// batch's second deferral, settles ahead of the batch in its boundary at
+/// minute 3. Returns the skips of that boundary and the root after it.
+fn batch_behind_an_outcome(
+    fillers: usize,
+    ahead: bool,
+) -> (Vec<ResourceIngressSkipV1>, ResourceState) {
+    let (resource, certificate) = consumed_participant(1);
+    let archive = MemoryArchive::default();
+    let mut canwu = production_run(resource, &certificate, 1, &archive);
+    canwu
+        .enqueue_plugin_ingress(dispatch_output(
+            SimTime::EPOCH,
+            &output_batch(&certificate, SimTime::EPOCH, 1),
+        ))
+        .expect("dispatch");
+    assert!(settle_at(&mut canwu, 0).is_empty());
+    assert_eq!(settle_at(&mut canwu, 0).len(), 1, "no room at minute 0");
+    // Issued before the batch's second deferral, so that it is admitted
+    // ahead of the batch at minute 3.
+    if ahead {
+        queue_rejected_pass(&mut canwu, "fixture:ahead", 3);
+    }
+    let again = settle_at(&mut canwu, 1);
+    assert_eq!(again.len(), 1, "no room at minute 1");
+    assert_eq!(again[0].deferred_until, Some(SimTime::from_minutes(3)));
+    queue_archive_commit(&mut canwu, &archive);
+    for index in 0..fillers {
+        queue_rejected_pass(&mut canwu, &format!("fixture:filler:{index}"), 1);
+    }
+    canwu
+        .settle_boundary(BoundaryRequest::at(SimTime::from_minutes(1)))
+        .expect("the commit settles");
+    let skips = settle_at(&mut canwu, 3);
+    (skips, state(&canwu))
+}
+
+/// G-142 gap (b). The fast path moves an outcome aside after the packet
+/// that recorded it; a production output batch later in the same boundary
+/// must still count it when it measures its room. With room to spare the
+/// batch applies behind it. With exactly the room the batch needs, which
+/// the same run without the outcome ahead shows, the outcome takes a slot,
+/// and the batch is deferred for the archive backlog, as on the
+/// per-operation path, which validates the whole root after every
+/// operation. A fast path that measured the room without the records it
+/// moved aside would apply the batch, and its boundary would fail its end
+/// validation and fall back, which a debug build refuses.
+#[test]
+fn a_plugin_scheduled_output_batch_counts_the_room_an_earlier_packet_of_its_boundary_took() {
+    let applied = |root: &ResourceState, name: &str| {
+        root.outcomes
+            .get(&key(name))
+            .is_some_and(|outcome| outcome.status == ResourceOperationStatus::Applied)
+    };
+    // Room to spare: the batch applies behind the outcome.
+    let (skips, root) = batch_behind_an_outcome(0, true);
+    assert!(skips.is_empty(), "{skips:?}");
+    assert!(applied(&root, "fixture:output:0"));
+    assert_eq!(
+        root.outcomes[&key("fixture:ahead")].status,
+        ResourceOperationStatus::Rejected
+    );
+    assert_eq!(balance(&root, 0), 15);
+
+    // The room variant: the most fillers under which the batch still fits
+    // without the outcome ahead of it.
+    let fits = |fillers: usize| {
+        let (skips, root) = batch_behind_an_outcome(fillers, false);
+        skips.is_empty() && applied(&root, "fixture:output:0")
+    };
+    let fillers = (0..64)
+        .take_while(|&fillers| fits(fillers))
+        .last()
+        .expect("the batch fits after the commit");
+    let (skips, root) = batch_behind_an_outcome(fillers, true);
+    assert_eq!(skips.len(), 1, "{skips:?}");
+    assert_eq!(skips[0].reason, ResourceIngressSkipReasonV1::ArchiveBacklog);
+    assert_eq!(skips[0].operation_key, Some(key("fixture:output:0")));
+    assert!(!applied(&root, "fixture:output:0"));
+    assert_eq!(
+        root.outcomes[&key("fixture:ahead")].status,
+        ResourceOperationStatus::Rejected
+    );
+}
+
 #[test]
 fn a_plugin_scheduled_output_batch_that_can_never_fit_is_skipped_and_the_run_seals() {
     // A batch of as many credits as the candidate budget holds: even after

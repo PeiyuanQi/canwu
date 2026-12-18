@@ -702,12 +702,27 @@ pub(crate) fn window_entry(
     store: &dyn ResourceArchiveStore,
     key_digest: &str,
 ) -> Result<Option<ResourceArchiveLookupEntryV1>, ResourceError> {
+    window_entry_with(
+        state,
+        store,
+        &crate::filter::StoreFilterPages(store),
+        key_digest,
+    )
+}
+
+/// [`window_entry`], reading the directory and the lookup index through
+/// `pages` ([`FilterPages::window_lookup`]): through `store` on a host, through
+/// the scope's held window objects in a boundary (G-142 Step 3).
+pub(crate) fn window_entry_with(
+    state: &ResourceState,
+    store: &dyn ResourceArchiveStore,
+    pages: &dyn FilterPages,
+    key_digest: &str,
+) -> Result<Option<ResourceArchiveLookupEntryV1>, ResourceError> {
     let Some(root) = &state.archive_head.directory_root else {
         return Ok(None);
     };
-    let directory = crate::load_resource_archive_directory(store, root)?;
-    let entry =
-        crate::find_resource_archive_lookup_entry(store, &directory.lookup_root, key_digest)?;
+    let entry = pages.window_lookup(store, root, key_digest)?;
     Ok(entry.filter(|entry| {
         state
             .archive_horizon
@@ -804,7 +819,7 @@ pub(crate) fn lookup_terminal_record(
         return Ok(Answer::Absent);
     }
     let key_digest = crate::resource_archive_lookup_key_digest(key)?;
-    if let Some(entry) = window_entry(state, store, &key_digest)? {
+    if let Some(entry) = window_entry_with(state, store, filter, &key_digest)? {
         return Ok(Answer::Found(record_at(store, &entry, Some(key))?));
     }
     let Some(horizon) = state
@@ -1273,12 +1288,164 @@ pub(crate) fn filter_page_tier(
         crate::filter::DecodedFilterPage::Leaf(_) => canwu_api::ArchiveObjectTier::Leaf,
     }
 }
-/// A filter page as the object cache and a scope slot hold it: decoded, with
-/// the prefix it was checked at.
+/// A filter page as the object cache holds it: decoded, with the prefix it
+/// was checked at. (A scope holds its pages in a
+/// [`crate::filter::ScopeFilterTree`] instead.)
 #[derive(Debug)]
 pub(crate) struct CachedFilterPage {
     pub(crate) prefix: String,
     pub(crate) page: Arc<crate::filter::DecodedFilterPage>,
+}
+
+/// The most lookup-index pages one [`ScopeWindow`] holds (G-142 Step 3),
+/// **per head directory**: 8,192. The scope's total is bounded apart, by
+/// [`crate::filter::MAX_SCOPE_HELD_BYTES`] across every tree and window it
+/// holds. 2,048 fresh keys in an index of 10^6 records visit about 6,000
+/// pages; in one of 10^4 records, about 1,500 (every page they reach).
+pub(crate) const MAX_SCOPE_HELD_WINDOW_PAGES: usize = 8_192;
+
+/// What a held head directory is charged against the scope's budget.
+const HELD_DIRECTORY_BYTES: u64 = 512;
+
+/// What a held lookup page is charged against the scope's budget: an
+/// estimate of its decoded size and its place in the window's map.
+fn held_lookup_page_bytes(
+    id: &str,
+    prefix: &str,
+    page: &crate::ResourceArchiveLookupPageV1,
+) -> u64 {
+    // Map entry and `Arc`: 224 bytes and the id and prefix strings (twice
+    // the prefix, the page's own and the held one). An entry is two 64-hex
+    // strings and two numbers; a child is a nibble and a 64-hex id.
+    224 + (id.len() + 2 * prefix.len()) as u64
+        + 192 * page.entries.len() as u64
+        + 130 * page.children.len() as u64
+}
+
+/// The window objects one scope (a boundary, a command admission, a
+/// diagnostic scope) holds for one head directory (G-142 Step 3): the
+/// directory's lookup root, read and authenticated once, and the lookup
+/// pages its lookups read, each authenticated by its id and checked at the
+/// prefix it was reached by, up to [`MAX_SCOPE_HELD_WINDOW_PAGES`] and the
+/// scope's byte budget. All are content-addressed and immutable, so a held
+/// object answers exactly as a reload would. Ordered by id; nothing in it
+/// outlives the scope, and it never touches the run's object cache.
+///
+/// Like the object cache (S28), a held object answers for a store that
+/// loses it during the scope: a sweep or a tampering in the middle of a
+/// boundary, or of a host's long-lived detached view, fails only the next
+/// scope's read, where 0.32.0 failed the scope's next lookup. A held
+/// interior filter page goes further ([`crate::filter::FilterPages::touch`]):
+/// if the cache also evicted it, the held visit re-inserts it, so later
+/// scopes answer it from the cache until it is evicted again (S28).
+pub(crate) struct ScopeWindow {
+    lookup_root: String,
+    pages: std::sync::Mutex<BTreeMap<String, (String, Arc<crate::ResourceArchiveLookupPageV1>)>>,
+    cap: usize,
+    budget: Arc<crate::filter::ScopeHeldBudget>,
+}
+
+/// What a lookup through a [`ScopeWindow`] used.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScopeWindowCounts {
+    /// Lookup pages taken from the scope.
+    pub(crate) held: u64,
+    /// Lookup pages read through the store.
+    pub(crate) loaded: u64,
+}
+
+impl ScopeWindow {
+    /// The window of the directory `root`, read and authenticated through
+    /// `store`, holding at most `cap` lookup pages charged to `budget`. If
+    /// `cap` is 0 or the budget has no room for the directory, the window
+    /// charges and holds nothing ([`Self::holds`] is false) and serves one
+    /// lookup only.
+    pub(crate) fn load(
+        store: &dyn ResourceArchiveStore,
+        root: &str,
+        cap: usize,
+        budget: Arc<crate::filter::ScopeHeldBudget>,
+    ) -> Result<Self, ResourceError> {
+        let directory = crate::load_resource_archive_directory(store, root)?;
+        let holds = cap > 0 && budget.reserve(HELD_DIRECTORY_BYTES);
+        Ok(Self {
+            lookup_root: directory.lookup_root,
+            pages: std::sync::Mutex::default(),
+            cap: if holds { cap } else { 0 },
+            budget,
+        })
+    }
+
+    /// Whether the scope may keep it: its directory is charged.
+    pub(crate) const fn holds(&self) -> bool {
+        self.cap > 0
+    }
+
+    /// The bytes its directory and lookup pages account for, recounted from
+    /// what it holds rather than from the budget (for the diagnostics).
+    pub(crate) fn recounted_bytes(&self) -> u64 {
+        if !self.holds() {
+            return 0;
+        }
+        HELD_DIRECTORY_BYTES
+            + self
+                .pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .map(|(id, (prefix, page))| held_lookup_page_bytes(id, prefix, page))
+                .sum::<u64>()
+    }
+
+    /// How many lookup pages it holds.
+    pub(crate) fn held_pages(&self) -> usize {
+        self.pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// The lookup-index entry of `key_digest`: each page from the scope
+    /// when held at the same prefix, otherwise read and authenticated
+    /// through `store` and, while under the cap and the budget, held.
+    /// Answers as [`crate::find_resource_archive_lookup_entry`] does.
+    pub(crate) fn lookup(
+        &self,
+        store: &dyn ResourceArchiveStore,
+        key_digest: &str,
+        counts: &mut ScopeWindowCounts,
+    ) -> Result<Option<ResourceArchiveLookupEntryV1>, ResourceError> {
+        crate::archive::find_lookup_entry_through(&self.lookup_root, key_digest, |id, prefix| {
+            if let Some(page) = self
+                .pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .filter(|(held_at, _)| held_at == prefix)
+                .map(|(_, page)| page.clone())
+            {
+                counts.held += 1;
+                return Ok(page);
+            }
+            let page = Arc::new(crate::archive::load_resource_archive_lookup_page(
+                store, id, prefix,
+            )?);
+            counts.loaded += 1;
+            let mut pages = self
+                .pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pages.len() < self.cap
+                && !pages.contains_key(id)
+                && self
+                    .budget
+                    .reserve(held_lookup_page_bytes(id, prefix, &page))
+            {
+                pages.insert(id.to_owned(), (prefix.to_owned(), page.clone()));
+            }
+            Ok(page)
+        })
+    }
 }
 
 /// The store a cache handle's provider serves, read-only.

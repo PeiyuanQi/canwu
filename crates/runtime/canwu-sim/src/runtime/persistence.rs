@@ -2741,7 +2741,7 @@ impl CompactedSimulation {
     /// that holds its history.
     #[must_use]
     pub const fn continuation_base(&self) -> Option<&super::ContinuationBase> {
-        self.simulation.state.evidence.continuation_base.as_ref()
+        self.simulation.continuation_base()
     }
 
     /// Restores a run from a continuation checkpoint whose state names no
@@ -3562,6 +3562,13 @@ impl CompactedSimulation {
     /// See [`Simulation::take_boundary_profiles`].
     pub fn take_boundary_profiles(&mut self) -> super::BoundaryProfileBatch {
         self.simulation.take_boundary_profiles()
+    }
+
+    /// See [`Simulation::plugin_host_diagnostics`]. Sealing or releasing
+    /// evidence keeps them.
+    #[must_use]
+    pub const fn plugin_host_diagnostics(&self) -> &super::PluginHostDiagnostics {
+        self.simulation.plugin_host_diagnostics()
     }
 
     /// Reconstructs a validated full snapshot from the supplied sealed prefix
@@ -4873,6 +4880,14 @@ impl Simulation {
         // where the last of them ended.
         let evidence = &self.state.evidence;
         (!evidence.archived_segment_headers.is_empty()).then_some(evidence.archived)
+    }
+
+    /// Where this run's history begins after a continuation restore or a
+    /// release, at its last release; `None` for a run that holds its
+    /// history. Both run handles read it here, so they answer alike.
+    #[must_use]
+    pub const fn continuation_base(&self) -> Option<&super::ContinuationBase> {
+        self.state.evidence.continuation_base.as_ref()
     }
 
     fn checkpoint_with_paged_payloads(
@@ -6262,6 +6277,70 @@ mod tests {
         simulation
             .into_compacted()
             .expect("the fixture should enter compact mode")
+    }
+
+    /// r2 S3: the activation context resolves a version a retained
+    /// boundary wrote only for the activating plugin's own record. (This
+    /// fixture draws nothing; the draw filter is tested with a drawing
+    /// fixture in `tests::keyed_draw_index`.)
+    #[test]
+    fn the_activation_context_reads_only_the_plugins_own_records() {
+        let (scenario, _) = demo_scenario();
+        let mut simulation = Simulation::new(701, scenario).expect("fixture scenario should load");
+        simulation
+            .register_plugin(&PayloadContinuationPlugin)
+            .expect("payload-continuation plugin should register");
+        simulation
+            .settle_boundary(BoundaryRequest::at(SimTime::EPOCH).with_cadence(SystemCadence::Daily))
+            .expect("the active continuation should be created");
+        let record = continuation_record_ref();
+        let version = simulation
+            .domain_record(&record)
+            .expect("the plugin's record")
+            .version;
+        let boundary = simulation
+            .state
+            .evidence
+            .boundaries
+            .iter()
+            .find(|boundary| {
+                boundary.record_changes.iter().any(|change| {
+                    change.current.reference == record && change.current.version == version
+                })
+            })
+            .expect("a retained boundary wrote the record")
+            .id;
+        let count = simulation
+            .evidence_cursor()
+            .expect("evidence cursor")
+            .boundary_count;
+        let own = super::super::PluginActivationContext::new(
+            "fixture-payload-continuation",
+            count,
+            &simulation.state.evidence,
+            &simulation.plugins.random_stream_owners,
+        );
+        assert!(own.boundary_is_retained(boundary));
+        assert_eq!(
+            own.record_version_written_by(&record, version, boundary)
+                .map(|current| current.version),
+            Some(version)
+        );
+        let other = super::super::PluginActivationContext::new(
+            "another-plugin",
+            count,
+            &simulation.state.evidence,
+            &simulation.plugins.random_stream_owners,
+        );
+        assert!(other.boundary_is_retained(boundary));
+        assert!(
+            other
+                .record_version_written_by(&record, version, boundary)
+                .is_none(),
+            "another plugin's record is not resolved"
+        );
+        let untracked = super::super::PluginActivationContext::for_tests("fixture", count);
+        assert!(!untracked.boundary_is_retained(boundary));
     }
 
     fn store_prepared(

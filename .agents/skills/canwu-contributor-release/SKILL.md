@@ -102,6 +102,41 @@ cargo test --locked --workspace --features canwu-api/continuation-gate,canwu-tec
 Any failure blocks the release. Fix it in the release change set, then rerun
 the failing command and every check above that the fix affects.
 
+### Compare the archive walk with the previous release
+
+Each release compares its resource archive walk with the previous release's,
+on a quiet machine (no other builds or benches running), in one session with
+both release builds side by side:
+
+```text
+cargo run --release --locked --manifest-path benchmarks/performance-harness/Cargo.toml --bin resource-owed-profile -- --preset full --part walk-direct --filter-sizes 100000,300000,500000,1000000,3000000 --output walk.json
+```
+
+Build the previous release's binary from its tag. Compare the total time for
+2,048 lookups warm after the prefill, absent and present keys, at every filter
+size. A slowdown over 5 % at any size blocks the release until the downstream
+that gates on the walk accepts the figures. Put both tables in the release
+record, with the peak scope bytes if the binary prints them.
+
+Read a timed difference as real only when the medians differ by more than the
+line and the interquartile ranges (p25 to p75) do not overlap. The profile's
+boundary-cost line follows that rule: with overlapping ranges it prints the
+difference as noise, not a STOP.
+
+Compare against the previous release's medians from the same session, run
+interleaved with the candidate, not against figures from another day: the
+machine's state moves between sessions. Log the background CPU for each round.
+A round taken under more than 10 % other load is run again, and the record
+keeps both.
+
+A bench's timed call contains only the path the product runs. Guards,
+recounts and other checks run outside the clock: a diagnostic that times its
+own checks measures the checks.
+
+A change whose gain rests on the cost of one operation (a cache hop, an atomic,
+a lock) measures that cost with a micro-benchmark before it is built. Don't
+build it on an estimated per-operation cost.
+
 ## Verify license integrity
 
 - Keep the root license text identical to the standard Apache License 2.0.

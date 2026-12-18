@@ -387,6 +387,10 @@ pub trait SimulationPlugin {
     ///
     /// This must change when handler behavior changes even if the serialized
     /// registration descriptor remains structurally identical.
+    ///
+    /// A change to what a load, activation or restore accepts, which writes no
+    /// state and changes no settled result, does not move a semantic hash; it
+    /// is recorded in the release notes and the plugin's validation docs.
     fn semantic_hash(&self) -> &str;
     fn register(&self, registrar: &mut PluginRegistrar<'_>) -> Result<(), CanwuError>;
 
@@ -396,9 +400,170 @@ pub trait SimulationPlugin {
     /// registration and snapshot rehydration. The kernel supplies only records
     /// owned by this plugin; implementations must not mutate external state.
     /// Deleted records' tombstones are included, and their payload is JSON
-    /// `null`.
+    /// `null`. The kernel reaches it through the default
+    /// [`Self::validate_activation_in`].
     fn validate_activation(&self, _records: &[DomainRecord]) -> Result<(), CanwuError> {
         Ok(())
+    }
+
+    /// Validates plugin-owned records before the plugin becomes executable,
+    /// with what the run has committed so far. The kernel calls this, not
+    /// [`Self::validate_activation`], at every activation: a run's creation
+    /// from its initial scenario and the start of an exact replay (both with
+    /// no committed boundary), a snapshot or checkpoint-and-journal
+    /// rehydration, and a continuation restore. The default runs
+    /// [`Self::validate_activation`]; a plugin whose records cite the
+    /// boundary that wrote them overrides it to check that citation against
+    /// `context`.
+    ///
+    /// A plugin that delegates to another must forward
+    /// `validate_activation_in` as well (see [`KnowledgeReservedPlugin`]):
+    /// a wrapper that forwards only [`Self::validate_activation`] silently
+    /// drops the inner plugin's context checks.
+    fn validate_activation_in(
+        &self,
+        records: &[DomainRecord],
+        _context: &PluginActivationContext<'_>,
+    ) -> Result<(), CanwuError> {
+        self.validate_activation(records)
+    }
+}
+
+/// What a plugin's activation check reads about the run beside its own
+/// records; see [`SimulationPlugin::validate_activation_in`].
+///
+/// A run created from its initial scenario has committed no boundary, so a
+/// record there that claims a boundary wrote it can be refused. A restored
+/// run answers with its own committed count, sealed, released, and
+/// continuation-restored boundaries included, and with the boundaries in its
+/// retained journal. Every read is limited to the activating plugin's own
+/// records and random streams, as [`SimulationPlugin::validate_activation`]
+/// is limited to its own records, and reads only committed, persisted
+/// evidence, so a live run and its compact restore answer alike.
+pub struct PluginActivationContext<'a> {
+    plugin: &'a str,
+    committed_boundary_count: u64,
+    history: Option<ActivationHistory<'a>>,
+}
+
+/// The run's retained journal and its random-stream owners.
+#[derive(Clone, Copy)]
+struct ActivationHistory<'a> {
+    evidence: &'a super::state::RuntimeEvidence,
+    stream_owners: &'a BTreeMap<RandomStreamKey, (String, String)>,
+}
+
+impl std::fmt::Debug for PluginActivationContext<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PluginActivationContext")
+            .field("plugin", &self.plugin)
+            .field("committed_boundary_count", &self.committed_boundary_count)
+            .field("has_retained_journal", &self.history.is_some())
+            .finish()
+    }
+}
+
+impl<'a> PluginActivationContext<'a> {
+    pub(super) const fn new(
+        plugin: &'a str,
+        committed_boundary_count: u64,
+        evidence: &'a super::state::RuntimeEvidence,
+        stream_owners: &'a BTreeMap<RandomStreamKey, (String, String)>,
+    ) -> Self {
+        Self {
+            plugin,
+            committed_boundary_count,
+            history: Some(ActivationHistory {
+                evidence,
+                stream_owners,
+            }),
+        }
+    }
+
+    /// A context with `committed_boundary_count` and no retained journal,
+    /// for a plugin's own unit tests of its activation check: every
+    /// committed boundary answers as behind the cut.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn for_tests(plugin: &'a str, committed_boundary_count: u64) -> Self {
+        Self {
+            plugin,
+            committed_boundary_count,
+            history: None,
+        }
+    }
+
+    /// The activating plugin's name: the owner every read is limited to.
+    #[must_use]
+    pub const fn plugin(&self) -> &'a str {
+        self.plugin
+    }
+
+    /// How many boundaries the run has committed: 0 on a run created from
+    /// its initial scenario. Boundary IDs are dense from 1, so a boundary
+    /// above this count has not happened.
+    #[must_use]
+    pub const fn committed_boundary_count(&self) -> u64 {
+        self.committed_boundary_count
+    }
+
+    /// Whether `boundary` is in the run's retained journal: committed and
+    /// after the run's last seal, release, or continuation base. Pinned
+    /// boundaries are excluded. A committed boundary that is not retained
+    /// lies behind that cut.
+    #[must_use]
+    pub fn boundary_is_retained(&self, boundary: super::BoundaryId) -> bool {
+        self.retained_boundary(boundary).is_some()
+    }
+
+    /// The body of `record` at `version` if the retained boundary `boundary`
+    /// wrote that version and the activating plugin owns it; `None`
+    /// otherwise, including for another plugin's record.
+    #[must_use]
+    pub fn record_version_written_by(
+        &self,
+        record: &super::DomainRecordRef,
+        version: u64,
+        boundary: super::BoundaryId,
+    ) -> Option<&'a DomainRecord> {
+        self.retained_boundary(boundary)?
+            .record_changes
+            .iter()
+            .map(|change| change.current.as_ref())
+            .find(|current| {
+                &current.reference == record
+                    && current.version == version
+                    && current.owner == self.plugin
+            })
+    }
+
+    /// The random draws the retained boundary `boundary` made on the
+    /// activating plugin's own streams, in the boundary's draw order; empty
+    /// if the boundary is not retained.
+    #[must_use]
+    pub fn random_draws_of(&self, boundary: super::BoundaryId) -> Vec<&'a super::RandomDrawRecord> {
+        let Some(history) = self.history else {
+            return Vec::new();
+        };
+        let Some(record) = history.evidence.retained_boundary(boundary) else {
+            return Vec::new();
+        };
+        record
+            .random_draws
+            .iter()
+            .filter_map(|id| history.evidence.retained_random_draw(*id))
+            .filter(|draw| {
+                history
+                    .stream_owners
+                    .get(&draw.stream)
+                    .is_some_and(|(owner, _)| owner == self.plugin)
+            })
+            .collect()
+    }
+
+    fn retained_boundary(&self, boundary: super::BoundaryId) -> Option<&'a super::BoundaryRecord> {
+        self.history?.evidence.retained_boundary(boundary)
     }
 }
 
@@ -451,6 +616,14 @@ impl SimulationPlugin for KnowledgeReservedPlugin<'_> {
 
     fn validate_activation(&self, records: &[DomainRecord]) -> Result<(), CanwuError> {
         self.plugin.validate_activation(records)
+    }
+
+    fn validate_activation_in(
+        &self,
+        records: &[DomainRecord],
+        context: &PluginActivationContext<'_>,
+    ) -> Result<(), CanwuError> {
+        self.plugin.validate_activation_in(records, context)
     }
 }
 

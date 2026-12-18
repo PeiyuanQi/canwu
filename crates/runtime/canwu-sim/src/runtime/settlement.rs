@@ -498,6 +498,7 @@ impl Simulation {
                 .with_first_draw_id(first_draw_id)
                 .with_keyed_draw_retirement(request.at, &registered.contract.keyed_draw_retirement);
                 let proposal_evidence = proposal_evidence_refs(boundary_id, &evidence);
+                let host_diagnostics = super::profile::HostDiagnosticSink::default();
                 let view = SimulationView {
                     state: SimulationViewState::Boundary {
                         current: view_current,
@@ -536,6 +537,7 @@ impl Simulation {
                     transitions: Some(&transition_ledger),
                     current_boundary: Some(&current_boundary),
                     boundary_schedule_horizon: registered.contract.boundary_schedule_horizon,
+                    host_diagnostics: Some(&host_diagnostics),
                 };
                 let context = BoundaryContext {
                     boundary_id,
@@ -562,6 +564,19 @@ impl Simulation {
                     Some(phase),
                     &registered.plugin,
                     &registered.contract.name,
+                );
+                // On `Ok` and on `Err`, before either is looked at, so a
+                // boundary that fails keeps what its systems recorded.
+                self.boundary_profiler.keep_host_diagnostics(
+                    &host_diagnostics,
+                    &super::profile::HostDiagnosticOrigin {
+                        kind: super::BoundaryHandlerKind::BoundarySystem,
+                        phase: Some(phase),
+                        boundary_id: Some(boundary_id),
+                        at: request.at,
+                        plugin: &registered.plugin,
+                        system: &registered.contract.name,
+                    },
                 );
                 let proposal = outcome.map_err(|_| {
                     CanwuError::new(

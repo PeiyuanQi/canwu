@@ -231,6 +231,35 @@ To find where an exact replay spends its time, call `Canwu::replay_from_journal_
 - The run keeps at most `MAX_RETAINED_BOUNDARY_PROFILES` (1,024) profiles. If more boundaries settle before you take them, the oldest are dropped, and `BoundaryProfileBatch::dropped` reports how many.
 - Plugin archive maintenance runs when the host schedules it, outside settlement, and appears in no profile. The boundary only applies the commit it produced, which counts as engine time.
 
+## Plugin host diagnostics
+
+Since 0.33.0 a plugin system can tell your host something about how it settled without putting it into the simulation. That is a plugin host diagnostic: a name and a detail, in the form the plugin documents for that name.
+
+A boundary system or an event-driven system records one through its view:
+
+```rust
+view.record_host_diagnostic("my-plugin.slow_path.v1", detail_json);
+```
+
+Your host reads what a run has recorded with `plugin_host_diagnostics()` on `Canwu` or `CompactedCanwu`:
+
+```rust
+let diagnostics = canwu.plugin_host_diagnostics();
+let count = diagnostics.count("my-plugin", "my-plugin.slow_path.v1");
+for diagnostic in diagnostics.recent() {
+    println!("{} {} at {:?}: {}", diagnostic.plugin, diagnostic.name, diagnostic.at, diagnostic.detail);
+}
+```
+
+- The run takes a diagnostic when the handler returns, whether it returns `Ok` or `Err`. So a boundary that fails keeps what its systems recorded before it failed. Any other view (a command handler, a callback, a query, or a maintenance participant) drops the diagnostic, and `record_host_diagnostic` returns `false`.
+- Diagnostics are counted by plugin and name, so two plugins that use one name never share a count. `recent()` holds the latest 64 whole, oldest first, and `dropped()` says how many older ones left it.
+- Memory is bounded. A run counts at most 256 different pairs of plugin and name, and takes at most 64 diagnostics from one handler call. A name is cut at 128 bytes and a detail at 64 KiB. A diagnostic refused at the 256-pair cap or the 64-a-call cap is counted in `uncounted()` and in `total()` only: in no other count, and not in `recent()`. A count is exact while `uncounted()` is 0.
+- Like a boundary profile, a diagnostic stays outside the simulation. It is not part of authoritative state, evidence, a snapshot, a checkpoint, or a hash, and no handler can read it back.
+- Diagnostics are not saved. A new, restored, or forked run starts with none, and a restore does not bring back what the saved run had recorded. Entering compact mode keeps them. If you need a total for a whole session, read a run's counts before you drop or replace it, and add the counts of every fork.
+- What a run records depends only on its input and the build (a debug and a release build can record a different detail), so an exact replay in the same build records the same diagnostics again.
+
+`canwu-resource` uses a diagnostic to report its [settlement fallback](/en/architecture/resources-production/#many-operations-in-one-boundary).
+
 ## Where extension systems run
 
 The first-party extensions below use the same phases. The table helps you predict when their state changes relative to your own systems.

@@ -278,6 +278,34 @@ its forks share them, and a fork may move to another thread. Terminal production
 identity/digest receipts; this crate does not reconstruct missing material
 evidence or invent a migration.
 
+Since 0.33.0 `validate_production_runtime` and
+`validate_production_runtime_with_archives` take either run handle (any
+`canwu_api::CanwuRun`: `&Canwu`, `&CompactedCanwu`, or `&dyn CanwuRun`), and
+a save gets the same answer on the live run and on the compact run restored
+from its continuation checkpoint:
+
+- A decision receipt's command attempt is checked to exist through the run's
+  counters (`evidence_exists`), so an attempt behind a seal or a continuation
+  base passes and an ID never issued is refused on either handle.
+- An incident receipt evaluated after the handle's history cut (its last
+  seal, else its continuation base) is checked in full against the draw
+  journal and the boundary that wrote its source version. One at or behind
+  the cut is not re-read: after a continuation restore the continuation hash
+  covers it, and only
+  `CompactedCanwu::from_continuation_checkpoint_verified` (or its JSON form)
+  compares that hash.
+- Activation refuses, with `InvalidDomainRecord`, an incident receipt that
+  no committed boundary evaluated (so an initial scenario cannot seed one),
+  and, when the receipt's evaluation boundary is retained (a snapshot or a
+  checkpoint-and-journal restore), one whose source version that boundary did
+  not write or whose draws it did not make. Validate a full-history restore
+  before its first seal.
+
+A plugin that wraps `ProductionPlugin` must forward
+`SimulationPlugin::validate_activation_in`, or these refusals are dropped
+without an error. `validate_production_observation_witness` still takes
+`&Canwu`. The contract is `docs/proposals/production-validators-any-run.md`.
+
 Terminal executions and commissioned facility projects move through the
 package-owned archive protocol:
 `prepare_production_archive(candidate_limit, store)`,

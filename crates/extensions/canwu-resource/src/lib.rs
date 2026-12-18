@@ -30,6 +30,9 @@ mod plugin;
 mod query;
 mod root;
 mod runtime;
+mod settle;
+#[cfg(test)]
+mod settle_tests;
 mod skip;
 
 pub use archive::*;
@@ -47,6 +50,10 @@ pub use plugin::*;
 pub use query::*;
 pub use root::*;
 pub use runtime::*;
+pub use settle::{
+    RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC, ResourceSettleFallback, resource_settle_fallback_count,
+    resource_settle_fallbacks,
+};
 pub use skip::*;
 
 /// Persisted plugin identity.

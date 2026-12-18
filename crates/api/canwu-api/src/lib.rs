@@ -101,31 +101,31 @@ pub use canwu_sim::{
     PagedRestoreBudget, PagedSimulationCheckpoint, PatriciaStoreMetrics, PayloadProperty,
     PayloadRequiredEvidenceContinuationV1, PayloadSchema, PayloadValueType,
     PersistentDomainRecordStore, Person, PersonAvailability, PersonDraft, PersonTransitState,
-    PluginActionDescriptor, PluginArchiveObjectProvider, PluginArchiveReachabilityParticipant,
-    PluginArchiveRetention, PluginCommandHandler, PluginComponentRecord, PluginDescriptor,
-    PluginIngressDescriptor, PluginIngressPermit, PluginIngressRequest, PluginIngressTarget,
-    PluginKnowledgeSchema, PluginRegistrar, PluginRegistry, PolicyDecision,
-    PortablePagedSimulationCheckpoint, PreparedDecisionArchive, PreparedDecisionIngress,
-    PreparedEvidenceSeal, PreparedPagedSimulationCheckpoint, PreparedStateDelta,
-    QueuedExternalPolicy, QueuedHumanPolicy, QueuedLlmPolicy, RUN_CONFIGURATION_FORMAT_VERSION,
-    RUN_MANIFEST_FORMAT_VERSION, RandomAlgorithm, RandomDecisionResolution, RandomDrawAddress,
-    RandomDrawOutcome, RandomDrawProducer, RandomDrawRecord, RandomOperationAddressV1,
-    RandomOperationTarget, RandomSample, RandomStreamKey, RandomStreamState, ReplayJournal,
-    ReservationAllocation, ReservationDisposition, ReservationOffer, ReservationOfferRecord,
-    ReservationPoolKey, ReservationRef, ReservationRequest, ReservationRequestRecord, Route,
-    RuleChoice, RulePolicy, RunConfiguration, RunConfigurationSnapshot, RunManifest, RunPurpose,
-    SNAPSHOT_FORMAT_VERSION, STATE_PAGE_CODEC, STATE_PAGE_FORMAT_VERSION,
-    STATE_PAGE_VALUE_CHUNK_BYTES, STATE_REVISION_FORMAT_VERSION, Scenario, SeatBinding, SeatPolicy,
-    SimulationCheckpoint, SimulationPlugin, SimulationSnapshot, SimulationSystemHandler,
-    SimulationView, StateKey, StatePageBlob, StatePageProvider, StatePageRetentionHandle,
-    StatePageRetentionLedger, StatePageRetentionPhase, StatePageStore, StateVisibility,
-    SystemCadence, SystemContract, SystemDirective, Territory, TracePolicy, TransitState,
-    UtilityEvaluator, UtilityPolicy, UtilityProfile, VerifiedDecisionArchiveCommit,
-    VerifiedOwnerAuthorizedMaintenanceCommit, WeightedUtilityEvaluator, WeightedUtilityPolicy,
-    WorldSnapshot, canonical_byte_hash, canonical_hash, format8_decision_locator_scale_probe,
-    format8_patricia_scale_probe, identity_evidence_dependencies_property_v1,
-    payload_required_evidence_continuation_property_v1, prepare_state_delta, state_page_id,
-    verify_state_delta,
+    PluginActionDescriptor, PluginActivationContext, PluginArchiveObjectProvider,
+    PluginArchiveReachabilityParticipant, PluginArchiveRetention, PluginCommandHandler,
+    PluginComponentRecord, PluginDescriptor, PluginIngressDescriptor, PluginIngressPermit,
+    PluginIngressRequest, PluginIngressTarget, PluginKnowledgeSchema, PluginRegistrar,
+    PluginRegistry, PolicyDecision, PortablePagedSimulationCheckpoint, PreparedDecisionArchive,
+    PreparedDecisionIngress, PreparedEvidenceSeal, PreparedPagedSimulationCheckpoint,
+    PreparedStateDelta, QueuedExternalPolicy, QueuedHumanPolicy, QueuedLlmPolicy,
+    RUN_CONFIGURATION_FORMAT_VERSION, RUN_MANIFEST_FORMAT_VERSION, RandomAlgorithm,
+    RandomDecisionResolution, RandomDrawAddress, RandomDrawOutcome, RandomDrawProducer,
+    RandomDrawRecord, RandomOperationAddressV1, RandomOperationTarget, RandomSample,
+    RandomStreamKey, RandomStreamState, ReplayJournal, ReservationAllocation,
+    ReservationDisposition, ReservationOffer, ReservationOfferRecord, ReservationPoolKey,
+    ReservationRef, ReservationRequest, ReservationRequestRecord, Route, RuleChoice, RulePolicy,
+    RunConfiguration, RunConfigurationSnapshot, RunManifest, RunPurpose, SNAPSHOT_FORMAT_VERSION,
+    STATE_PAGE_CODEC, STATE_PAGE_FORMAT_VERSION, STATE_PAGE_VALUE_CHUNK_BYTES,
+    STATE_REVISION_FORMAT_VERSION, Scenario, SeatBinding, SeatPolicy, SimulationCheckpoint,
+    SimulationPlugin, SimulationSnapshot, SimulationSystemHandler, SimulationView, StateKey,
+    StatePageBlob, StatePageProvider, StatePageRetentionHandle, StatePageRetentionLedger,
+    StatePageRetentionPhase, StatePageStore, StateVisibility, SystemCadence, SystemContract,
+    SystemDirective, Territory, TracePolicy, TransitState, UtilityEvaluator, UtilityPolicy,
+    UtilityProfile, VerifiedDecisionArchiveCommit, VerifiedOwnerAuthorizedMaintenanceCommit,
+    WeightedUtilityEvaluator, WeightedUtilityPolicy, WorldSnapshot, canonical_byte_hash,
+    canonical_hash, format8_decision_locator_scale_probe, format8_patricia_scale_probe,
+    identity_evidence_dependencies_property_v1, payload_required_evidence_continuation_property_v1,
+    prepare_state_delta, state_page_id, verify_state_delta,
 };
 pub use canwu_sim::{
     BoundaryIngressProvenance, CONTINUATION_CHECKPOINT_FORMAT_VERSION, ContinuationBase,
@@ -159,10 +159,14 @@ pub use canwu_sim::{
     BoundaryWindow, MAX_BOUNDARY_SCHEDULE_HORIZON,
 };
 // The opt-in wall-time profile of settled boundaries (gap G-47), with the
-// simulation core's own time split by engine phase.
+// simulation core's own time split by engine phase, and the per-run plugin
+// host diagnostics beside it (gap G-142).
 pub use canwu_sim::{
     BoundaryEnginePhase, BoundaryEngineTiming, BoundaryHandlerKind, BoundaryHandlerTiming,
-    BoundaryProfile, BoundaryProfileBatch, MAX_RETAINED_BOUNDARY_PROFILES,
+    BoundaryProfile, BoundaryProfileBatch, MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES,
+    MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS, MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES,
+    MAX_RETAINED_BOUNDARY_PROFILES, MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS, PluginHostDiagnostic,
+    PluginHostDiagnostics,
 };
 // An operation-keyed draw with the ID of its draw evidence (gap G-51).
 pub use canwu_sim::RandomOperationDraw;
@@ -673,6 +677,42 @@ pub trait CanwuRun {
         &self,
         kind: &DomainRecordKind,
     ) -> Box<dyn Iterator<Item = &DomainRecord> + '_>;
+    /// The body of one exact domain-record version, as
+    /// [`CompactedCanwu::domain_record_version`] resolves it: `None` covers
+    /// both a version that does not exist and one whose body a seal or a
+    /// continuation restore removed, so a check built on it depends on what
+    /// the run holds. The current version always resolves.
+    fn domain_record_version(&self, reference: &DomainRecordVersionRef) -> Option<DomainRecord>;
+    /// The complete knowledge snapshot, a trusted-host read of every
+    /// holder's records; see [`Canwu::knowledge`].
+    fn knowledge(&self) -> &KnowledgeSnapshot;
+    /// The settled boundaries the run holds: every one on a run that has
+    /// never sealed, been restored from a continuation checkpoint, or
+    /// released its evidence; otherwise the retained tail after the last
+    /// seal, continuation restore, or release; see
+    /// [`CompactedCanwu::boundaries`].
+    fn boundaries(&self) -> &[BoundaryRecord];
+    /// The command attempts the run holds, every one or the retained tail
+    /// as for [`CanwuRun::boundaries`]; see
+    /// [`CompactedCanwu::command_attempts`].
+    fn command_attempts(&self) -> &[CommandAttemptRecord];
+    /// The random draws the run holds, every one or the retained tail as for
+    /// [`CanwuRun::boundaries`]; see [`CompactedCanwu::random_draws`].
+    fn random_draws(&self) -> &[RandomDrawRecord];
+    /// One persisted decision ticket; see [`Canwu::decision_ticket`].
+    fn decision_ticket(&self, id: DecisionTicketId) -> Option<&DecisionTicket>;
+    /// One persisted decision trace; see [`Canwu::decision_trace`].
+    fn decision_trace(&self, id: DecisionTraceId) -> Option<&DecisionTrace>;
+    /// Where the run's history begins after a continuation restore or a
+    /// release, `None` for a run that holds its history; see
+    /// [`CompactedCanwu::continuation_base`]. A run that sealed since then
+    /// says where in [`CanwuRun::sealed_evidence_cursor`].
+    fn continuation_base(&self) -> Option<&ContinuationBase>;
+    /// Whether an evidence identity exists at this cut. An event, command,
+    /// command attempt, ingress record, boundary, or draw at or below a seal
+    /// or a continuation base is answered from the run's counters, as an
+    /// unsealed run answers; see [`CompactedCanwu::evidence_exists`].
+    fn evidence_exists(&self, reference: &EvidenceRef) -> bool;
 }
 
 macro_rules! impl_canwu_run {
@@ -788,6 +828,36 @@ macro_rules! impl_canwu_run {
                 kind: &DomainRecordKind,
             ) -> Box<dyn Iterator<Item = &DomainRecord> + '_> {
                 Box::new(Self::domain_records_of_kind(self, kind))
+            }
+            fn domain_record_version(
+                &self,
+                reference: &DomainRecordVersionRef,
+            ) -> Option<DomainRecord> {
+                Self::domain_record_version(self, reference)
+            }
+            fn knowledge(&self) -> &KnowledgeSnapshot {
+                Self::knowledge(self)
+            }
+            fn boundaries(&self) -> &[BoundaryRecord] {
+                Self::boundaries(self)
+            }
+            fn command_attempts(&self) -> &[CommandAttemptRecord] {
+                Self::command_attempts(self)
+            }
+            fn random_draws(&self) -> &[RandomDrawRecord] {
+                Self::random_draws(self)
+            }
+            fn decision_ticket(&self, id: DecisionTicketId) -> Option<&DecisionTicket> {
+                Self::decision_ticket(self, id)
+            }
+            fn decision_trace(&self, id: DecisionTraceId) -> Option<&DecisionTrace> {
+                Self::decision_trace(self, id)
+            }
+            fn continuation_base(&self) -> Option<&ContinuationBase> {
+                Self::continuation_base(self)
+            }
+            fn evidence_exists(&self, reference: &EvidenceRef) -> bool {
+                Self::evidence_exists(self, reference)
             }
         }
     };
@@ -1506,6 +1576,16 @@ impl Canwu {
         self.simulation.sealed_evidence_cursor()
     }
 
+    /// Where this run's history begins after a continuation restore or a
+    /// release: `None` on this handle, which holds its whole history; a run
+    /// restores from a continuation checkpoint or releases its evidence
+    /// through [`CompactedCanwu`]. Both handles read the same engine state, so
+    /// they answer alike. See [`CompactedCanwu::continuation_base`].
+    #[must_use]
+    pub const fn continuation_base(&self) -> Option<&ContinuationBase> {
+        self.simulation.continuation_base()
+    }
+
     pub fn checkpoint(&self) -> Result<SimulationCheckpoint, CanwuError> {
         self.simulation.checkpoint()
     }
@@ -1956,6 +2036,23 @@ impl Canwu {
     /// since the last call.
     pub fn take_boundary_profiles(&mut self) -> BoundaryProfileBatch {
         self.simulation.take_boundary_profiles()
+    }
+
+    /// The plugin host diagnostics this run has recorded: what plugin
+    /// systems left for the host through
+    /// [`SimulationView::record_host_diagnostic`], with a count by plugin and
+    /// name and the latest [`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`], within
+    /// the caps [`PluginHostDiagnostics`] lists.
+    ///
+    /// They are per run and are never saved: a new, restored, or forked
+    /// runtime starts with none, and a restore does not bring back what the
+    /// saved run had recorded. [`Canwu::into_compacted`] keeps them. They are
+    /// not state, evidence, or part of a hash, and no plugin can read them.
+    /// A boundary that fails keeps what its systems recorded before it
+    /// failed.
+    #[must_use]
+    pub const fn plugin_host_diagnostics(&self) -> &PluginHostDiagnostics {
+        self.simulation.plugin_host_diagnostics()
     }
 
     pub fn wait(&mut self, duration: SimDuration) -> Result<Vec<SimEvent>, CanwuError> {
@@ -3637,6 +3734,23 @@ impl CompactedCanwu {
     /// since the last call.
     pub fn take_boundary_profiles(&mut self) -> BoundaryProfileBatch {
         self.simulation.take_boundary_profiles()
+    }
+
+    /// The plugin host diagnostics this run has recorded: what plugin
+    /// systems left for the host through
+    /// [`SimulationView::record_host_diagnostic`], with a count by plugin and
+    /// name and the latest [`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`], within
+    /// the caps [`PluginHostDiagnostics`] lists.
+    ///
+    /// They are per run and are never saved: a new, restored, or forked
+    /// runtime starts with none, and a restore does not bring back what the
+    /// saved run had recorded. [`Canwu::into_compacted`] keeps them. They are
+    /// not state, evidence, or part of a hash, and no plugin can read them.
+    /// A boundary that fails keeps what its systems recorded before it
+    /// failed.
+    #[must_use]
+    pub const fn plugin_host_diagnostics(&self) -> &PluginHostDiagnostics {
+        self.simulation.plugin_host_diagnostics()
     }
 }
 

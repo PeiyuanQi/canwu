@@ -135,6 +135,55 @@ fn ledger_builds<T>(operation: impl FnOnce() -> T) -> (T, usize) {
     (value, after - before)
 }
 
+/// r2 S3 (round 3): the activation context returns a retained boundary's
+/// draws on the activating plugin's own streams, and none to another plugin.
+#[test]
+fn the_activation_context_reads_only_the_plugins_own_draws() {
+    let plugin = KeyedIndexPlugin;
+    let (scenario, _) = demo_scenario();
+    let mut simulation =
+        Simulation::new(150, scenario).expect("the keyed index fixture should initialize");
+    simulation
+        .register_plugin(&plugin)
+        .expect("the keyed index plugin should register");
+    // One sequential draw and two keyed draws, all on the plugin's stream.
+    enqueue_operations(&mut simulation, SimTime::EPOCH, &["alpha", "beta"]);
+    simulation
+        .settle_boundary(BoundaryRequest::at(SimTime::EPOCH))
+        .expect("the first boundary should settle");
+    let boundary = simulation
+        .state
+        .evidence
+        .boundaries
+        .iter()
+        .find(|boundary| !boundary.random_draws.is_empty())
+        .expect("a boundary that drew")
+        .id;
+    let count = simulation
+        .evidence_cursor()
+        .expect("evidence cursor")
+        .boundary_count;
+    let own = PluginActivationContext::new(
+        INDEX_PLUGIN,
+        count,
+        &simulation.state.evidence,
+        &simulation.plugins.random_stream_owners,
+    );
+    let drawn = own.random_draws_of(boundary);
+    assert_eq!(drawn.len(), 3, "the owner reads its three draws");
+    assert!(drawn.iter().all(|draw| draw.stream == index_stream()));
+    let other = PluginActivationContext::new(
+        "another-plugin",
+        count,
+        &simulation.state.evidence,
+        &simulation.plugins.random_stream_owners,
+    );
+    assert!(
+        other.random_draws_of(boundary).is_empty(),
+        "another plugin's draws are not returned"
+    );
+}
+
 #[test]
 fn keyed_draw_index_stays_exact_through_commit_rollback_seal_restore_replay_and_fork() {
     let plugin = KeyedIndexPlugin;

@@ -31,7 +31,8 @@
 
 use super::{BoundaryId, BoundaryPhase, BoundaryReceipt, SimTime, Simulation};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// How many settled boundaries the runtime keeps profiles for until the host
@@ -222,8 +223,8 @@ pub struct BoundaryProfileBatch {
     pub dropped: u64,
 }
 
-/// The host's profiling switch, the boundary being timed, and the profiles
-/// the host has not taken yet.
+/// The host's profiling switch, the boundary being timed, the profiles the
+/// host has not taken yet, and the run's plugin host diagnostics.
 #[derive(Default)]
 pub(super) struct BoundaryProfiler {
     enabled: bool,
@@ -232,6 +233,8 @@ pub(super) struct BoundaryProfiler {
     recorder: Option<BoundaryProfileRecorder>,
     profiles: VecDeque<BoundaryProfile>,
     dropped: u64,
+    /// Kept whether profiling is on or off.
+    host_diagnostics: PluginHostDiagnostics,
 }
 
 impl BoundaryProfiler {
@@ -391,6 +394,248 @@ pub(super) fn record_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Plugin host diagnostics
+// ---------------------------------------------------------------------------
+
+/// How many plugin host diagnostics a run keeps for its host to read, and
+/// how many one handler call may record. When more are kept, the oldest are
+/// dropped from [`PluginHostDiagnostics::recent`] and counted in
+/// [`PluginHostDiagnostics::dropped`]; the counts by plugin and name keep
+/// every one. A call's records beyond it are refused (see
+/// [`PluginHostDiagnostics::uncounted`]).
+pub const MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS: usize = 64;
+
+/// How many distinct (plugin, name) keys a run counts. A diagnostic under a
+/// further key is refused (see [`PluginHostDiagnostics::uncounted`]).
+pub const MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS: usize = 256;
+
+/// The longest diagnostic name, in bytes, a run keeps. A longer name is cut
+/// at the last character boundary within it.
+pub const MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES: usize = 128;
+
+/// The longest diagnostic detail, in bytes, a run keeps (64 KiB). A longer
+/// detail is cut at the last character boundary within it, so a structured
+/// detail that long no longer parses.
+pub const MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES: usize = 64 * 1024;
+
+/// One diagnostic a plugin system left for the run's host through
+/// [`super::SimulationView::record_host_diagnostic`]: something the host
+/// should know about how the plugin settled, which is not simulation state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PluginHostDiagnostic {
+    /// What kind of handler recorded it: a boundary system or an
+    /// event-driven system.
+    pub kind: BoundaryHandlerKind,
+    /// The settlement phase of a boundary system; `None` for an event-driven
+    /// system.
+    pub phase: Option<BoundaryPhase>,
+    /// The boundary a boundary system ran in; `None` for an event-driven
+    /// system.
+    pub boundary_id: Option<BoundaryId>,
+    /// The boundary's time for a boundary system, the runtime's time for an
+    /// event-driven system.
+    pub at: SimTime,
+    /// The plugin that recorded it.
+    pub plugin: String,
+    /// The plugin's system that recorded it.
+    pub system: String,
+    /// The diagnostic's name, which the plugin documents with its detail. At
+    /// most [`MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES`].
+    pub name: String,
+    /// The plugin's detail, in the form the plugin documents for `name`. At
+    /// most [`MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES`].
+    pub detail: String,
+}
+
+/// The plugin host diagnostics of one run, for its host.
+///
+/// They are per run: they live beside the runtime state, like the boundary
+/// profiles, and never in it. They are not part of authoritative state, the
+/// commitment, evidence, a snapshot, a checkpoint, or a replay journal; no
+/// handler can read them; and settlement makes no decision from them. A new,
+/// restored, or forked runtime starts with none, so they are not saved and a
+/// restore does not bring back what the saved run had recorded. An exact
+/// replay settles its boundaries again and records what they record. What a
+/// run records is a function of its input, and two runs in one process never
+/// see each other's diagnostics.
+///
+/// A boundary that fails keeps the diagnostics its systems recorded before
+/// it failed: the runtime takes them from each handler call whether the
+/// call returns `Ok` or `Err`.
+///
+/// They are counted by plugin and name, so two plugins that use one name
+/// never share a count. Their memory is bounded: at most
+/// [`MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS`] counts, [`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`]
+/// diagnostics kept whole, and names and details cut to
+/// [`MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES`] and
+/// [`MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PluginHostDiagnostics {
+    /// Counts by plugin, then by name.
+    counts: BTreeMap<String, BTreeMap<String, u64>>,
+    /// How many (plugin, name) keys `counts` holds.
+    keys: usize,
+    recent: VecDeque<PluginHostDiagnostic>,
+    dropped: u64,
+    uncounted: u64,
+}
+
+impl PluginHostDiagnostics {
+    /// How many diagnostics the run has recorded, [`Self::uncounted`] ones
+    /// included.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.counts
+            .values()
+            .flat_map(BTreeMap::values)
+            .fold(self.uncounted, |total, count| total.saturating_add(*count))
+    }
+
+    /// How many diagnostics named `name` the plugin `plugin` has recorded in
+    /// the run. Exact while [`Self::uncounted`] is zero.
+    #[must_use]
+    pub fn count(&self, plugin: &str, name: &str) -> u64 {
+        self.counts
+            .get(plugin)
+            .and_then(|names| names.get(name))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether the run has recorded none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys == 0 && self.uncounted == 0
+    }
+
+    /// The latest [`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`] diagnostics the
+    /// run counted, oldest first.
+    pub fn recent(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &PluginHostDiagnostic> + ExactSizeIterator {
+        self.recent.iter()
+    }
+
+    /// How many older diagnostics were dropped from [`Self::recent`] at the
+    /// cap.
+    #[must_use]
+    pub const fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// How many diagnostics the run refused at a cap: one under a key beyond
+    /// the first [`MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS`], or a handler call's
+    /// record beyond [`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`]. They are in
+    /// [`Self::total`] but in no count and not in [`Self::recent`], so a
+    /// host that requires a count to be zero should also require this to be.
+    #[must_use]
+    pub const fn uncounted(&self) -> u64 {
+        self.uncounted
+    }
+
+    fn keep(&mut self, diagnostic: PluginHostDiagnostic) {
+        let counted = self
+            .counts
+            .get_mut(&diagnostic.plugin)
+            .and_then(|names| names.get_mut(&diagnostic.name));
+        if let Some(count) = counted {
+            *count = count.saturating_add(1);
+        } else if self.keys < MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS {
+            self.keys = self.keys.saturating_add(1);
+            self.counts
+                .entry(diagnostic.plugin.clone())
+                .or_default()
+                .insert(diagnostic.name.clone(), 1);
+        } else {
+            self.uncounted = self.uncounted.saturating_add(1);
+            return;
+        }
+        if self.recent.len() == MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS {
+            self.recent.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.recent.push_back(diagnostic);
+    }
+}
+
+/// The diagnostics one handler call recorded, until the runtime takes them
+/// into the run.
+#[derive(Default)]
+pub(super) struct HostDiagnosticSink {
+    /// (name, detail) pairs, each cut to its cap, at most
+    /// [`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`].
+    recorded: RefCell<Vec<(String, String)>>,
+    /// Records refused beyond that.
+    refused: Cell<u64>,
+}
+
+impl HostDiagnosticSink {
+    /// Records one diagnostic for the call, unless the call has recorded
+    /// [`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`] already. Returns whether it
+    /// was recorded.
+    pub(super) fn record(&self, name: String, detail: String) -> bool {
+        let mut recorded = self.recorded.borrow_mut();
+        if recorded.len() >= MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS {
+            self.refused.set(self.refused.get().saturating_add(1));
+            return false;
+        }
+        recorded.push((
+            cut(name, MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES),
+            cut(detail, MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES),
+        ));
+        true
+    }
+}
+
+/// `text`, cut to at most `max` bytes at a character boundary.
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let end = (0..=max)
+            .rev()
+            .find(|end| text.is_char_boundary(*end))
+            .unwrap_or(0);
+        text.truncate(end);
+    }
+    text
+}
+
+/// Where the diagnostics of one handler call came from.
+pub(super) struct HostDiagnosticOrigin<'a> {
+    pub(super) kind: BoundaryHandlerKind,
+    pub(super) phase: Option<BoundaryPhase>,
+    pub(super) boundary_id: Option<BoundaryId>,
+    pub(super) at: SimTime,
+    pub(super) plugin: &'a str,
+    pub(super) system: &'a str,
+}
+
+impl BoundaryProfiler {
+    /// Empties `sink` into the run's host diagnostics, attributed to
+    /// `origin`. Called after every handler call that has a sink, on `Ok`
+    /// and on `Err`.
+    pub(super) fn keep_host_diagnostics(
+        &mut self,
+        sink: &HostDiagnosticSink,
+        origin: &HostDiagnosticOrigin<'_>,
+    ) {
+        for (name, detail) in sink.recorded.take() {
+            self.host_diagnostics.keep(PluginHostDiagnostic {
+                kind: origin.kind,
+                phase: origin.phase,
+                boundary_id: origin.boundary_id,
+                at: origin.at,
+                plugin: origin.plugin.to_owned(),
+                system: origin.system.to_owned(),
+                name,
+                detail,
+            });
+        }
+        let refused = sink.refused.replace(0);
+        self.host_diagnostics.uncounted = self.host_diagnostics.uncounted.saturating_add(refused);
+    }
+}
+
 fn micros(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
 }
@@ -433,6 +678,14 @@ impl Simulation {
             profiles: self.boundary_profiler.profiles.drain(..).collect(),
             dropped: std::mem::take(&mut self.boundary_profiler.dropped),
         }
+    }
+
+    /// The plugin host diagnostics this run has recorded (see
+    /// [`PluginHostDiagnostics`]): never saved, and empty in a new, restored,
+    /// or forked runtime.
+    #[must_use]
+    pub const fn plugin_host_diagnostics(&self) -> &PluginHostDiagnostics {
+        &self.boundary_profiler.host_diagnostics
     }
 
     /// Puts back the runtime a failed maintenance step captured with

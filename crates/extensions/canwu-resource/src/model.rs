@@ -1587,6 +1587,10 @@ pub struct ResourceState {
     /// them. Never persisted; see [`Self::partition`].
     #[serde(skip)]
     pub(crate) partition_probes: crate::root::PartitionProbes,
+    /// What the plugin keeps for the boundary it settles on this state
+    /// (G-142). Never persisted; see [`crate::settle`].
+    #[serde(skip)]
+    pub(crate) settling: crate::settle::BoundarySettling,
     /// The archive horizon's state (G-140): absent until the first archive
     /// commit applied under [`ResourceLimitsV1::archive_horizon`], and always
     /// absent without that limit. Omitted from the canonical encoding while

@@ -1025,6 +1025,36 @@ impl CanwuRun for Altered<'_> {
                 .map(|record| self.read(record)),
         )
     }
+    fn domain_record_version(&self, reference: &DomainRecordVersionRef) -> Option<DomainRecord> {
+        self.run.domain_record_version(reference)
+    }
+    fn knowledge(&self) -> &canwu_api::KnowledgeSnapshot {
+        self.run.knowledge()
+    }
+    fn boundaries(&self) -> &[canwu_api::BoundaryRecord] {
+        self.run.boundaries()
+    }
+    fn command_attempts(&self) -> &[canwu_api::CommandAttemptRecord] {
+        self.run.command_attempts()
+    }
+    fn random_draws(&self) -> &[canwu_api::RandomDrawRecord] {
+        self.run.random_draws()
+    }
+    fn decision_ticket(
+        &self,
+        id: canwu_api::DecisionTicketId,
+    ) -> Option<&canwu_api::DecisionTicket> {
+        self.run.decision_ticket(id)
+    }
+    fn decision_trace(&self, id: canwu_api::DecisionTraceId) -> Option<&canwu_api::DecisionTrace> {
+        self.run.decision_trace(id)
+    }
+    fn continuation_base(&self) -> Option<&canwu_api::ContinuationBase> {
+        self.run.continuation_base()
+    }
+    fn evidence_exists(&self, reference: &canwu_api::EvidenceRef) -> bool {
+        self.run.evidence_exists(reference)
+    }
 }
 
 #[test]

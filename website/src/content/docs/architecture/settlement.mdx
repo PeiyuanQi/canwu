@@ -231,6 +231,35 @@ for profile in &batch.profiles {
 - 模拟运行最多保留 `MAX_RETAINED_BOUNDARY_PROFILES`（1,024）份尚未取走的明细。如果在你取走之前又结算了更多边界，最旧的会被丢弃，`BoundaryProfileBatch::dropped` 给出丢弃的数量。
 - 插件归档维护由上层应用另行安排，在结算之外运行，不出现在任何明细里。边界只负责应用维护产生的提交，这部分时间算作引擎耗时。
 
+## 插件诊断
+
+自 0.33.0 起，插件系统可以把自己结算时的情况告诉上层应用，而不必把它写进模拟。这就是插件诊断（plugin host diagnostic）：一个名称加一段详情，详情的格式由插件针对这个名称自行说明。
+
+边界系统或事件驱动系统通过自己的视图记录诊断：
+
+```rust
+view.record_host_diagnostic("my-plugin.slow_path.v1", detail_json);
+```
+
+上层应用在 `Canwu` 或 `CompactedCanwu` 上调用 `plugin_host_diagnostics()`，读取这次模拟运行记录下来的诊断：
+
+```rust
+let diagnostics = canwu.plugin_host_diagnostics();
+let count = diagnostics.count("my-plugin", "my-plugin.slow_path.v1");
+for diagnostic in diagnostics.recent() {
+    println!("{} {} at {:?}: {}", diagnostic.plugin, diagnostic.name, diagnostic.at, diagnostic.detail);
+}
+```
+
+- 处理器返回时，模拟运行就收下它记录的诊断，返回 `Ok` 还是 `Err` 都一样。所以失败的边界仍然保留各系统在失败之前记录的诊断。其他视图（命令处理器、回调、查询或维护参与方的视图）会丢弃诊断，`record_host_diagnostic` 返回 `false`。
+- 诊断按插件和名称计数，两个插件用了同一个名称也不会共用计数。`recent()` 保留最近的 64 条完整诊断，从旧到新排列；`dropped()` 给出被挤掉的旧诊断数量。
+- 占用的内存有上限。一次模拟运行最多为 256 组不同的插件和名称计数，一次处理器调用最多收下 64 条诊断。名称超过 128 字节、详情超过 64 KiB 的部分会被截掉。因为 256 组或每次调用 64 条这两项数量上限而被拒收的诊断，只计入 `uncounted()` 和 `total()`，不计入其他任何计数，也不出现在 `recent()` 里。只要 `uncounted()` 为 0，各项计数就是准确的。
+- 和边界耗时明细一样，诊断不进入模拟。它不属于权威状态、证据、快照、检查点或任何哈希，处理器也读不回它。
+- 诊断不随存档保存。新建、恢复得到的模拟运行和派生分支都没有任何诊断，恢复存档不会带回存档之前记录的诊断。进入紧凑模式不会丢掉它们。如果需要整个会话的总数，请在丢弃或替换一个模拟运行之前读出它的计数，并把每个派生分支的计数加进去。
+- 一次模拟运行记录什么只取决于它的输入和构建方式（调试构建和发布构建记下的详情可能不同），所以用同一种构建做精确重放会再次记录同样的诊断。
+
+`canwu-resource` 用插件诊断报告它的[结算回退](/architecture/resources-production/#同一边界内的大量操作)。
+
 ## 扩展系统的运行位置
 
 下列第一方扩展也使用同样的阶段。对照这张表，可以判断它们的状态相对于你自己的系统何时变化。

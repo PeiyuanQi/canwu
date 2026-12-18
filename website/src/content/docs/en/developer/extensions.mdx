@@ -10,7 +10,7 @@ Use this page when your game or model needs rules Canwu does not ship: a new pla
 
 Terms used below:
 
-- **Semantic hash**: a 64-character lowercase hex string you choose for each plugin release. Change it whenever handler behavior changes; Canwu uses it to refuse loading or replaying a save with different rules.
+- **Semantic hash**: a 64-character lowercase hex string you choose for each plugin release. Change it whenever handler behavior changes; Canwu uses it to refuse loading or replaying a save with different rules. A change to what a load, activation or restore accepts, which writes no state and changes no settled result, does not move it; record such a change in your release notes and your plugin's validation docs.
 - **Boundary system**: a function that runs inside a boundary, in a fixed phase, with declared reads and writes.
 - **Domain record**: typed, persisted state owned by one plugin, described by a **domain schema** (`DomainRecordType`).
 
@@ -192,6 +192,7 @@ Before adopting an extension, check its version, dependencies, and persistence c
 - Pass the same plugin set, with the same semantic hashes, when you restore a save or replay a journal.
 - Change state only through commands and ingress; plugins keep no live runtime reference.
 - Treat a semantic-hash change as a behavior change: release a new plugin version, and expect saves written with the old hash to stop loading.
+- Since 0.33.0 the engine checks a plugin's records at every activation through `SimulationPlugin::validate_activation_in(records, context)`. Its default calls `validate_activation`, so a plugin that needs only its own records changes nothing. A plugin whose records cite the boundary that wrote them can check that citation with the `PluginActivationContext`: the run's committed boundary count, and reads of the retained journal limited to the plugin's own records and random streams. If your plugin wraps another plugin, forward `validate_activation_in` to it, or the inner plugin's checks against that context are dropped without an error.
 - Depend on `canwu-api` and the extension crates you use. Do not depend on `canwu-sim`.
 
 Before you start, read the public boundaries in the [architecture overview](/en/architecture/), then copy the public example closest to your case.

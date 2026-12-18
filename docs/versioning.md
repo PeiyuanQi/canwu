@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.32.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.33.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,405 @@ The workspace version is `0.32.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.33.0 is a pre-1.0 minor release with three packages, each described
+below under its own lead. One answers the downstream gap row G-141: the
+production restore validators take any run handle. Two come from the
+measurements 0.32.0 left owed: per-boundary scope caches for the resource
+archive's lookups (W1, with step 3 of G-142), and a faster resource lifecycle
+settle (downstream gap G-142): in one boundary, the time for refused passes is
+linear in their number, and accepted passes are faster but not yet linear. No
+format number moves and no plugin moves its semantic hash. As with any version
+change, the engine version in every checkpoint hash changes, first-party
+plugins that take their plugin version from the crate version report a new
+one, and the exact engine-version check rejects 0.32.0 saves. The release is
+source-incompatible in one place: `CanwuRun` gains nine required methods, so a
+type outside the workspace that implements the trait adds them (see "The
+source-incompatible changes" below). So pin `=0.33.0` and write fresh saves;
+nothing written by 0.32.0 loads.
+
+Each package has a proposal under `docs/proposals`. The proposal, this entry,
+and the rustdoc of the new items are the contract:
+
+- The production restore validators on any run handle (`canwu-production`,
+  `canwu-api`, `canwu-sim`: downstream gap G-141;
+  `production-validators-any-run.md`, and the G-141 paragraph of
+  `continuation-checkpoint.md`).
+- Per-boundary scope caches in the resource archive (`canwu-resource`,
+  `canwu-sim`: W1 and step 3 of G-142; §6 of `resource-archive-horizon.md`).
+- A linear resource lifecycle settle (`canwu-resource`, `canwu-sim`,
+  `canwu-api`: downstream gap G-142; `resource-lifecycle-settle-linear.md`).
+
+Formats and hashes. Nothing in this table changes; each row says why:
+
+| Item | 0.32.0 | 0.33.0 | What changed |
+| --- | --- | --- | --- |
+| Snapshot, commitment, checkpoint/evidence-journal, paged-checkpoint, and continuation checkpoint formats | 9, 9, 6, 7, 5 | 9, 9, 6, 7, 5 | unchanged; the engine version in every checkpoint hash changes, as with any version change |
+| Plugin descriptor (every plugin) | — | — | unchanged: `SimulationPlugin::validate_activation_in` is a provided method, and no plugin registers a new system, schema, stream, or event |
+| `canwu-production` plugin | version `0.32.0` (the crate version); `PRODUCTION_SEMANTIC_HASH` `3aee66c4…570d` | version `0.33.0`; `PRODUCTION_SEMANTIC_HASH` `3aee66c497f9ab6486a98965c9a2ef4ab0d805c8a30a3c12fd747672f96d570d` | no format number moves and the hash line is unchanged: the validators run outside every boundary, and the activation refusals (below) are load-time checks, so no boundary settles differently |
+| `canwu-resource` plugin | version `0.32.0` (the crate version); `RESOURCE_STATE_FORMAT_VERSION` 10; `RESOURCE_SEMANTIC_HASH` `0bc05b80…f725` | version `0.33.0`; `RESOURCE_STATE_FORMAT_VERSION` 10; `RESOURCE_SEMANTIC_HASH` `0bc05b802c143b0c9e200a50039259cdc7b02f9a6ff3759a4404b56d9836f725` | no format number moves and the hash line is unchanged: the scope caches and the linear settle give the same answers, recorded results, digests, and record bytes for the same inputs; the settle's check mode and requester index are never persisted and compare equal to any other value |
+| `canwu-economy-reference` and `canwu-force-supply-reference` plugins | version `0.32.0` (the crate version); `ECONOMY_SEMANTIC_HASH` `c1b679b5…e508`; `FORCE_SUPPLY_SEMANTIC_HASH` `f0173595…8b31` | version `0.33.0`; both hashes unchanged | no code of either crate changes |
+| Resource archive blob format, and the lookup page and filter page encodings | blob format 1 | blob format 1 | unchanged; a scope holds decoded pages in memory only |
+| `ErrorCode` | — | — | no new variant: production's three activation refusals are `InvalidDomainRecord` with their own messages |
+
+Plugin semantic hashes. No hash line changes in 0.33.0, so the four 0.32.0
+values stand and a host moves no semantic-hash pin. A semantic hash moves when
+handler behaviour changes. In this release no handler settles a boundary
+differently: the production validators and its activation check accept or
+refuse a load and write nothing, and the resource changes are a cache and a
+faster route to the same proposal, which the differential tests compare byte
+for byte with the 0.32.0 route. The rule, written down in this release (the
+`SimulationPlugin::semantic_hash` rustdoc and both extension pages): a change
+to what a load, activation or restore accepts, which writes no state and
+changes no settled result, does not move a semantic hash; it is recorded in the
+release notes and the plugin's validation docs. Production's three activation
+refusals are such a change; they are listed with their messages below.
+
+Plugin versions. A plugin whose version is its crate version reports `0.33.0`:
+`canwu-correspondence`, `canwu-culture` (both plugins),
+`canwu-history-research`, `canwu-information`, `canwu-law`, `canwu-movement`,
+`canwu-production`, `canwu-resource`, `canwu-society`, `canwu-technology`,
+`canwu-economy-reference` (the plugin and its evidence plugin), and
+`canwu-force-supply-reference`. The fixed versions do not move: `canwu-fiscal`
+`0.8.0-experimental`, `canwu-military` `0.31.0`, the Ming fiscal adapter `2`,
+and the reference world `1`. So every checkpoint hash of a run that registers
+a crate-versioned plugin changes, as at every release.
+
+**The production restore validators on any run handle (`canwu-production`,
+`canwu-api`, `canwu-sim`: downstream gap G-141).** A host that restores a save
+into a `CompactedCanwu` can now run the production check on it, with the
+answer the live run gives.
+
+- **Either handle.** `validate_production_runtime` and
+  `validate_production_runtime_with_archives` are generic over
+  `H: canwu_api::CanwuRun + ?Sized`, so they take `&Canwu`, `&CompactedCanwu`,
+  or `&dyn CanwuRun`. From the same stores, a save gets the same answer on the
+  live run and on the compact run restored from its continuation checkpoint:
+  the root's own state, both archives, and the cited bodies the root declares
+  payload-required are checked alike. There is no `&Canwu` twin. A caller that
+  passes `&Canwu` compiles unchanged.
+- **Nine reads on `CanwuRun`.** The trait gains nine required methods, each
+  the method of the same name on both handles: `domain_record_version`,
+  `knowledge`, `boundaries`, `command_attempts`, `random_draws`,
+  `decision_ticket`, `decision_trace`, `continuation_base`, and
+  `evidence_exists`. `boundaries`, `command_attempts`, and `random_draws`
+  return every record on a run that has never sealed, been restored from a
+  continuation checkpoint, or released its evidence, and the retained tail
+  otherwise. `Canwu` gains an inherent `continuation_base`, always `None`;
+  both handles read `Simulation::continuation_base`, which is new and public.
+  Every one of the nine is a trusted-host read; none reaches an actor.
+- **The history cut.** A handle's history cut is the end of its last seal,
+  else its continuation base. A `Canwu` has none, so it checks every receipt
+  in full, as before.
+- **Decision receipts.** A receipt's command attempt is checked with
+  `evidence_exists(&EvidenceRef::CommandAttempt(id))`, which answers from the
+  run's counters: an attempt behind the cut exists, and an ID never issued (0,
+  or one at or above the next counter) is refused on either handle. On a run
+  that holds its history this is the answer the journal scan gave.
+- **Incident receipts.** A receipt evaluated after the cut is checked in full
+  against the draw journal and the boundary that wrote its source version.
+  That version is always written by the receipt's own evaluation boundary, so
+  both are retained. A receipt evaluated at or behind the cut skips the draw
+  match and the source lookup, because those records are gone. After a
+  continuation restore, the continuation hash that
+  `CompactedCanwu::from_continuation_checkpoint_verified` compared covers its
+  bytes. After a seal or a release, the production boundary that wrote it
+  built it from its own draws, so only a re-validation is skipped.
+- **Activation with the run in view (`canwu-sim`, re-exported by
+  `canwu-api`).** `SimulationPlugin` gains the provided method
+  `validate_activation_in(records, &PluginActivationContext)`. The kernel
+  calls it, not `validate_activation`, at every activation: a run's creation
+  from its initial scenario and the start of an exact replay (both with no
+  committed boundary), a snapshot or checkpoint-and-journal rehydration, and
+  a continuation restore. Its default runs `validate_activation`, so every
+  other plugin behaves as before. `PluginActivationContext` reads `plugin`,
+  `committed_boundary_count`, `boundary_is_retained`,
+  `record_version_written_by`, and `random_draws_of`, each limited to the
+  activating plugin's own records and random streams, and each read from
+  committed, persisted evidence, so a live run and its compact restore answer
+  alike. **A plugin that delegates to another must forward
+  `validate_activation_in` as well** (see `KnowledgeReservedPlugin`): a
+  wrapper that forwards only `validate_activation` silently drops the inner
+  plugin's context checks.
+- **Production's activation refusals.** `canwu-production` overrides
+  `validate_activation_in`. Beside the checks it already made, it refuses an
+  incident receipt with `InvalidDomainRecord` and one of three messages:
+  - "production activation holds an incident receipt that no committed
+    boundary evaluated": the receipt's evaluation boundary is above the run's
+    committed boundary count. The count is 0 on an initial scenario, so a
+    receipt seeded there never forms a run.
+  - "production activation holds an incident receipt whose source version its
+    evaluation boundary did not write": the evaluation boundary is retained,
+    and it did not write the source version the receipt cites with the digest
+    the receipt records.
+  - "production activation holds an incident receipt whose draws its
+    evaluation boundary did not make": the evaluation boundary is retained,
+    and the receipt's trigger and severity samples are not among that
+    boundary's draws on production's streams.
+
+  A receipt whose boundary is committed but not retained (behind a seal, a
+  release, or a continuation base) is not re-read at activation. A valid
+  save is refused by none of the three: a receipt commits atomically with its
+  evaluation boundary, which writes its source version and makes its draws.
+- **New API, `canwu-api` (from `canwu-sim`).** The nine `CanwuRun` methods;
+  `Canwu::continuation_base`; `PluginActivationContext`;
+  `SimulationPlugin::validate_activation_in`. `canwu-sim` also gains
+  `Simulation::continuation_base`.
+
+**Per-boundary scope caches in the resource archive (`canwu-resource`,
+`canwu-sim`: W1 and step 3 of G-142).** 0.32.0 read the filter root once in
+each boundary and everything else once for each key. A scope now also keeps
+what its lookups read, so the duplicate checks of one boundary stop decoding
+the same pages again.
+
+- **What a scope holds.** For each filter root, a linked tree of the decoded
+  interior filter pages its walks visited, at most 65,536 for one root; filter
+  leaves stay on the shared object cache. For each head directory, the
+  directory and the authenticated lookup pages its lookups read, leaves
+  included, at most 8,192 for one directory. Blobs are never held: a key found
+  in the window reads its blob each time.
+- **The cap.** One byte budget bounds everything a scope holds: 32 MiB in
+  all. Past the total or either count, a tree links nothing more and a window
+  holds no more pages, and the lookup takes the uncached path with the same
+  answer.
+- **One scope, and its end.** A scope is one boundary (every phase, every
+  plugin's system view, and the archive pin participants), one command
+  admission, or one detached view. Everything a scope holds is dropped on
+  every exit: the normal end, a failed boundary, a rejected packet, and an
+  unwind. So at most one boundary scope is alive at a time, beside a command
+  admission's or a detached view's.
+- **Unchanged.** Answers, state, formats, hashes, and recorded results. Each
+  lookup still takes its filter root and head directory ids from the state it
+  reads, every held object is content-addressed and was authenticated before
+  it was held, and an archive commit, close, prune, or carry inside the
+  boundary makes new ids, so a lookup after the change reads the new
+  directory or root.
+- **Store reads are the same or fewer.** A scope reads each root and each
+  directory it looks up once, and every page it holds at most once, where
+  0.32.0 read the directory and one lookup page a level for every key. Across
+  boundaries the shared object cache is left as 0.32.0 left it, whatever it
+  evicts in the middle of a boundary: its entries, reference bits, and
+  re-insertions are the same. `ArchiveObjectCache::interior_sweeps` (new)
+  counts the entries eviction takes from the interior tier, and a held page
+  touches the cache again only when that count has moved since its last
+  contact. This is exact for one thread; with forks on other threads sharing
+  the cache it holds up to interleaving.
+- **Hidden diagnostics.** `canwu-resource` exports `#[doc(hidden)]` items for
+  the performance harness and the extension's tests, with a scope type of
+  their own (`ResourceArchiveDiagnosticScope`, made for one run's cache
+  handle): `diagnostic_resource_archive_filter_lookup`,
+  `diagnostic_resource_duplicate_check`, their `_capped` forms,
+  `diagnostic_resource_archive_scope_bytes`, and
+  `diagnostic_reset_resource_archive_scope_peak`. They run the boundary's own
+  lookup code and change no run state. They are not a supported API.
+- **Measured** (release build, quiet machine, `resource-owed-profile`,
+  interleaved with 0.32.0 in the same session, median of 5): 2,048 warm
+  lookups after the prefill, absent keys, take 2.04 ms at 10^5 filter keys
+  (0.32.0: 4.24), 4.39 ms at 5·10^5 (8.10), 7.28 ms at 10^6 (10.80), and
+  12.12 ms at 3·10^6 (16.05); a cold pass is within 1.1 % of 0.32.0. The
+  duplicate check's archive part takes 2.41 ms per 2,048 keys (0.32.0:
+  35.15). A scope held at most 2.9 MB, at 3·10^6 keys.
+- **New API.** `ArchiveObjectCache::interior_sweeps` (`canwu-sim`,
+  re-exported type). Nothing else public.
+
+**A linear resource lifecycle settle (`canwu-resource`, `canwu-sim`,
+`canwu-api`: downstream gap G-142).** In 0.32.0 one boundary that settled N
+resource passes took time that grew as N², because every operation copied,
+validated, and encoded a working root that held every record the boundary had
+settled so far. Measured on 0.32.0 in a release build: 130 ms at 256 rejected
+passes, 483 ms at 512, 1.9 s at 1,024, and 7.7 s at 2,048; with every pass
+accepted, 0.75, 2.2, 7.2, and 26.4 s.
+
+- **Settled records move aside.** After each packet that is not archive
+  maintenance, the hot terminal records it left as archive candidates move
+  out of the working root. A later packet of the same boundary that reads one
+  takes it back under the attach rules, exactly as it reads a record settled
+  in an earlier boundary.
+- **Limits per operation, the whole validation once.** Each operation checks
+  the limits only: the limits themselves and the archive horizon, the record
+  counts, the access grant bound, the holder capacity, the hot terminal
+  budgets, the run budget and its totals, the lease and participant books,
+  and the byte cap. A `NoRoom(RootLimit)` is decided exactly as before. The
+  whole validation of the root runs once in each boundary, at its end, after
+  every record moved aside has been taken back. Debug builds also run the
+  whole validation after every operation, as 0.32.0 did.
+- **A per-requester demand index.** An allocation pass reads its requester's
+  demands from an index the settlement builds when it starts, in place of a
+  walk of every due demand. The index is never persisted; a root that a host
+  decodes or assembles has none and scans as before.
+- **The fallback.** When the fast attempt fails in any way, the plugin
+  settles the boundary again from its start state on the per-operation path:
+  the whole validation after every operation and nothing moved aside. That
+  settlement's result is the boundary's. Its failure names the first step
+  that broke an invariant: "resource operation `<key>` broke a resource
+  invariant: …", or "the demand-expiry sweep broke a resource invariant: …",
+  or "the production output batch led by `<first key>` broke a resource
+  invariant: …". The per-operation path is production code, behind no `cfg`,
+  and it reads only the view and the admitted packets, so a replay falls back
+  the same way. Valid input never falls back. A fallback whose settlement
+  proposes means that the fast path diverged from the per-operation path,
+  which is a bug in the fast path: debug builds panic on it, and a release
+  build keeps the per-operation result and records `failure: None`.
+- **Plugin host diagnostics (`canwu-sim`, re-exported by `canwu-api`).** A
+  boundary system or an event-driven system leaves the run's host a
+  diagnostic with `SimulationView::record_host_diagnostic(name, detail)`. The
+  runtime takes what a handler recorded into the run when the handler
+  returns, whether it returns `Ok` or `Err`, so a failed boundary keeps it.
+  Any other view (a command handler, a callback, a query, a maintenance
+  participant) drops it and returns `false`. The host reads them with
+  `plugin_host_diagnostics()` on `Canwu` and `CompactedCanwu`:
+  `PluginHostDiagnostics` gives `count(plugin, name)`, `total`, `is_empty`,
+  `recent`, `dropped`, and `uncounted`, and each `PluginHostDiagnostic` its
+  kind, phase, boundary, time, plugin, system, name, and detail. They are
+  host context beside the run's state, like boundary profiles: not state,
+  evidence, or part of a hash, read by no handler, **not saved, and empty in
+  a new, restored, or forked run**; `Canwu::into_compacted` keeps them. What a
+  run records is a function of its input, so an exact replay records the same
+  again.
+- **The caps.** A run counts at most 256 distinct (plugin, name) keys
+  (`MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS`), keeps the latest 64 diagnostics whole
+  and takes at most 64 from one handler call
+  (`MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`), and cuts a name at 128 bytes
+  (`MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES`) and a detail at 64 KiB
+  (`MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES`), each at a character boundary.
+  A diagnostic refused at the key cap or the per-call cap is counted in
+  `uncounted()`: it is in `total()`, in no count, and not in `recent()`.
+- **The resource fallback's diagnostic.** Every fallback leaves the
+  diagnostic `canwu.resource.settle_fallback.v1`
+  (`RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`), whose detail is a
+  `ResourceSettleFallback` in JSON: `boundary_id`, `at`, `fast_attempt` (how
+  the fast attempt failed, which differs between a debug and a release
+  build), and `failure` (the boundary's error, or `None` when the fallback
+  settled). `resource_settle_fallback_count(diagnostics)` counts the run's
+  fallbacks and `resource_settle_fallbacks(diagnostics)` decodes those among
+  the kept diagnostics. The count reads only the resource plugin's own key,
+  so another plugin that records the same name cannot raise it, and it is
+  exact while `uncounted()` is 0.
+- **Unchanged.** Authoritative state, every persisted format, the semantic
+  hash, and the recorded results: outcomes, skip, deferral, and settlement
+  events, outcome and record digests, and the bytes of every written record
+  are the same for the same inputs. The extension's unit tests settle the
+  same runs on 0.32.0's route, on the fast path, and on the fallback forced
+  on valid input, and require byte-identical receipts, head and state hashes,
+  root encodings, outcomes, skips, and events.
+- **Measured** (release build, quiet machine, `resource-settle-bench`, archive
+  history on, median of 5 samples, 0.32.0 → 0.33.0): rejected passes 430 → 24
+  ms at 512 and 6.8 s → 96 ms at 2,048, in step with their number; accepted
+  passes 1.22 s → 0.63 s at 512 and 19.9 s → 10.1 s at 2,048. The fallback
+  count was 0 on every sample.
+- **New API, `canwu-api` (from `canwu-sim`).** `PluginHostDiagnostic`,
+  `PluginHostDiagnostics`, `MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS`,
+  `MAX_PLUGIN_HOST_DIAGNOSTIC_KEYS`, `MAX_PLUGIN_HOST_DIAGNOSTIC_NAME_BYTES`,
+  `MAX_PLUGIN_HOST_DIAGNOSTIC_DETAIL_BYTES`,
+  `SimulationView::record_host_diagnostic`, and `plugin_host_diagnostics` on
+  `Canwu` and `CompactedCanwu` (inherent, not on `CanwuRun`). `canwu-sim` has
+  the same reader on `Simulation` and `CompactedSimulation`.
+- **New API, `canwu-resource`.** `RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`,
+  `ResourceSettleFallback` (with `from_diagnostic`),
+  `resource_settle_fallback_count`, and `resource_settle_fallbacks`.
+
+The source-incompatible changes:
+
+- `CanwuRun` gains nine required methods: `domain_record_version`,
+  `knowledge`, `boundaries`, `command_attempts`, `random_draws`,
+  `decision_ticket`, `decision_trace`, `continuation_base`, and
+  `evidence_exists`. A type outside the workspace that implements the trait
+  adds them, each forwarding to the handle it wraps. Nothing else breaks a
+  build: no public item is removed, no public struct gains a field, and no
+  enum gains a variant.
+
+Upgrade notes:
+
+- **Pin `=0.33.0`** for `canwu-api` and every extension, and write fresh saves
+  with 0.33.0. There is no migration: the exact engine-version check refuses
+  every 0.32.0 save, and a run that registers a crate-versioned plugin would
+  also be refused by that plugin's version. Keep the 0.32.0 engine to read
+  0.32.0 data. No semantic-hash pin moves.
+- A type of your own that implements `CanwuRun` adds the nine methods.
+- **A plugin of your own that wraps another plugin forwards
+  `validate_activation_in`**, or the inner plugin's activation refusals are
+  dropped without an error.
+- Do not seed `incident_receipts` in a production root of an initial
+  scenario: activation refuses it.
+- Run `validate_production_runtime_with_archives` (or
+  `validate_production_runtime` on a root with no archive) on the handle you
+  restore into. Restore a continuation checkpoint through
+  `CompactedCanwu::from_continuation_checkpoint_verified` or its JSON form,
+  and validate a full-history restore before its first seal (see "Known
+  limits").
+- Read `resource_settle_fallback_count(run.plugin_host_diagnostics())` and
+  `run.plugin_host_diagnostics().uncounted()`. Both are 0 on valid input. A
+  fallback count above 0 is an engine fault to report. `uncounted()` above 0
+  means some plugin recorded past a cap; if no plugin of yours records
+  diagnostics, that is an engine fault too. The diagnostics are not saved
+  and a fork or a restored run starts with none, so a host that checks a
+  whole session adds up the counts of every run it held: read a run's counts
+  before dropping or replacing it, and read each fork's as well.
+- Allow for the scope caches in a memory budget: up to 32 MiB for each live
+  scope, on top of the archive object cache (128 MiB by default).
+
+Known limits:
+
+- **An unverified continuation restore.** A pre-cut incident receipt behind a
+  continuation base is trusted on the strength of the continuation hash. A
+  host that restores through the unverified
+  `from_continuation_checkpoint_with_plugins` gets the checkpoint's own
+  embedded hash, which detects corruption only, so a deliberately re-hashed
+  receipt there is caught only by the state's own commitments.
+- **Receipts whose boundary is not retained.** Activation re-reads a receipt
+  only when its evaluation boundary is retained. A continuation restore
+  retains no boundary, so there it checks the count only and relies on the
+  continuation hash; the unverified-restore limit above applies to those
+  receipts. A full-history restore (a snapshot, or a checkpoint and journal)
+  retains every boundary, so its receipts' count, source, and draws are all
+  checked at activation; anything else in it is checked by
+  `validate_production_runtime`, which a host should run before the restored
+  run's first seal.
+- **A repaired break, in release builds only.** In a release build, a broken
+  resource invariant that a later operation of the same boundary repairs
+  commits only if no operation from the break up to the repair fails its
+  limit check (a limit reached, or a break among the invariants that check
+  reads). If one does, that operation's whole validation reports the break,
+  the fast attempt ends, and the fallback fails the boundary naming the
+  operation that broke the invariant. If none does, the boundary commits the
+  repaired root, which passes its end validation; the operations in between
+  settled on a broken root, and nothing records that the break happened.
+  0.32.0 fails the boundary at the breaking operation in both cases. Debug
+  builds fail it in both cases too: at that operation when the root with
+  records moved aside shows the break, and otherwise through the debug
+  whole-root comparison, as a `PluginPanicked` failure that names no
+  operation. Such a break is an engine bug, not input a host can send.
+- **A page the store lost in the middle of a boundary.** A scope's held
+  objects (a filter root, interior filter pages, a head directory, and lookup
+  pages) answer for the rest of that scope after the attached store has lost
+  or corrupted them, where 0.32.0 failed the scope's next lookup; only the
+  next scope's read fails. If the shared cache has also evicted such an
+  interior filter page in the same boundary, the scope's next held visit puts
+  it back from the scope, so later boundaries answer it from the cache until
+  it is evicted again, where 0.32.0 failed the boundary at that visit. The
+  cache's insert contract still holds, since this attachment's provider
+  served the page. A sweep never deletes a reachable page, so this needs real
+  store damage. The answer given is the one the intact store would give.
+- A decision receipt that names another issued command attempt passes the
+  existence check, as it did before: the check asks only that the attempt
+  exists.
+- `validate_production_observation_witness` still takes `&Canwu`.
+- The continuation gate's `gate_restore_continuation` (feature
+  `continuation-gate`, `#[doc(hidden)]`) adopts the source run's registry and
+  skips activation, as it always has. Applications never enable it.
+- Accepted passes are not yet linear. Each operation still copies the live
+  root for its rollback and encodes it for the byte cap, so an accepted pass
+  keeps a cost that grows with the open demands and live records. Replacing
+  the copy with an undo log (each operation keeps the prior values of what it
+  changes and restores them on failure) and the encoding with a running byte
+  count removes it; that is G-144, planned for 0.34.0, with no change to the
+  public API.
+- The fallback's diagnostics are a session's, not a save's. A count is exact
+  only while `uncounted()` is 0, `recent()` holds the latest 64, and a detail
+  cut at 64 KiB no longer parses as JSON.
+- A scope's 32 MiB is a bound for each scope, counted by estimate for lookup
+  pages. A boundary scope and a command admission's or a detached view's can
+  be alive together.
 
 Version 0.32.0 is a pre-1.0 minor release with one package: the resource
 archive horizon (`canwu-resource`, `canwu-sim`, `canwu-api`,
@@ -4132,7 +4531,7 @@ Upgrading from 0.20.0, for hosts and plugin authors:
   `sealed_evidence_cursor()` for where a run's retained evidence begins gets
   the 0.20.0 answer with
   `run.sealed_evidence_cursor().or_else(|| run.continuation_base().map(|base| base.cut))`
-  on a `CompactedCanwu` (`continuation_base` is not on `CanwuRun`; a base at
+  on a `CompactedCanwu` (`continuation_base` joined `CanwuRun` in 0.33.0; a base at
   the zero cut answers `Some` of it where 0.20.0 answered `None`);
   `continuation_base()` alone is not that answer, since it stays set after
   the run's first seal. A sealing host changes nothing.
