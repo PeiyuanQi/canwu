@@ -45,8 +45,8 @@ const prefix = isEnglish ? "/en" : "";
       <a href={docsSkillUrl} target="_blank" rel="noreferrer"><code>{copy.docsSkill}</code></a>
       {isEnglish ? " and " : " 与 "}
       <a href={usageSkillUrl} target="_blank" rel="noreferrer"><code>{copy.usageSkill}</code></a>{isEnglish ? "." : "。"}
-      {isEnglish ? " Then start with the " : "然后从"}
-      <a href={`${prefix}/tutorials/`}>{copy.tutorials}</a>{isEnglish ? " and the relevant runnable example, and use the " : "和相关可运行示例入手，按需查阅"}
+      {isEnglish ? " Open " : "然后从"}
+      <a href={`${prefix}/tutorials/`}>{copy.tutorials}</a>{isEnglish ? ", run the relevant example and consult the " : "和相关可运行示例入手，按需查阅"}
       <a href={`${prefix}/developer/`}>{copy.developer}</a>{isEnglish ? " as needed." : "。"}
     </p>
     <p class="agent-development-note-label">{copy.promptLabel}</p>

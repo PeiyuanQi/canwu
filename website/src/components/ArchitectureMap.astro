@@ -246,8 +246,8 @@ const steps: Step[] = [
     layers: ["app", "api"],
     title: { en: "Queue it", zh: "排入队列" },
     text: {
-      en: "enqueue_command puts the request in the ingress queue for its due time and returns a receipt. Resending the identical request returns the same receipt; reusing its ID with different content fails. The world has not changed yet.",
-      zh: "enqueue_command 把请求按到期时间放入输入队列，并返回回执。原样重发同一请求会得到同一张回执；同一请求 ID 配不同内容会失败。此时世界状态还没有变化。",
+      en: "enqueue_command puts the request in the ingress queue for its due time and returns a receipt. While the receipt is retained, retrying the same request with the same due time and priority returns that receipt. Reusing the ID with different content, due time or priority fails. Once the outcome retires, even an exact retry returns RequestOutcomeRetired.",
+      zh: "enqueue_command 把请求按到期时间放入输入队列，并返回回执。回执仍保留时，按原到期时间和优先级重发相同请求，会得到原回执。沿用同一 ID 却更改请求内容、到期时间或优先级会失败。请求结果退役后，即使原样重试也会返回 RequestOutcomeRetired。",
     },
     code: "canwu.enqueue_command(due_at, priority, CommandRequest::new(id, revision, envelope))?;",
   },

@@ -1669,38 +1669,47 @@ impl ResourceState {
         self.drop_hot_candidate(key)?;
         match key {
             ResourceTerminalRecordKeyV1::Outcome(id) => {
-                self.outcomes.remove(id);
+                self.undo.outcomes.remove(&mut self.outcomes, id);
             }
             ResourceTerminalRecordKeyV1::Demand(id) => {
-                if let Some(demand) = self.demands.remove(id) {
+                if let Some(demand) = self.undo.demands.remove(&mut self.demands, id) {
                     self.settling.forget_demand(&demand);
                 }
             }
             ResourceTerminalRecordKeyV1::Reservation(id) => {
-                if let Some(reservation) = self.reservations.remove(id)
-                    && let Some(ids) = self.reservation_by_demand.get_mut(&reservation.demand)
+                if let Some(reservation) = self.undo.reservations.remove(&mut self.reservations, id)
+                    && let Some(ids) = self
+                        .undo
+                        .reservation_by_demand
+                        .get_mut(&mut self.reservation_by_demand, &reservation.demand)
                 {
                     ids.remove(id);
                     if ids.is_empty() {
-                        self.reservation_by_demand.remove(&reservation.demand);
+                        self.undo
+                            .reservation_by_demand
+                            .remove(&mut self.reservation_by_demand, &reservation.demand);
                     }
                 }
             }
             ResourceTerminalRecordKeyV1::AllocationLeg(id) => {
-                self.allocation_legs.remove(id);
+                self.undo
+                    .allocation_legs
+                    .remove(&mut self.allocation_legs, id);
             }
             ResourceTerminalRecordKeyV1::Consumption(id) => {
-                self.consumptions.remove(id);
+                self.undo.consumptions.remove(&mut self.consumptions, id);
             }
             ResourceTerminalRecordKeyV1::Fulfillment(id) => {
-                self.fulfillments.remove(id);
+                self.undo.fulfillments.remove(&mut self.fulfillments, id);
             }
             ResourceTerminalRecordKeyV1::Loss(id) => {
-                self.losses.remove(id);
+                self.undo.losses.remove(&mut self.losses, id);
             }
             ResourceTerminalRecordKeyV1::Transfer(id) => {
-                self.transfers.remove(id);
-                self.active_transfers.remove(id);
+                self.undo.transfers.remove(&mut self.transfers, id);
+                self.undo
+                    .active_transfers
+                    .remove(&mut self.active_transfers, id);
             }
             ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition) => {
                 self.external_completion_participants

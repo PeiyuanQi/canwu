@@ -194,6 +194,16 @@ fn assert_paths_ran(old: &Counts, new: &Counts) {
         new.limits > 0 && new.named == 0,
         "the new path checks limits only: {new:?}"
     );
+    assert_eq!(
+        log_rollbacks(old),
+        0,
+        "the old path takes operations back by a copy only: {old:?}"
+    );
+}
+
+/// The operations the undo log took back, over its three routes (G-144).
+fn log_rollbacks(counts: &Counts) -> u64 {
+    counts.log_rollbacks_apply + counts.log_rollbacks_room + counts.log_rollbacks_limit
 }
 
 /// Requires that neither run fell back: each run's own count is zero.
@@ -203,6 +213,10 @@ fn assert_never_fell_back(old: &Trace, new: &Trace) {
             trace.fallback_count, 0,
             "valid input never falls back: {:?}",
             trace.fallbacks
+        );
+        assert_eq!(
+            trace.tally_mismatches, 0,
+            "valid input never finds the reservation tally off (G-145)"
         );
     }
 }
@@ -218,6 +232,11 @@ fn assert_named_ran(named: &Counts, trace: &Trace) {
     assert_eq!(
         named.seals, 0,
         "the fallback moves nothing aside: {named:?}"
+    );
+    assert_eq!(
+        log_rollbacks(named),
+        0,
+        "the fallback takes operations back by a copy only: {named:?}"
     );
     assert!(trace.fallback_count > 0, "the fallback was forced");
     assert!(
@@ -328,6 +347,9 @@ struct Trace {
     /// diagnostics; not compared between paths.
     fallback_count: u64,
     fallbacks: Vec<ResourceSettleFallback>,
+    /// The run's own reservation tally mismatches (G-145), from its host
+    /// diagnostics; not compared between paths.
+    tally_mismatches: u64,
     /// Requester index reads, in the scenario's boundary that settles the
     /// day-2 cancels and the pass behind them, for a requester a demand of
     /// which left the index earlier in that boundary; not compared between
@@ -379,6 +401,10 @@ impl Trace {
             .collect();
         let diagnostics = fx.run.plugin_host_diagnostics();
         self.fallback_count = resource_settle_fallback_count(diagnostics);
+        self.tally_mismatches = diagnostics.count(
+            crate::PLUGIN_NAME,
+            crate::settle::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
+        );
         self.fallbacks = resource_settle_fallbacks(diagnostics);
         self
     }
@@ -533,6 +559,11 @@ fn the_linear_settlement_settles_every_boundary_as_the_old_path_does() {
             new.statuses
         );
     }
+    // G-144: the fast path took the rejected passes back on its undo log.
+    assert!(
+        new_counts.log_rollbacks_apply > 0,
+        "the undo log takes rejections back: {new_counts:?}"
+    );
     assert_eq!(
         old.index_reads_after_forget, 0,
         "the old path keeps no index"
@@ -1295,4 +1326,2185 @@ fn a_save_and_restore_between_boundaries_settles_the_next_as_an_unbroken_run() {
             restored.statuses
         );
     }
+}
+
+// G-144: the per-operation undo log.
+//
+// The fast path takes an operation back on its undo log; the copy it
+// replaced stays on every other path. The tests below require: that each of
+// the three take-back routes ran on the log for an applied operation (a
+// rejection, a room shortage, the `LimitExceeded` take-back) and gave what
+// the old path gives; that an operation taken back at any of its writes, or
+// at either end point, leaves its root as it found it (the fault sweep); and
+// that random runs settle byte-identically on the log and on the copy (the
+// property test). Every take-back on the log also checks itself against a
+// debug copy of the root, and every operation that settles checks that its
+// log would have taken it back (`crate::undo`).
+
+/// The room shortage scenario, on one path: rejected passes fill the hot
+/// outcome budget in one boundary, and in the next an accepted pass finds no
+/// room for its outcome. It applies, and its writes are taken back on the
+/// room route.
+fn room_after_rejections(path: SettlePath) -> Trace {
+    with_path(path, || {
+        let mut fx = run_of(root_under(tight_limits(Some(TIGHT_OUTCOMES), None)));
+        let mut trace = Trace::default();
+        fx.settle_at(days(1));
+        let revision = fx.state().state_revision;
+        for (index, requester) in [OUTSIDER, CUSTODIAN, SECOND, OUTSIDER, CUSTODIAN, SECOND]
+            .into_iter()
+            .enumerate()
+        {
+            pass(
+                &mut fx,
+                requester,
+                &format!("g144:room:stale:{index}"),
+                plus(revision, 100),
+                2,
+            );
+        }
+        trace.settle(&mut fx, days(1));
+        trace.note_state(&fx);
+        fx.settle_at(days(2));
+        let revision = fx.state().state_revision;
+        pass(&mut fx, SECOND, "g144:room:accepted", revision, 3);
+        trace.settle(&mut fx, days(2));
+        trace.finish(&fx)
+    })
+}
+
+/// The byte cap scenario on applied passes, on one path: three passes that
+/// each apply, the third of which the cap `cap` refuses (`RootLimit`). Its
+/// writes are taken back on the limit route.
+fn cap_after_applied(path: SettlePath, cap: usize) -> Trace {
+    with_path(path, || {
+        let mut fx = run_of(root_under(tight_limits(None, Some(cap))));
+        let mut trace = Trace::default();
+        fx.settle_at(days(1));
+        queue_broken(&mut fx, BROKEN.len());
+        trace.settle(&mut fx, days(1));
+        trace.finish(&fx)
+    })
+}
+
+#[test]
+fn the_undo_log_takes_an_applied_operation_back_on_each_route_as_the_copy_does() {
+    // The room route.
+    let (old, old_counts) = counted(|| room_after_rejections(SettlePath::Old));
+    let (new, new_counts) = counted(|| room_after_rejections(SettlePath::Fast));
+    let (named, named_counts) = counted(|| room_after_rejections(SettlePath::Named));
+    assert_never_fell_back(&old, &new);
+    assert_named_ran(&named_counts, &named);
+    assert_eq!(log_rollbacks(&old_counts), 0, "{old_counts:?}");
+    assert!(
+        old.skips
+            .iter()
+            .any(|skip| skip.contains("g144:room:accepted")
+                && (skip.contains("ArchiveBacklog") || skip.contains("ReservedCapacity"))),
+        "the budget refuses the accepted pass: {:?}",
+        old.skips
+    );
+    assert!(
+        !old.statuses
+            .iter()
+            .any(|(key, _)| key == "g144:room:accepted"),
+        "the refused pass leaves no outcome: {:?}",
+        old.statuses
+    );
+    assert!(
+        new_counts.log_rollbacks_room > 0 && new_counts.log_rollbacks_apply > 0,
+        "the undo log took the rejections and the refused pass back: {new_counts:?}"
+    );
+    assert_same(&old, &new);
+    assert_same(&old, &named);
+
+    // The limit route.
+    let cap = cap_between(broken_probe(2), broken_probe(3));
+    let (old, old_counts) = counted(|| cap_after_applied(SettlePath::Old, cap));
+    let (new, new_counts) = counted(|| cap_after_applied(SettlePath::Fast, cap));
+    let (named, named_counts) = counted(|| cap_after_applied(SettlePath::Named, cap));
+    assert_never_fell_back(&old, &new);
+    assert_named_ran(&named_counts, &named);
+    assert_eq!(log_rollbacks(&old_counts), 0, "{old_counts:?}");
+    assert!(
+        old.skips.iter().any(|skip| skip.contains("RootLimit")),
+        "the cap {cap} refuses the third pass: {:?}",
+        old.skips
+    );
+    assert!(
+        new_counts.log_rollbacks_limit > 0,
+        "the undo log took the applied pass the cap refused back: {new_counts:?}"
+    );
+    assert_same(&old, &new);
+    assert_same(&old, &named);
+}
+
+#[test]
+fn the_undo_log_restores_the_root_at_every_write_of_every_operation_of_the_runs() {
+    use crate::undo::sweep;
+    let before = sweep::checked();
+    sweep::with_sweep(|| {
+        scenario(SettlePath::Fast);
+        same_boundary_reads(SettlePath::Fast);
+        lease_reads(SettlePath::Fast);
+        backlog_scenario(SettlePath::Fast);
+        room_after_rejections(SettlePath::Fast);
+        let cap = cap_between(broken_probe(2), broken_probe(3));
+        cap_after_applied(SettlePath::Fast, cap);
+    });
+    assert_swept(before);
+}
+
+/// Requires that the sweeps since `before` took operations back at their
+/// writes, and on the log at both forced end points: the room route and the
+/// limit route each, a rejection's take-back not counted.
+fn assert_swept(before: crate::undo::sweep::Checked) {
+    let after = crate::undo::sweep::checked();
+    assert!(
+        after.trips > before.trips && after.room > before.room && after.limit > before.limit,
+        "the sweep took operations back at their writes and at both end points: \
+         {before:?} then {after:?}"
+    );
+}
+
+/// A `CreateAccount` of the custodian's account `name`.
+fn create_account(operation: &str, name: &str) -> ResourceOperationRequestV1 {
+    ResourceOperationRequestV1::CreateAccount(crate::ResourceCreateAccountRequestV1 {
+        operation_key: key(operation),
+        account: ResourceAccount {
+            id: account(name),
+            revision: ResourceRevision::INITIAL,
+            custodian: holder(CUSTODIAN),
+            resource_revision: resource_revision(),
+            unit_revision: unit(),
+            balance: 0,
+            capacity: None,
+            protected_floor_policy: None,
+            closed: false,
+            place_scope: Some(ResourceScopeId::new("fixture:place:depot").expect("place")),
+        },
+    })
+}
+
+/// A run budget revision of `state`'s budget that grows its total by
+/// `grow` units and retires `retire`.
+fn revise_budget(
+    state: &ResourceState,
+    operation: &str,
+    grow: u64,
+    retire: &[crate::CompletionPartitionKeyV1],
+) -> ResourceOperationRequestV1 {
+    ResourceOperationRequestV1::ReviseRunBudget(crate::ResourceReviseRunBudgetRequestV1 {
+        operation_key: key(operation),
+        expected_budget_revision: state.run_budget.revision,
+        total_completion_units: state.run_budget.total_completion_units + grow,
+        shared_pending_slots: state.run_budget.shared_pending_slots,
+        retire: retire.iter().cloned().collect(),
+        add: Vec::new(),
+        evidence: fixture::evidence("g144:budget"),
+    })
+}
+
+/// One operation of every kind the corpus below settles, on a whole root
+/// on the fast path's checks, with the sweep on: each is taken back at each
+/// of its writes and at both end points. Whether each applies or is refused
+/// does not matter: both write, and both are swept.
+#[test]
+fn the_undo_log_restores_the_root_at_every_write_of_each_operation_kind() {
+    use crate::undo::sweep;
+    // A root with a completion lease, a transfer under way, a cancelled
+    // demand, and hot terminal records attached.
+    let (_, mut state) = lease_reads(SettlePath::Fast);
+    state.settling.checks = crate::settle::OperationChecks::Limits;
+    let before = sweep::checked();
+    // After each step the root is whole and valid, and its running byte
+    // count is the split copy's, whatever the operation's result.
+    let check = |state: &mut ResourceState, step: &str| {
+        state
+            .validate()
+            .unwrap_or_else(|error| panic!("the root is valid after {step}: {error}"));
+        state.assert_running_root_bytes();
+    };
+    let settle = |state: &mut ResourceState, request: &ResourceOperationRequestV1| {
+        // A refusal for room or a limit is an error here; the sweep has
+        // already checked every take-back of the operation, and the root is
+        // checked after it.
+        let result = state.apply_operation(request);
+        let step = format!(
+            "{} ({:?})",
+            request.operation_key().as_str(),
+            result.as_ref().map(|outcome| outcome.status)
+        );
+        check(state, &step);
+    };
+    sweep::with_sweep(|| {
+        let later = days(400);
+        // Expiry ticks: leases, then external participants.
+        settle(
+            &mut state,
+            &ResourceOperationRequestV1::Completion(crate::ResourceCompletionOperationV1::Expire(
+                crate::ExpireCompletionCapacityV1 {
+                    at: later,
+                    current_boundary: 1_000,
+                    candidate_limit: 8,
+                },
+            )),
+        );
+        settle(
+            &mut state,
+            &ResourceOperationRequestV1::Completion(
+                crate::ResourceCompletionOperationV1::ExpireExternalParticipants(
+                    crate::ExpireExternalCompletionParticipantGrantsV1 {
+                        at: later,
+                        current_boundary: 1_000,
+                        candidate_limit: 8,
+                    },
+                ),
+            ),
+        );
+        // Accounts: a new one, and another under an account id taken.
+        settle(&mut state, &create_account("g144:account:new", "g144:new"));
+        settle(
+            &mut state,
+            &create_account("g144:account:again", "g144:new"),
+        );
+        // Demands: submitted, amended, allocated, and cancelled.
+        let submitted = demand("g144:submitted", SECOND, 9, days(500));
+        settle(
+            &mut state,
+            &ResourceOperationRequestV1::SubmitDemand(crate::ResourceSubmitDemandRequestV1 {
+                operation_key: key("g144:demand:submit"),
+                demand: submitted.clone(),
+            }),
+        );
+        if let Some(current) = state.demands.get(&submitted.id).cloned() {
+            let mut replacement = current.clone();
+            replacement.requested += 1;
+            settle(
+                &mut state,
+                &ResourceOperationRequestV1::AmendDemand(crate::ResourceAmendDemandRequestV1 {
+                    operation_key: key("g144:demand:amend"),
+                    expected_demand_revision: current.revision,
+                    replacement,
+                }),
+            );
+        }
+        for (name, ahead) in [("g144:allocate:fresh", 0), ("g144:allocate:stale", 100)] {
+            let request = ResourceAllocationRequestV1 {
+                operation_key: key(name),
+                expected_state_revision: plus(state.state_revision, ahead),
+                at: later,
+                candidate_limit: 3,
+            };
+            let result = state.settle_authorized_allocation(&holder(SECOND), &request, later);
+            check(&mut state, &format!("{name} ({:?})", result.map(|_| ())));
+        }
+        if let Some(open) = state.demands.get(&demand_id("second:0")).cloned() {
+            settle(
+                &mut state,
+                &ResourceOperationRequestV1::CancelDemand(ResourceCancelDemandRequestV1 {
+                    operation_key: key("g144:demand:cancel"),
+                    demand: open.id.clone(),
+                    expected_demand_revision: open.revision,
+                }),
+            );
+        }
+        // Run budget revisions: the totals, then a retired partition with
+        // its admission epoch.
+        let grow = revise_budget(&state, "g144:budget:grow", 1, &[]);
+        settle(&mut state, &grow);
+        let retire = state
+            .run_budget
+            .partitions
+            .iter()
+            .map(crate::CompletionCapacityPartitionV1::key)
+            .take(1)
+            .collect::<Vec<_>>();
+        let retire = revise_budget(&state, "g144:budget:retire", 0, &retire);
+        settle(&mut state, &retire);
+    });
+    assert_swept(before);
+}
+
+/// The fixed generator of the property test: `SplitMix64`, the algorithm of
+/// `canwu_core::DeterministicRng`, which this crate cannot name without a
+/// new dependency.
+struct SplitMix(u64);
+
+impl SplitMix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        value ^ (value >> 31)
+    }
+
+    /// A value in `0..upper`.
+    fn below(&mut self, upper: u64) -> u64 {
+        self.next() % upper
+    }
+
+    fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+        values[usize::try_from(self.below(values.len() as u64)).expect("index")]
+    }
+}
+
+/// The requesters of the property test's runs.
+const REQUESTERS: [u64; 3] = [SECOND, OUTSIDER, CUSTODIAN];
+
+/// Mixed into a run's seed for its rejection bursts' own stream
+/// ([`random_run`]), so that its other draws keep their sequence.
+const ROOM_BURST_STREAM: u64 = 0x0144_0144_0144_0144;
+
+/// One random run of `boundaries` boundaries from `seed`, on the fast path,
+/// its operations taken back on a whole-root copy when `copy` holds and on
+/// the undo log otherwise. Returns the run's trace and the sequence it
+/// settled, for a failure message. The same seed draws the same sequence on
+/// both.
+#[allow(clippy::too_many_lines)]
+fn random_run(seed: u64, boundaries: i64, copy: bool, growth: usize) -> (Trace, Vec<String>) {
+    crate::settle::switch::with_copy_rollback(copy, || {
+        with_path(SettlePath::Fast, || {
+            let mut rng = SplitMix(seed);
+            let mut sequence = Vec::new();
+            // The root: the fixture's demands, a few more with random
+            // expiries, a hot outcome budget that some seeds keep tight, and
+            // a byte cap that some seeds set: the root's size with its extra
+            // demands, and room for up to two passes' `growth` more.
+            let outcomes = rng.pick(&[None, Some(4), Some(6), Some(10)]);
+            let mut extra = Vec::new();
+            let mut names = vec![
+                ("second:0", SECOND),
+                ("second:1", SECOND),
+                ("second:2", SECOND),
+                ("outsider:0", OUTSIDER),
+                ("outsider:1", OUTSIDER),
+                ("custodian:0", CUSTODIAN),
+            ]
+            .into_iter()
+            .map(|(name, requester)| (name.to_owned(), requester))
+            .collect::<Vec<_>>();
+            for index in 0..rng.below(4) {
+                let requester = rng.pick(&REQUESTERS);
+                let name = format!("random:{index}");
+                let expires = days(i64::try_from(rng.below(6)).expect("days") + 2);
+                let quantity = rng.below(6) + 1;
+                extra.push(demand(&name, requester, quantity, expires));
+                sequence.push(format!(
+                    "demand {name} of {requester} for {quantity} until {expires:?}"
+                ));
+                names.push((name, requester));
+            }
+            let with_extra = |cap: Option<usize>| {
+                let mut state = root_under(tight_limits(outcomes, cap));
+                for demand in &extra {
+                    state
+                        .install_demand(demand.clone())
+                        .expect("demand installs");
+                }
+                state
+            };
+            // The rejection bursts' own stream (see below); drawn from
+            // only in runs with a tight hot outcome budget.
+            let mut bursts = SplitMix(seed ^ ROOM_BURST_STREAM);
+            let cap = if rng.below(2) == 0 {
+                None
+            } else {
+                let size = with_extra(None)
+                    .encoded_root_bytes_by_copy()
+                    .expect("the root's size is measured");
+                let margin = rng.below(2 * growth as u64 + 1);
+                // A run with a tight budget as well draws more room under
+                // the cap from the bursts' stream (CM Design's ruling (b),
+                // 2026-12-19): with at most two passes' growth, the cap
+                // refuses a burst's rejections before they fill the
+                // budget, so the run could take the limit route only.
+                let more = outcomes.map_or(0, |budget| {
+                    bursts.below((budget as u64 + 2) * growth as u64 + 1)
+                });
+                Some(cap_for(
+                    size + usize::try_from(margin + more).expect("margin"),
+                ))
+            };
+            sequence.push(format!("hot outcome budget {outcomes:?}, byte cap {cap:?}"));
+            let mut fx = run_of(with_extra(cap));
+            let mut trace = Trace::default();
+            let mut sent: Vec<(u64, ResourceAllocationRequestV1)> = Vec::new();
+            let mut keys = 0_u64;
+            // CM Design's ruling (b), 2026-12-19: a room take-back beside a
+            // limit take-back in one run. In a run with a tight hot outcome
+            // budget, some boundaries end with a burst of stale passes that
+            // fills the budget, and the next boundary opens with a pass at
+            // its revision, which then finds no room for its outcome (as
+            // `room_after_rejections` does). A run with a byte cap as well
+            // can take both routes. The bursts draw from a stream of their
+            // own (the seed xor `ROOM_BURST_STREAM`), so the run's other
+            // draws keep their sequence; a run without a tight budget draws
+            // nothing from it and settles as before.
+            let mut after_burst = false;
+            for day in 1..=boundaries {
+                let at = days(day);
+                fx.settle_at(at);
+                let revision = fx.state().state_revision;
+                let mut ahead = 0_u64;
+                let mut commands = 0_u64;
+                let mut archive = None;
+                if after_burst {
+                    after_burst = false;
+                    let requester = bursts.pick(&REQUESTERS);
+                    let name = format!("g144:burst:{day}:accepted");
+                    pass(&mut fx, requester, &name, plus(revision, ahead), 3);
+                    sequence.push(format!(
+                        "day {day}: pass {name} of {requester} after a burst"
+                    ));
+                    ahead += 1;
+                }
+                for _ in 0..=rng.below(5) {
+                    match rng.below(7) {
+                        // A pass at the revision it should settle at.
+                        0 | 1 => {
+                            let requester = rng.pick(&REQUESTERS);
+                            keys += 1;
+                            let name = format!("g144:random:{keys}");
+                            let request = pass(&mut fx, requester, &name, plus(revision, ahead), 3);
+                            sequence.push(format!("day {day}: pass {name} of {requester}"));
+                            sent.push((requester, request));
+                            ahead += 1;
+                        }
+                        // A stale pass, rejected.
+                        2 => {
+                            let requester = rng.pick(&REQUESTERS);
+                            keys += 1;
+                            let name = format!("g144:random:{keys}");
+                            pass(&mut fx, requester, &name, plus(revision, 100), 2);
+                            sequence.push(format!("day {day}: stale pass {name} of {requester}"));
+                            ahead += 1;
+                        }
+                        // A resend of a request sent earlier.
+                        3 if !sent.is_empty() => {
+                            let index =
+                                usize::try_from(rng.below(sent.len() as u64)).expect("index");
+                            let (requester, request) = sent[index].clone();
+                            enqueue_resource_allocation(
+                                &mut fx.run,
+                                at,
+                                &holder(requester),
+                                &request,
+                            )
+                            .expect("the resend enqueues");
+                            sequence.push(format!(
+                                "day {day}: resend {}",
+                                request.operation_key.as_str()
+                            ));
+                        }
+                        // Another request under a key taken earlier.
+                        4 if !sent.is_empty() => {
+                            let index =
+                                usize::try_from(rng.below(sent.len() as u64)).expect("index");
+                            let name = sent[index].1.operation_key.as_str().to_owned();
+                            let requester = rng.pick(&REQUESTERS);
+                            pass(&mut fx, requester, &name, plus(revision, ahead + 1), 1);
+                            sequence.push(format!("day {day}: taken key {name} by {requester}"));
+                        }
+                        // A cancel of a demand by its requester.
+                        5 => {
+                            let index =
+                                usize::try_from(rng.below(names.len() as u64)).expect("index");
+                            let (name, requester) = names[index].clone();
+                            keys += 1;
+                            let operation = format!("g144:cancel:{keys}");
+                            cancel_at(&mut fx, at, requester, &name, &operation, commands);
+                            sequence.push(format!("day {day}: cancel {name} as {operation}"));
+                            commands += 1;
+                        }
+                        // An archive commit, queued first.
+                        _ => {
+                            if archive.is_none() {
+                                let hot = fx.state();
+                                let limit = hot
+                                    .terminal_archive_candidates
+                                    .len()
+                                    .min(fx.candidate_limit);
+                                if limit > 0 {
+                                    let prepared = hot
+                                        .prepare_resource_archive(limit, &fx.store)
+                                        .expect("prepare a commit");
+                                    archive = Some(
+                                        enqueue_resource_archive(&mut fx.run, &prepared, &fx.store)
+                                            .expect("the commit enqueues"),
+                                    );
+                                    sequence.push(format!("day {day}: archive {limit}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                // The burst, after the boundary's other packets, so their
+                // revisions stay as drawn.
+                if let Some(budget) = outcomes
+                    && bursts.below(3) == 0
+                {
+                    // As many as the budget has free, and one more, so that
+                    // a capped run spends as few bytes on it as it can.
+                    let free = budget.saturating_sub(fx.state().hot_operation_outcomes());
+                    for index in 0..=free {
+                        let requester = bursts.pick(&REQUESTERS);
+                        let name = format!("g144:burst:{day}:{index}");
+                        pass(&mut fx, requester, &name, plus(revision, 100), 2);
+                    }
+                    sequence.push(format!("day {day}: a burst of {} stale passes", free + 1));
+                    after_burst = true;
+                }
+                if commands > 0 {
+                    trace.settle_commands(&mut fx, at);
+                } else {
+                    trace.settle(&mut fx, at);
+                }
+                if let Some(receipt) = archive {
+                    finalize_resource_archive_retention(&mut fx.run, &fx.store, &receipt)
+                        .expect("the retention finalizes");
+                    trace.settle(&mut fx, at);
+                    fx.commit_all();
+                }
+                trace.note_state(&fx);
+            }
+            (trace.finish(&fx), sequence)
+        })
+    })
+}
+
+/// Settles each seed's random run on the undo log and on the copy, and
+/// requires the two byte-identical: boundary receipts and head hashes, root
+/// encodings and state hashes, outcomes, skips, and events.
+fn assert_runs_match(seeds: impl IntoIterator<Item = u64>, boundaries: i64) {
+    // One applied pass's growth of the root, which the byte caps are drawn
+    // from.
+    let growth = broken_probe(3) - broken_probe(2);
+    let mut log_counts = Counts::default();
+    let mut copy_counts = Counts::default();
+    let mut per_seed = Vec::new();
+    let mut mixed = false;
+    for seed in seeds {
+        let ((logged, sequence), log) = counted(|| random_run(seed, boundaries, false, growth));
+        let ((copied, _), copy) = counted(|| random_run(seed, boundaries, true, growth));
+        let context = format!("seed {seed}, sequence {sequence:#?}");
+        assert_never_fell_back(&logged, &copied);
+        assert_eq!(
+            logged.boundaries, copied.boundaries,
+            "receipts and head hashes: {context}"
+        );
+        assert_eq!(logged.statuses, copied.statuses, "outcomes: {context}");
+        assert_eq!(logged.skips, copied.skips, "skips: {context}");
+        assert_eq!(
+            logged.states, copied.states,
+            "root encodings and state hashes: {context}"
+        );
+        assert_eq!(logged.events, copied.events, "events: {context}");
+        assert_eq!(
+            log.copy_rollbacks, 0,
+            "the logged run copies nothing: {context}"
+        );
+        assert_eq!(
+            log_rollbacks(&copy),
+            0,
+            "the copied run logs nothing: {context}"
+        );
+        log_counts.log_rollbacks_apply += log.log_rollbacks_apply;
+        log_counts.log_rollbacks_room += log.log_rollbacks_room;
+        log_counts.log_rollbacks_limit += log.log_rollbacks_limit;
+        copy_counts.copy_rollbacks += copy.copy_rollbacks;
+        mixed |= log.log_rollbacks_apply > 0
+            && log.log_rollbacks_room > 0
+            && log.log_rollbacks_limit > 0
+            && copy.copy_rollbacks > 0;
+        per_seed.push(format!(
+            "seed {seed}: apply {}, room {}, limit {}, copy {}",
+            log.log_rollbacks_apply,
+            log.log_rollbacks_room,
+            log.log_rollbacks_limit,
+            copy.copy_rollbacks
+        ));
+    }
+    // Every route of the undo log is taken across the seeds.
+    assert!(
+        log_counts.log_rollbacks_apply > 0
+            && log_counts.log_rollbacks_room > 0
+            && log_counts.log_rollbacks_limit > 0
+            && copy_counts.copy_rollbacks > 0,
+        "every route took operations back across the seeds: {per_seed:#?}"
+    );
+    // CM Design's ruling (b), 2026-12-19: the room route and the limit route
+    // share one undo log in some run, which applies and copies as well.
+    assert!(
+        mixed,
+        "some run took room and limit take-backs together, with apply and copy: {per_seed:#?}"
+    );
+}
+
+/// Eight fixed seeds of six boundaries, up to five packets each; expected to
+/// take under a minute in a debug build.
+#[test]
+fn random_runs_settle_the_same_on_the_undo_log_as_on_the_copy() {
+    // 7_144 reaches the room route within 6 boundaries; see the _long
+    // variant. 44_144 takes room and limit in one run within 6
+    // boundaries; see the _long variant.
+    assert_runs_match([144, 1_144, 2_144, 3_144, 4_144, 5_144, 7_144, 44_144], 6);
+}
+
+/// The longer variant: 32 seeds of twelve boundaries.
+#[test]
+#[ignore = "long: run by hand"]
+fn random_runs_settle_the_same_on_the_undo_log_as_on_the_copy_long() {
+    assert_runs_match((0..32).map(|seed| 144_000 + seed), 12);
+}
+
+#[test]
+fn a_clone_or_decoded_root_has_no_undo_log() {
+    let mut state = root();
+    state.settling.checks = crate::settle::OperationChecks::Limits;
+    state.begin_operation_log();
+    assert!(state.undo.is_active());
+    let clone = state.clone();
+    assert!(!clone.undo.is_active(), "a clone starts with no log");
+    let decoded: ResourceState =
+        serde_json::from_slice(&serde_json::to_vec(&state).expect("encodes")).expect("decodes");
+    assert!(!decoded.undo.is_active(), "a decoded root has no log");
+    assert_eq!(
+        serde_json::to_vec(&clone).expect("encodes"),
+        serde_json::to_vec(&state).expect("encodes"),
+        "the log is never encoded"
+    );
+    assert_eq!(clone, state, "the log is never compared");
+    state.end_operation_log();
+    assert!(!state.undo.is_active());
+}
+
+/// Roots that hold what a count could miss: the leased root (hot terminal
+/// records, a lease and its admission epoch, a transfer, live records
+/// attached), an empty root, a root with an archive horizon, a root with
+/// records waiting for archive room and settled batch members, and one whose
+/// run budget holds two partitions under one epoch key (the first takes the
+/// epoch, as split takes it).
+fn counted_roots() -> Vec<(&'static str, ResourceState)> {
+    let (_, leased) = lease_reads(SettlePath::Old);
+    let empty = ResourceState::empty(limits(None)).expect("an empty root");
+    let mut horizon = root();
+    horizon.archive_horizon = Some(crate::ResourceArchiveHorizonStateV1 {
+        dated_from: days(1),
+        line: None,
+        cut: None,
+        advance: None,
+        filter_root: None,
+        filter_count: 0,
+        first_limited_revision: 1,
+        prune: None,
+    });
+    let mut waiting = leased.clone();
+    waiting.terminal_archive_waiting.insert(
+        u64::MAX,
+        crate::ResourceTerminalRecordKeyV1::Outcome(key("g144:waiting")),
+    );
+    waiting.completion_leases.batch_members.insert(
+        crate::CompletionLeaseAcquisitionId::new("g144:lease:batch").expect("acquisition"),
+        [(
+            key("g144:member"),
+            crate::CompletionBatchMemberStateV1::Settled,
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let mut doubled = leased.clone();
+    let epoch_keys = doubled
+        .completion_leases
+        .epochs
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let partition = doubled
+        .run_budget
+        .partitions
+        .iter()
+        .find(|partition| {
+            epoch_keys.contains(&(
+                partition.authority.clone(),
+                partition.operation_namespace.clone(),
+            ))
+        })
+        .or_else(|| doubled.run_budget.partitions.first())
+        .cloned()
+        .expect("the leased root holds a partition");
+    let at = doubled
+        .run_budget
+        .partitions
+        .iter()
+        .position(|held| held.key() == partition.key())
+        .expect("the partition is held");
+    doubled.run_budget.partitions.insert(at + 1, partition);
+    vec![
+        ("leased", leased),
+        ("empty", empty),
+        ("horizon", horizon),
+        ("waiting and batch members", waiting),
+        ("two partitions under one epoch key", doubled),
+    ]
+}
+
+#[test]
+fn the_counted_root_size_is_the_split_copys() {
+    for (name, mut state) in counted_roots() {
+        let reference = state.encoded_root_bytes_by_copy();
+        for checks in [
+            crate::settle::OperationChecks::Full,
+            crate::settle::OperationChecks::Limits,
+        ] {
+            state.settling.checks = checks;
+            assert_eq!(
+                state.encoded_root_bytes_counted(),
+                reference,
+                "{name}, {checks:?}"
+            );
+            assert_eq!(state.encoded_root_bytes(), reference, "{name}, {checks:?}");
+        }
+        // The running count, from the whole root.
+        assert_eq!(state.running_root_bytes(), reference, "{name}, running");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G-144, stage 2: the running byte count
+// ---------------------------------------------------------------------------
+//
+// The fast path's limit check reads a running count of the root's persisted
+// bytes (`crate::running_bytes`). Debug builds compare it with the split
+// copy's after every operation, and every build once per boundary, so every
+// suite above checks it on every operation of the fast path. The tests below
+// pin the traps the brief names, one each, on a whole root written through
+// the log's methods as the operations write it, and check that the count is
+// never counted from the whole root again on the way.
+
+/// Requires the running count of `state` to equal the split copy's, after
+/// `step`.
+fn assert_count(state: &mut ResourceState, step: &str) -> usize {
+    let running = state
+        .running_root_bytes()
+        .unwrap_or_else(|error| panic!("the running count counts after {step}: {error}"));
+    let reference = state
+        .encoded_root_bytes_by_copy()
+        .unwrap_or_else(|error| panic!("the split copy counts after {step}: {error}"));
+    assert_eq!(running, reference, "the running count after {step}");
+    running
+}
+
+/// Runs `steps` on a running count of `state`, and requires it to have been
+/// counted from the whole root only once: every step was followed key by
+/// key.
+fn followed(mut state: ResourceState, steps: impl FnOnce(&mut ResourceState)) {
+    let ((), counts) = counted(|| {
+        assert_count(&mut state, "the first count");
+        steps(&mut state);
+    });
+    assert_eq!(
+        counts.running_counts_from_whole, 1,
+        "the count followed every step: {counts:?}"
+    );
+}
+
+#[test]
+fn the_running_count_follows_fields_and_entries_that_appear_and_go() {
+    followed(root(), |state| {
+        // A field skipped while empty: its first entry adds its name, its
+        // braces and a comma; its last entry takes them away again.
+        let outcome = |name: &str| crate::ResourceTerminalRecordKeyV1::Outcome(key(name));
+        state.undo.terminal_archive_waiting.insert(
+            &mut state.terminal_archive_waiting,
+            7,
+            outcome("g144:waiting:7"),
+        );
+        assert_count(state, "the first waiting record");
+        state.undo.terminal_archive_waiting.insert(
+            &mut state.terminal_archive_waiting,
+            8,
+            outcome("g144:waiting:8"),
+        );
+        assert_count(state, "the second waiting record");
+        for sequence in [7, 8] {
+            state
+                .undo
+                .terminal_archive_waiting
+                .remove(&mut state.terminal_archive_waiting, &sequence);
+            assert_count(state, &format!("waiting record {sequence} leaving"));
+        }
+        // A set that empties and fills again.
+        let dirty = state.dirty_demands.iter().cloned().collect::<Vec<_>>();
+        for id in &dirty {
+            state
+                .undo
+                .dirty_demands
+                .remove(&mut state.dirty_demands, id);
+            assert_count(state, &format!("dirty demand {} leaving", id.as_str()));
+        }
+        for id in dirty.iter().take(2) {
+            state
+                .undo
+                .dirty_demands
+                .insert(&mut state.dirty_demands, id.clone());
+            assert_count(state, &format!("dirty demand {} back", id.as_str()));
+        }
+        // An index instant: its first member, a second, both leaving (the
+        // instant stays, empty), and the instant leaving.
+        let at = days(77);
+        for name in ["second:0", "second:1"] {
+            state
+                .undo
+                .demand_due_index
+                .insert(&mut state.demand_due_index, at, demand_id(name));
+            assert_count(state, &format!("{name} due at day 77"));
+        }
+        for name in ["second:0", "second:1"] {
+            state
+                .undo
+                .demand_due_index
+                .remove(&mut state.demand_due_index, &at, &demand_id(name));
+            assert_count(state, &format!("{name} no longer due at day 77"));
+        }
+        state
+            .undo
+            .demand_due_index
+            .retain_nonempty(&mut state.demand_due_index);
+        assert_count(state, "the empty instant leaving");
+        // The whole expiry index, instant by instant.
+        let instants = state
+            .demand_expiry_index
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        for at in instants {
+            state
+                .undo
+                .demand_expiry_index
+                .remove_key(&mut state.demand_expiry_index, &at);
+            assert_count(state, &format!("expiry instant {at:?} leaving"));
+        }
+        // A whole-tier field skipped while `None`.
+        let horizon = state.archive_horizon.take();
+        assert_count(state, "the horizon leaving");
+        state.archive_horizon = horizon.or(Some(crate::ResourceArchiveHorizonStateV1 {
+            dated_from: days(1),
+            line: None,
+            cut: None,
+            advance: None,
+            filter_root: None,
+            filter_count: 0,
+            first_limited_revision: 1,
+            prune: None,
+        }));
+        assert_count(state, "the horizon back");
+        // A record map's last entry leaving: every demand.
+        let demands = state.demands.keys().cloned().collect::<Vec<_>>();
+        for id in &demands {
+            state.undo.demands.remove(&mut state.demands, id);
+            assert_count(state, &format!("demand {} leaving", id.as_str()));
+        }
+    });
+}
+
+#[test]
+fn the_running_count_counts_custom_encodings_and_keys_that_are_not_strings() {
+    use crate::ResourceTerminalRecordKeyV1 as Key;
+    followed(root(), |state| {
+        // `holder_counts`: the hot ledger's requester counts, an entry list
+        // in holder order, through the demands made archive candidates.
+        // Each candidate is a `u64` key, the largest included; a candidate
+        // demand also leaves the head with its reservation index entry.
+        for (sequence, name) in [
+            (u64::MAX - 1, "second:0"),
+            (9, "second:1"),
+            (10, "outsider:0"),
+            (u64::MAX, "custodian:0"),
+        ] {
+            state
+                .add_hot_candidate(sequence, Key::Demand(demand_id(name)))
+                .expect("the demand becomes a candidate");
+            assert_count(
+                state,
+                &format!("demand {name} a candidate under {sequence}"),
+            );
+        }
+        for (sequence, name) in [(9, "second:1"), (u64::MAX, "custodian:0")] {
+            let key = Key::Demand(demand_id(name));
+            state
+                .drop_hot_candidate(&key)
+                .expect("the candidate leaves the ledger");
+            state
+                .undo
+                .terminal_archive_candidates
+                .remove(&mut state.terminal_archive_candidates, &sequence);
+            assert_count(state, &format!("demand {name} no longer a candidate"));
+        }
+        // `custodian_account_sets`: a custodian index entry, grown, and a
+        // new custodian's.
+        for (custodian, name) in [
+            (CUSTODIAN, "g144:custodied:a"),
+            (CUSTODIAN, "g144:custodied:b"),
+            (OUTSIDER, "g144:custodied:c"),
+        ] {
+            state
+                .undo
+                .custodian_accounts
+                .entry_or_default(&mut state.custodian_accounts, holder(custodian))
+                .insert(account(name));
+            assert_count(state, &format!("account {name} in {custodian}'s index"));
+        }
+        state
+            .undo
+            .custodian_accounts
+            .remove(&mut state.custodian_accounts, &holder(OUTSIDER));
+        assert_count(state, "the outsider's index leaving");
+        // `SimTime` keys: instants before and after the epoch's day.
+        for (at, name) in [(days(0), "second:2"), (days(3_650), "outsider:1")] {
+            state.undo.demand_expiry_index.insert(
+                &mut state.demand_expiry_index,
+                at,
+                demand_id(name),
+            );
+            assert_count(state, &format!("{name} expiring at {at:?}"));
+        }
+    });
+}
+
+#[test]
+fn the_running_count_counts_the_ledgers_numbers_at_their_width() {
+    use crate::ResourceTerminalRecordKeyV1 as Key;
+    followed(root(), |state| {
+        // The hot ledger's bytes cross a power of ten when a candidate's
+        // entry is counted in, and its record count goes from 9 to 10.
+        state.hot_terminal.bytes = 99_990;
+        state.hot_terminal.records = 8;
+        assert_count(state, "the hot ledger's bytes and records set");
+        for (sequence, name) in [(1, "second:0"), (2, "second:1")] {
+            state
+                .add_hot_candidate(sequence, Key::Demand(demand_id(name)))
+                .expect("the demand becomes a candidate");
+            let step = format!(
+                "candidate {sequence}: {} records",
+                state.hot_terminal.records
+            );
+            assert_count(state, &step);
+        }
+        // The live ledger's bytes cross a power of ten when an account's
+        // entry is counted in.
+        state.live.bytes = 9_999_990;
+        assert_count(state, "the live ledger's bytes set");
+        let mut opened = state
+            .accounts
+            .values()
+            .next()
+            .cloned()
+            .expect("the root holds an account");
+        opened.id = account("g144:width");
+        state
+            .undo
+            .accounts
+            .insert(&mut state.accounts, opened.id.clone(), opened);
+        assert_count(state, "an account counted in");
+        // A whole-tier counter from 99 to 100.
+        state.next_admitted_sequence = 99;
+        assert_count(state, "the sequence at 99");
+        state.next_admitted_sequence = 100;
+        assert_count(state, "the sequence at 100");
+    });
+}
+
+#[test]
+fn the_running_count_encodes_a_whole_field_again_when_it_changes() {
+    let (_, leased) = lease_reads(SettlePath::Old);
+    followed(leased, |state| {
+        let grants = state.report_grants.keys().cloned().collect::<Vec<_>>();
+        state.report_dirty_grants.extend(grants);
+        assert_count(state, "the report grants dirtied");
+        state.run_budget.total_completion_units += 1_000_000;
+        assert_count(state, "the run budget's total");
+        state.completion_leases.next_sequence += 1_000;
+        assert_count(state, "the lease book's sequence");
+        state.completion_leases.batch_members.insert(
+            crate::CompletionLeaseAcquisitionId::new("g144:lease:batch").expect("acquisition"),
+            [(
+                key("g144:member"),
+                crate::CompletionBatchMemberStateV1::Released,
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert_count(state, "a batch member settled");
+        state.completion_leases.batch_members.clear();
+        assert_count(state, "the batch members gone");
+        if let Some(definition) = state.definitions.values_mut().next() {
+            definition.semantic_digest = "f".repeat(64);
+        }
+        assert_count(state, "a definition revised");
+        if let Some(unit) = state.units.values_mut().next() {
+            unit.symbol.push_str("-g144");
+        }
+        assert_count(state, "a unit revised");
+        if let Some(partition) = state.run_budget.partitions.first_mut() {
+            partition.guaranteed_units += 7;
+        }
+        assert_count(state, "a partition revised");
+        state.conservation = crate::ConservationTotalsV1::default();
+        assert_count(state, "the conservation totals");
+    });
+}
+
+#[test]
+fn the_running_count_follows_whole_fields_through_operations_and_between_them() {
+    use crate::undo::{Rollback, Route};
+    // Item 1: the whole fields are compared with the operation's start copy
+    // during it, and with the last operation's copy between operations.
+    let (_, leased) = lease_reads(SettlePath::Old);
+    let mut state = leased;
+    state.settling.checks = crate::settle::OperationChecks::Limits;
+    let ((), counts) = counted(|| {
+        assert_count(&mut state, "the first count");
+        // Written in an operation, counted in it and after it.
+        state.begin_operation_log();
+        state.next_admitted_sequence += 1_000;
+        state.run_budget.total_completion_units += 7;
+        assert_count(&mut state, "whole fields written in an operation");
+        state.conservation = crate::ConservationTotalsV1::default();
+        assert_count(&mut state, "another whole field written in it");
+        state.end_operation_log();
+        assert_count(&mut state, "after the operation");
+        // Written between operations, then an operation that writes none.
+        state.completion_leases.next_sequence += 3;
+        assert_count(&mut state, "a whole field written between operations");
+        state.report_dirty_grants.clear();
+        state.begin_operation_log();
+        assert_count(&mut state, "an operation that found a field changed");
+        state.end_operation_log();
+        assert_count(&mut state, "after it");
+        // Written, counted, and written back within one operation.
+        state.begin_operation_log();
+        let before = state.next_admitted_sequence;
+        state.next_admitted_sequence = before + 90_000;
+        assert_count(&mut state, "a field written");
+        state.next_admitted_sequence = before;
+        assert_count(&mut state, "the field written back");
+        state.end_operation_log();
+        assert_count(&mut state, "after the written-back field");
+        // Written, counted, and taken back on the log.
+        state.begin_operation_log();
+        state.next_admitted_sequence += 1;
+        state.run_budget.total_completion_units += 1;
+        assert_count(&mut state, "fields an operation will lose");
+        state.take_back_operation(Rollback::Log, Route::Limit);
+        assert_count(&mut state, "the take-back on the log");
+        state.end_operation_log();
+        state.begin_operation_log();
+        assert_count(&mut state, "the next operation's start");
+        state.end_operation_log();
+        // Taken back by a copy, held as the fast path holds one (G-145).
+        state.undo.hold_copy();
+        let copy = state.clone();
+        state.next_admitted_sequence += 5;
+        state.completion_leases.next_sequence += 5;
+        assert_count(&mut state, "fields written before a copy take-back");
+        state.take_back_operation(Rollback::Copy(Box::new(copy)), Route::Room);
+        state.undo.release_copy();
+        assert_count(&mut state, "the copy take-back");
+        state.begin_operation_log();
+        state.next_admitted_sequence += 2;
+        assert_count(&mut state, "an operation after the copy take-back");
+        state.end_operation_log();
+        assert_count(&mut state, "the end");
+    });
+    assert_eq!(
+        counts.running_counts_from_whole, 1,
+        "the count followed every step: {counts:?}"
+    );
+}
+
+#[test]
+fn a_take_back_restores_the_running_count_with_the_root() {
+    use crate::undo::{Rollback, Route};
+    let mut state = root();
+    state.settling.checks = crate::settle::OperationChecks::Limits;
+    let ((), counts) = counted(|| {
+        let start = assert_count(&mut state, "the first count");
+        // On the log: key-level writes and whole-field writes, then the
+        // take-back.
+        state.begin_operation_log();
+        let id = demand_id("second:0");
+        state.undo.demands.remove(&mut state.demands, &id);
+        state
+            .undo
+            .dirty_demands
+            .insert(&mut state.dirty_demands, id);
+        state.undo.demand_due_index.insert(
+            &mut state.demand_due_index,
+            days(5),
+            demand_id("second:1"),
+        );
+        state.next_admitted_sequence += 1_000;
+        assert_ne!(
+            assert_count(&mut state, "the operation's writes"),
+            start,
+            "the writes change the count"
+        );
+        state.take_back_operation(Rollback::Log, Route::Limit);
+        state.end_operation_log();
+        assert_eq!(
+            assert_count(&mut state, "the take-back on the log"),
+            start,
+            "the take-back restores the count"
+        );
+        // By a copy, held as the fast path holds one (G-145), the count kept.
+        state.undo.hold_copy();
+        let before = state.clone();
+        let id = demand_id("second:2");
+        state.undo.demands.remove(&mut state.demands, &id);
+        state
+            .undo
+            .dirty_demands
+            .insert(&mut state.dirty_demands, id);
+        assert_ne!(
+            assert_count(&mut state, "the copied operation's writes"),
+            start
+        );
+        state.take_back_operation(Rollback::Copy(Box::new(before)), Route::Room);
+        state.undo.release_copy();
+        assert_eq!(
+            assert_count(&mut state, "the take-back by a copy"),
+            start,
+            "the copy restores the count"
+        );
+    });
+    assert_eq!(
+        counts.running_counts_from_whole, 1,
+        "both take-backs kept the count: {counts:?}"
+    );
+}
+
+/// Review r1, S1: a take-back on the log of the boundary's first operation
+/// to reach a limit check, whose count that check counts first from the
+/// whole root, after the operation noted a requester's hot terminal
+/// demands. Before the fix the requester was logged only while a count
+/// was kept, so the take-back left the count too high.
+#[test]
+fn a_take_back_on_the_log_restores_a_count_first_built_inside_the_operation() {
+    use crate::ResourceTerminalRecordKeyV1 as Key;
+    use crate::undo::{Rollback, Route};
+    let mut state = root();
+    state.settling.checks = crate::settle::OperationChecks::Limits;
+    // No count yet: the operation notes `[SECOND, 1]` in the hot ledger.
+    state.begin_operation_log();
+    state
+        .add_hot_candidate(1, Key::Demand(demand_id("second:0")))
+        .expect("the demand becomes a candidate");
+    // The limit check's first count, from the whole root.
+    state.running_root_bytes().expect("the limit check counts");
+    state.take_back_operation(Rollback::Log, Route::Limit);
+    state.end_operation_log();
+    assert!(state.undo.running.is_some(), "the count is kept");
+    assert_count(
+        &mut state,
+        "the take-back of the boundary's first counted operation",
+    );
+}
+
+/// CM Design, fix round 1, case (a) of the stale-count bug G-145's build
+/// found in stage 2: a take-back on the log after the operation's limit
+/// check counted its writes. Before the fix the take-back did not note the
+/// keys it wrote back, so the count kept the operation's writes.
+#[test]
+fn the_stale_count_bug_a_take_back_on_the_log_after_the_limit_checks_count() {
+    use crate::undo::{Rollback, Route};
+    let mut state = root();
+    state.settling.checks = crate::settle::OperationChecks::Limits;
+    let start = assert_count(&mut state, "the boundary's count");
+    state.begin_operation_log();
+    let id = demand_id("second:0");
+    state.undo.demands.remove(&mut state.demands, &id);
+    state
+        .undo
+        .dirty_demands
+        .insert(&mut state.dirty_demands, id);
+    state.next_admitted_sequence += 1_000;
+    let checked = state.running_root_bytes().expect("the limit check counts");
+    assert_ne!(checked, start, "the limit check counts the writes");
+    state.take_back_operation(Rollback::Log, Route::Limit);
+    state.end_operation_log();
+    assert_eq!(
+        assert_count(&mut state, "the take-back after the limit check"),
+        start,
+        "the take-back restores the count"
+    );
+}
+
+/// CM Design, fix round 1, case (b) of the stale-count bug: a whole-root
+/// copy put back after a count read what was written since the copy. Before
+/// the fix the count kept those writes. Each way a copy comes back, as the
+/// output batch's candidate goes through it (detach, then adopt or
+/// abandon), and the take-back by copy and the expiry sweep's step back
+/// (`restore_whole`).
+#[test]
+fn the_stale_count_bug_a_whole_root_copy_put_back_after_a_count() {
+    use crate::settle::OperationChecks;
+    let mut state = root();
+    state.settling.checks = OperationChecks::Limits;
+    let start = assert_count(&mut state, "the boundary's count");
+    let write = |state: &mut ResourceState, name: &str| {
+        let id = demand_id(name);
+        state.undo.demands.remove(&mut state.demands, &id);
+        state
+            .undo
+            .dirty_demands
+            .insert(&mut state.dirty_demands, id);
+        state.next_admitted_sequence += 1_000;
+    };
+    // Put back by `restore_whole`, the count kept.
+    state.undo.hold_copy();
+    let copy = state.clone();
+    write(&mut state, "second:1");
+    let counted = state.running_root_bytes().expect("the count counts");
+    assert_ne!(counted, start, "the count read the writes");
+    state.restore_whole(copy);
+    state.undo.release_copy();
+    assert_eq!(
+        assert_count(&mut state, "the copy put back"),
+        start,
+        "the copy restores the count"
+    );
+    // Detached as an output batch's candidate, counted, and abandoned: the
+    // count comes back to the root.
+    let mut candidate = state.detach_candidate();
+    write(&mut candidate, "second:2");
+    let counted = candidate
+        .running_root_bytes()
+        .expect("the candidate's count counts");
+    assert_ne!(counted, start, "the count read the candidate's writes");
+    state.abandon_candidate(&mut candidate);
+    assert_eq!(
+        assert_count(&mut state, "the candidate abandoned"),
+        start,
+        "the abandoned candidate's writes leave the count"
+    );
+    // Detached, counted, and adopted: the root is the candidate, count and
+    // all.
+    let mut candidate = state.detach_candidate();
+    write(&mut candidate, "second:2");
+    let adopted = candidate
+        .running_root_bytes()
+        .expect("the candidate's count counts");
+    state.adopt_candidate(candidate);
+    assert_eq!(
+        assert_count(&mut state, "the candidate adopted"),
+        adopted,
+        "the adopted candidate keeps its count"
+    );
+    // A count first counted from the whole root while the copy is held is
+    // dropped when the copy comes back, and counted again.
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    let before = assert_count(&mut state, "a new boundary's count");
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.undo.hold_copy();
+    let copy = state.clone();
+    write(&mut state, "second:0");
+    state.running_root_bytes().expect("the count counts");
+    state.restore_whole(copy);
+    state.undo.release_copy();
+    assert!(
+        state.undo.running.is_none(),
+        "the count counted since the copy is dropped"
+    );
+    assert!(
+        state.undo.dropped_count_mismatch.is_none(),
+        "it agreed with its root when it was dropped"
+    );
+    assert_eq!(
+        assert_count(&mut state, "the copy put back"),
+        before,
+        "the count counted again is the copy's"
+    );
+}
+
+/// The root size the operation `name` measured at its check, the last time.
+fn measured_at(sizes: &[(crate::ResourceOperationKey, usize)], name: &str) -> usize {
+    sizes
+        .iter()
+        .rev()
+        .find(|(key, _)| key.as_str() == name)
+        .map(|(_, bytes)| *bytes)
+        .unwrap_or_else(|| panic!("{name} was checked: {sizes:?}"))
+}
+
+#[test]
+fn a_root_exactly_on_the_cap_settles_and_one_byte_over_is_refused_on_every_path() {
+    use crate::settle::switch::measured;
+    const THIRD: &str = "g142:fault:third";
+    // The size the third applied pass leaves, measured under a cap of the
+    // width the exact caps have (the cap is in the root), under which every
+    // pass fits.
+    let canonical = ResourceLimitsV1::canonical().max_state_bytes;
+    let (_, sizes) = measured(|| cap_after_applied(SettlePath::Old, canonical));
+    let width = cap_for(measured_at(&sizes, THIRD)).to_string().len();
+    let probe = 10_usize.pow(u32::try_from(width).expect("width")) - 1;
+    let (_, sizes) = measured(|| cap_after_applied(SettlePath::Old, probe));
+    let at = measured_at(&sizes, THIRD);
+    let on = cap_for(at);
+    let over = cap_for(at - 1);
+    let mut limits = ResourceLimitsV1::canonical();
+    for (cap, room) in [(on, at), (over, at - 1)] {
+        assert_eq!(
+            cap.to_string().len(),
+            width,
+            "the cap {cap} has the probe's width"
+        );
+        limits.max_state_bytes = cap;
+        assert_eq!(limits.operation_state_bytes(), room, "the cap {cap}");
+    }
+    for (cap, fits) in [(on, true), (over, false)] {
+        let (old, old_counts) = counted(|| cap_after_applied(SettlePath::Old, cap));
+        let (new, new_counts) = counted(|| cap_after_applied(SettlePath::Fast, cap));
+        let (named, named_counts) = counted(|| cap_after_applied(SettlePath::Named, cap));
+        assert_never_fell_back(&old, &new);
+        assert_named_ran(&named_counts, &named);
+        assert!(
+            old_counts.full > 0 && new_counts.limits > 0,
+            "{old_counts:?} {new_counts:?}"
+        );
+        let applied = old
+            .statuses
+            .iter()
+            .any(|(key, status)| key == THIRD && *status == ResourceOperationStatus::Applied);
+        assert_eq!(
+            applied, fits,
+            "the third pass at {at} bytes under the cap {cap}: {:?}",
+            old.statuses
+        );
+        assert_eq!(
+            old.skips.iter().any(|skip| skip.contains("RootLimit")),
+            !fits,
+            "the cap {cap} refuses the third pass only one byte over: {:?}",
+            old.skips
+        );
+        if !fits {
+            assert!(
+                new_counts.log_rollbacks_limit > 0,
+                "the undo log took the third pass back: {new_counts:?}"
+            );
+        }
+        assert_same(&old, &new);
+        assert_same(&old, &named);
+    }
+}
+
+#[test]
+fn a_running_count_one_byte_off_falls_back_and_is_recorded() {
+    let old = scenario(SettlePath::Old);
+    let (shifted, counts) = counted(|| {
+        crate::settle::switch::with_running_bytes_shifted(|| scenario(SettlePath::Fast))
+    });
+    assert!(
+        shifted.fallback_count > 0 && counts.named > 0,
+        "the mismatch failed the fast attempt: {counts:?}"
+    );
+    assert!(
+        shifted.fallbacks.iter().all(|fallback| fallback
+            .fast_attempt
+            .contains("running byte count")
+            && fallback.failure.is_none()),
+        "each fallback names the mismatch and settles: {:?}",
+        shifted.fallbacks
+    );
+    // The fallback settled every boundary as the old path does.
+    assert_same(&old, &shifted);
+}
+
+/// The running counts counted from the whole root in one boundary of
+/// `passes` passes, after a first boundary.
+fn counts_from_whole(passes: usize) -> u64 {
+    with_path(SettlePath::Fast, || {
+        let mut fx = run();
+        fx.settle_at(days(1));
+        queue_cap_passes(&mut fx, passes);
+        let ((), counts) = counted(|| {
+            fx.settle_at(days(1));
+        });
+        assert!(counts.limits > 0, "the boundary checked limits: {counts:?}");
+        counts.running_counts_from_whole
+    })
+}
+
+#[test]
+fn a_boundary_counts_the_whole_root_a_fixed_number_of_times() {
+    let few = counts_from_whole(2);
+    let many = counts_from_whole(CAP_PASSES);
+    // One for the fast attempt (and, in a debug build, one for each root
+    // its whole-root checks settle on); never one per pass.
+    assert!(few > 0, "the boundary kept a running count");
+    assert_eq!(
+        few, many,
+        "the count from the whole root does not grow with the passes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// G-145: the reservation tally
+// ---------------------------------------------------------------------------
+
+/// A tally that differs at the end of each boundary fails its fast attempt,
+/// which falls back and is counted. The test switch makes only a tally
+/// still kept at the end differ: it says nothing about a tally dropped
+/// earlier in the boundary, which
+/// [`a_tally_or_count_dropped_with_a_stale_value_fails_the_boundary_end`]
+/// covers (review r1, nit 4).
+#[test]
+fn a_reservation_tally_that_differs_falls_back_and_is_counted() {
+    let old = scenario(SettlePath::Old);
+    let (shifted, counts) = counted(|| {
+        crate::settle::switch::with_reserved_tally_shifted(|| scenario(SettlePath::Fast))
+    });
+    assert!(
+        shifted.tally_mismatches > 0 && counts.named > 0,
+        "the mismatch failed the fast attempt: {counts:?}"
+    );
+    assert_eq!(
+        shifted.tally_mismatches, shifted.fallback_count,
+        "each mismatch is counted beside the fallback it causes"
+    );
+    assert!(
+        shifted.fallbacks.iter().all(|fallback| fallback
+            .fast_attempt
+            .contains("reservation tally")
+            && fallback.failure.is_none()),
+        "each fallback names the mismatch and settles: {:?}",
+        shifted.fallbacks
+    );
+    // The fallback settled every boundary as the old path does.
+    assert_same(&old, &shifted);
+}
+
+/// What settling one operation gave, for a failure message, and whether it
+/// applied.
+fn settled_as(result: &Result<crate::OperationSettlement, crate::ResourceError>) -> (String, bool) {
+    match result {
+        Ok(crate::OperationSettlement::Settled(outcome)) => (
+            format!("{:?}", outcome.status),
+            outcome.status == ResourceOperationStatus::Applied,
+        ),
+        Ok(crate::OperationSettlement::NoRoom(_)) => ("no room".to_owned(), false),
+        Err(error) => (format!("error: {error}"), false),
+    }
+}
+
+#[test]
+fn the_reservation_tally_is_never_state_and_the_slow_path_never_reads_it() {
+    use crate::settle::OperationChecks;
+    let (_, mut state) = lease_reads(SettlePath::Fast);
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    let bytes = serde_json::to_vec(&state).expect("the root encodes");
+    let digest = crate::canonical_digest("g145:test:root", &state).expect("the root digests");
+    // Built: the encoding, the digest and equality are the root's.
+    assert!(
+        state.sync_reserved_tally().expect("the tally builds"),
+        "the fast path keeps a tally"
+    );
+    assert!(state.undo.tally.is_some(), "the tally is kept");
+    assert_eq!(
+        serde_json::to_vec(&state).expect("the root encodes"),
+        bytes,
+        "the tally is never encoded"
+    );
+    assert_eq!(
+        crate::canonical_digest("g145:test:root", &state).expect("the root digests"),
+        digest,
+        "the tally is never hashed"
+    );
+    // Dropped: a clone has none, and is equal.
+    let clone = state.clone();
+    assert!(clone.undo.tally.is_none(), "a clone has no tally");
+    assert_eq!(clone, state, "the tally is never compared");
+    // The slow paths never read it, nor the requester index for the
+    // remainder (CM Design, fix round 1): a spoiled tally and a poisoned
+    // index change nothing there.
+    let later = days(400);
+    for checks in [OperationChecks::Named, OperationChecks::Full] {
+        let mut spoiled = state.clone();
+        spoiled.settling.checks = OperationChecks::Limits;
+        assert!(spoiled.sync_reserved_tally().expect("the tally builds"));
+        spoiled
+            .undo
+            .tally
+            .as_mut()
+            .expect("the tally is kept")
+            .poison();
+        spoiled.settling.checks = checks;
+        let mut plain = state.clone();
+        plain.settling.checks = checks;
+        let request = ResourceAllocationRequestV1 {
+            operation_key: key("g145:slow:pass"),
+            expected_state_revision: state.state_revision,
+            at: later,
+            candidate_limit: 3,
+        };
+        let (from_spoiled, counts) = counted(|| {
+            crate::settle::switch::with_requester_index_poisoned(|| {
+                settled_as(&spoiled.settle_authorized_allocation(&holder(SECOND), &request, later))
+            })
+        });
+        assert_eq!(
+            counts.remainder_index_reads, 0,
+            "{checks:?}: the remainder is read from every demand"
+        );
+        let from_plain =
+            settled_as(&plain.settle_authorized_allocation(&holder(SECOND), &request, later));
+        assert_eq!(from_spoiled, from_plain, "{checks:?}: the same result");
+        assert_eq!(
+            serde_json::to_vec(&spoiled).expect("the root encodes"),
+            serde_json::to_vec(&plain).expect("the root encodes"),
+            "{checks:?}: the same root"
+        );
+    }
+}
+
+/// Requires the tally of `state` to equal a read of every reservation, and
+/// its running byte count, when it keeps one, the split copy's, after
+/// `step`: a step may leave no count, so that the next operation's limit
+/// check counts it first (review r1, S1). No tally or count dropped since
+/// the boundary began differed from its root.
+fn assert_tally(state: &mut ResourceState, step: &str) {
+    assert_eq!(
+        (
+            &state.undo.dropped_tally_mismatch,
+            &state.undo.dropped_count_mismatch
+        ),
+        (&None, &None),
+        "nothing dropped differed, after {step}"
+    );
+    assert!(
+        state
+            .sync_reserved_tally()
+            .unwrap_or_else(|error| panic!("the tally reads after {step}: {error}")),
+        "the fast path keeps a tally after {step}"
+    );
+    state.assert_reserved_tally();
+    let scanned = state
+        .reserved_by_account()
+        .unwrap_or_else(|error| panic!("the reservations read after {step}: {error}"));
+    let active = state.active_reservation_count();
+    let tally = state.undo.tally.as_deref().expect("the tally is kept");
+    for (account, held) in &scanned {
+        assert_eq!(tally.reserved(account), *held, "{account:?} after {step}");
+    }
+    assert_eq!(tally.active(), active, "the active count after {step}");
+    if state.undo.running.is_some() {
+        assert_count(state, step);
+    }
+}
+
+/// The amount [`shift_reservation`] moves.
+const RESERVATION_SHIFT: u64 = 1_000_000_000;
+
+/// Moves [`RESERVATION_SHIFT`] onto reservation `id` of `state`, or, with
+/// `back`, off it: a write through the reservations' log, outside any
+/// operation.
+fn shift_reservation(state: &mut ResourceState, id: &crate::ResourceReservationId, back: bool) {
+    let reservation = state
+        .undo
+        .reservations
+        .get_mut(&mut state.reservations, id)
+        .expect("the reservation is held");
+    if back {
+        reservation.quantity -= RESERVATION_SHIFT;
+    } else {
+        reservation.quantity += RESERVATION_SHIFT;
+    }
+}
+
+/// The active reservations of `state`.
+fn active_reservations(state: &ResourceState) -> Vec<crate::ResourceReservationId> {
+    state
+        .reservations
+        .iter()
+        .filter(|(_, reservation)| reservation.status == crate::ReservationStatus::Active)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// An active reservation of `state`, after a pass of each requester on day
+/// 400 until one reserves.
+fn reserve_one(state: &mut ResourceState) -> crate::ResourceReservationId {
+    let later = days(400);
+    for (n, requester) in REQUESTERS.into_iter().enumerate() {
+        if let Some(id) = active_reservations(state).into_iter().next() {
+            return id;
+        }
+        let request = ResourceAllocationRequestV1 {
+            operation_key: key(&format!("g145:reserve:{n}")),
+            expected_state_revision: state.state_revision,
+            at: later,
+            candidate_limit: 3,
+        };
+        let _ = state.settle_authorized_allocation(&holder(requester), &request, later);
+    }
+    active_reservations(state)
+        .into_iter()
+        .next()
+        .expect("a pass reserved")
+}
+
+/// Review r1, N1: a tally or a count that went stale and was dropped in the
+/// middle of the boundary, before its end could compare it, is compared
+/// before the drop, and the end of the boundary reports the difference
+/// (which fails the fast attempt: the plugin counts it and falls back). The
+/// stale value comes from CM Design's missed-note hook.
+#[test]
+fn a_tally_or_count_dropped_with_a_stale_value_fails_the_boundary_end() {
+    use crate::settle::OperationChecks;
+    use crate::settle::switch::with_missed_note;
+    let (_, mut state) = lease_reads(SettlePath::Fast);
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    let id = reserve_one(&mut state);
+    // An output batch's candidate whose tally went stale, abandoned.
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    let mut candidate = state.detach_candidate();
+    with_missed_note(|| shift_reservation(&mut candidate, &id, false));
+    state.abandon_candidate(&mut candidate);
+    assert!(
+        state.undo.tally.is_none(),
+        "the abandoned candidate's tally is dropped"
+    );
+    // A tally built again agrees with the root; only the compare before the
+    // drop saw the difference, and the end of the boundary reports it.
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    assert_eq!(
+        state.reserved_tally_difference().expect("the tally reads"),
+        None,
+        "the new tally agrees"
+    );
+    let reported = state
+        .compare_reserved_tally()
+        .expect("the tally reads")
+        .expect("the end of the boundary reports the dropped tally's difference");
+    assert!(
+        reported.contains("reservation tally") && reported.contains("before it was dropped"),
+        "{reported}"
+    );
+    // The next boundary starts afresh.
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    assert_eq!(state.compare_reserved_tally().expect("reads"), None);
+    // A count counted from the whole root while a copy is held, and the
+    // tally, both gone stale, put back with the copy: both are dropped.
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    state.undo.hold_copy();
+    let copy = state.clone();
+    state.running_root_bytes().expect("the count counts");
+    with_missed_note(|| shift_reservation(&mut state, &id, false));
+    state.restore_whole(copy);
+    state.undo.release_copy();
+    assert!(
+        state.undo.running.is_none() && state.undo.tally.is_none(),
+        "the copy put back drops the count and the tally"
+    );
+    assert_count(&mut state, "the count counted again");
+    // Review r2, N1 (a): the count's difference ends the attempt, and the
+    // tally's is still handed over to be counted, once.
+    let (tally, compared) = state.compare_at_boundary_end();
+    let error = compared.expect_err("the dropped count's difference ends the attempt");
+    assert!(error.to_string().contains("running byte count"), "{error}");
+    assert!(
+        tally
+            .as_deref()
+            .is_some_and(|difference| difference.contains("reservation tally")),
+        "the end of the boundary hands over the dropped tally's difference: {tally:?}"
+    );
+    assert_eq!(
+        state.undo.dropped_tally_mismatch, None,
+        "it is handed over once"
+    );
+}
+
+/// CM Design, fix round 2 (review r2, N1 (a)): in one boundary a running
+/// count difference ends the fast attempt while the tally differs as
+/// well. Afterwards each counter reads exactly 1: one fallback and one
+/// tally mismatch. Before the fix the count's error ended the attempt
+/// before the tally was compared, and no tally mismatch was counted.
+#[test]
+fn a_count_difference_that_ends_the_attempt_still_counts_the_tally_difference() {
+    use crate::settle::switch::{with_reserved_tally_shifted, with_running_bytes_shifted};
+    with_path(SettlePath::Fast, || {
+        let mut fx = run();
+        fx.settle_at(days(1));
+        let revision = fx.state().state_revision;
+        pass(&mut fx, SECOND, "g145:both:pass", revision, 3);
+        with_running_bytes_shifted(|| with_reserved_tally_shifted(|| fx.settle_at(days(1))));
+        let diagnostics = fx.run.plugin_host_diagnostics();
+        assert_eq!(
+            resource_settle_fallback_count(diagnostics),
+            1,
+            "one fallback"
+        );
+        assert_eq!(
+            diagnostics.count(
+                crate::PLUGIN_NAME,
+                crate::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC
+            ),
+            1,
+            "one tally mismatch, beside it"
+        );
+        let fallbacks = resource_settle_fallbacks(diagnostics);
+        assert!(
+            fallbacks.iter().all(
+                |fallback| fallback.fast_attempt.contains("running byte count")
+                    && fallback.failure.is_none()
+            ),
+            "the count's difference ended the attempt: {fallbacks:?}"
+        );
+    });
+}
+
+/// Review r2, nit 3 and N1 (b): the tally's own drop site, a sync that
+/// overflows where a read of every reservation does not (`fill`, a
+/// test-only hook, puts the tally's sum on one account at `u64::MAX`). The
+/// sync keeps a difference and drops the tally. At the end compare's own
+/// sync, the difference it keeps is reported, not the overflow.
+#[test]
+fn a_tally_that_overflows_where_the_reservations_read_is_a_difference() {
+    use crate::settle::OperationChecks;
+    let (_, mut state) = lease_reads(SettlePath::Fast);
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    let id = reserve_one(&mut state);
+    let account = state.reservations[&id].account.clone();
+    // At an allocation's sync.
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    state
+        .undo
+        .tally
+        .as_mut()
+        .expect("the tally is kept")
+        .fill(&account);
+    shift_reservation(&mut state, &id, false);
+    let error = state
+        .sync_reserved_tally()
+        .expect_err("the filled tally overflows");
+    assert!(matches!(error, crate::ResourceError::Overflow), "{error}");
+    assert!(state.undo.tally.is_none(), "the failed tally is dropped");
+    let kept = state
+        .undo
+        .dropped_tally_mismatch
+        .clone()
+        .expect("the sync kept a difference");
+    assert!(kept.contains("reservation tally failed"), "{kept}");
+    // A tally built again agrees; the end compares hand over the kept one.
+    shift_reservation(&mut state, &id, true);
+    assert!(state.sync_reserved_tally().expect("the tally builds again"));
+    assert_eq!(
+        state.reserved_tally_difference().expect("the tally reads"),
+        None
+    );
+    let (tally, compared) = state.compare_at_boundary_end();
+    compared.expect("nothing else ends the attempt");
+    assert_eq!(tally, Some(kept), "the kept difference is handed over");
+    // At the end compare's own sync (N1 (b)): the difference, not the
+    // overflow.
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    state
+        .undo
+        .tally
+        .as_mut()
+        .expect("the tally is kept")
+        .fill(&account);
+    shift_reservation(&mut state, &id, false);
+    let (tally, compared) = state.compare_at_boundary_end();
+    compared.expect("the overflow does not end the attempt as itself");
+    assert!(
+        tally
+            .as_deref()
+            .is_some_and(|difference| difference.contains("reservation tally failed")),
+        "the end compare reports the kept difference: {tally:?}"
+    );
+}
+
+/// Review r2, nit 3: the count's own drop site, a count that fails where
+/// the split copy counts (`with_failed_count`, a test-only hook, fails it
+/// once). The count is dropped, the difference kept, and the end compares
+/// report it.
+#[test]
+fn a_count_that_fails_where_the_copy_counts_is_a_difference() {
+    use crate::settle::switch::with_failed_count;
+    let mut state = root();
+    state.settling.checks = crate::settle::OperationChecks::Limits;
+    assert_count(&mut state, "the boundary's count");
+    let error =
+        with_failed_count(|| state.running_root_bytes()).expect_err("the armed count fails");
+    assert!(error.to_string().contains("unit test"), "{error}");
+    assert!(state.undo.running.is_none(), "the failed count is dropped");
+    let kept = state
+        .undo
+        .dropped_count_mismatch
+        .clone()
+        .expect("a difference is kept");
+    assert!(kept.contains("running byte count failed"), "{kept}");
+    assert_count(&mut state, "the count counted again");
+    let (tally, compared) = state.compare_at_boundary_end();
+    assert_eq!(tally, None, "no tally is kept");
+    let error = compared.expect_err("the kept difference ends the attempt");
+    assert!(
+        error.to_string().contains("running byte count failed"),
+        "{error}"
+    );
+}
+
+/// CM Design's missed-note shape (fix round 1), on `state` in the middle of
+/// [`tally_property`]: one write to an active reservation misses its note
+/// (the fault hook), so neither the tally nor the running count reads it.
+/// The per-step compares find the drift at that step; a later write to the
+/// same reservation corrects it, after which the end-of-boundary compares
+/// alone pass. That last part is why the per-step checks exist: drift that
+/// a later write corrects is caught only by them (the debug builds'
+/// per-operation asserts, and this test), never by the release guard.
+/// `false` when `state` has no active reservation yet.
+fn missed_note_then_correcting_write(
+    state: &mut ResourceState,
+    rng: &mut SplitMix,
+    log: &[String],
+) -> bool {
+    use crate::settle::switch::with_missed_note;
+    let active = active_reservations(state);
+    if active.is_empty() {
+        return false;
+    }
+    let id = active[usize::try_from(rng.below(active.len() as u64)).expect("index")].clone();
+    let fail = log.join("\n");
+    assert!(
+        state.sync_reserved_tally().expect("the tally reads"),
+        "the fast path keeps a tally: {fail}"
+    );
+    state
+        .running_root_bytes()
+        .unwrap_or_else(|error| panic!("the count counts: {error}\n{fail}"));
+    with_missed_note(|| shift_reservation(state, &id, false));
+    // The per-step checks themselves find the drift, at the step of the
+    // missed note (review r2, nit 4): the tally's, then the count's.
+    let tally_check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_tally(state, "a missed note");
+    }));
+    assert!(
+        tally_check.is_err(),
+        "the step's tally check finds the drift: {fail}"
+    );
+    let count_check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_count(state, "a missed note")
+    }));
+    assert!(
+        count_check.is_err(),
+        "the step's count check finds the drift: {fail}"
+    );
+    // A later write to the same reservation corrects both, and the
+    // end-of-boundary compares alone would pass.
+    shift_reservation(state, &id, true);
+    assert_eq!(
+        state.compare_reserved_tally().expect("the tally reads"),
+        None,
+        "the correcting write heals the tally: {fail}"
+    );
+    state
+        .compare_running_root_bytes()
+        .unwrap_or_else(|error| panic!("the correcting write heals the count: {error}\n{fail}"));
+    true
+}
+
+/// One random operation on `state` at `at`, under a new key: a pass at the
+/// revision it settles at, a stale pass, a cancel of a demand, or a pass
+/// taken back by a forced room shortage or `NoRoom(RootLimit)`. Returns
+/// what it was and gave, and whether it applied.
+fn random_tally_operation(
+    state: &mut ResourceState,
+    rng: &mut SplitMix,
+    at: SimTime,
+    keys: &mut u64,
+) -> (String, bool) {
+    use crate::undo::{Route, sweep};
+    *keys += 1;
+    let name = format!("g145:tally:{keys}");
+    let requester = rng.pick(&REQUESTERS);
+    let pass = |state: &ResourceState, ahead: u64, limit: u64| ResourceAllocationRequestV1 {
+        operation_key: key(&name),
+        expected_state_revision: plus(state.state_revision, ahead),
+        at,
+        candidate_limit: usize::try_from(limit).expect("limit"),
+    };
+    let (what, result) = match rng.below(6) {
+        0..=2 => {
+            let request = pass(state, 0, 1 + rng.below(3));
+            (
+                format!("pass {name} of {requester}"),
+                state.settle_authorized_allocation(&holder(requester), &request, at),
+            )
+        }
+        3 => {
+            let request = pass(state, 100, 2);
+            (
+                format!("stale pass {name} of {requester}"),
+                state.settle_authorized_allocation(&holder(requester), &request, at),
+            )
+        }
+        4 => {
+            let ids: Vec<ResourceDemandId> = state.demands.keys().cloned().collect();
+            if ids.is_empty() {
+                return ("no demand to cancel".to_owned(), false);
+            }
+            let id = ids[usize::try_from(rng.below(ids.len() as u64)).expect("index")].clone();
+            let revision = state.demands[&id].revision;
+            let expected = if rng.below(4) == 0 {
+                plus(revision, 1)
+            } else {
+                revision
+            };
+            let request = ResourceOperationRequestV1::CancelDemand(ResourceCancelDemandRequestV1 {
+                operation_key: key(&name),
+                demand: id.clone(),
+                expected_demand_revision: expected,
+            });
+            (
+                format!("cancel {id:?} as {name}"),
+                state.settle_operation(&request),
+            )
+        }
+        _ => {
+            let route = rng.pick(&[Route::Room, Route::Limit]);
+            let request = pass(state, 0, 3);
+            let result = sweep::as_copy(|| {
+                sweep::force(route);
+                state.settle_authorized_allocation(&holder(requester), &request, at)
+            });
+            (
+                format!("pass {name} of {requester}, {route:?} forced"),
+                result,
+            )
+        }
+    };
+    let (gave, applied) = settled_as(&result);
+    (format!("{what}: {gave}"), applied)
+}
+
+/// Up to three random operations on `state` at `at`; `None` when one
+/// failed (the plugin drops such an attempt).
+fn random_tally_operations(
+    state: &mut ResourceState,
+    rng: &mut SplitMix,
+    at: SimTime,
+    keys: &mut u64,
+    log: &mut Vec<String>,
+) -> Option<u64> {
+    let mut applied = 0;
+    for _ in 0..=rng.below(3) {
+        let (step, done) = random_tally_operation(state, rng, at, keys);
+        let failed = step.contains("error:");
+        log.push(format!("  {step}"));
+        applied += u64::from(done);
+        if failed {
+            return None;
+        }
+    }
+    Some(applied)
+}
+
+/// One random sequence of `steps` steps from `seed` on the fast path, from
+/// `base`: operations, forks (a clone), a save and restore mid-boundary (an
+/// encoding decoded, its settlement begun again), an output batch's
+/// candidate abandoned or taken in the root's place, a whole-root copy put
+/// back, and new boundaries. The tally must equal a read of every
+/// reservation, and the running count the split copy's, after every step;
+/// every whole-root replacement must drop the tally. From step
+/// `missed_note_from`, when given, the first step with an active
+/// reservation also runs [`missed_note_then_correcting_write`]. Returns the
+/// passes that applied, and whether that shape ran.
+#[allow(clippy::too_many_lines)]
+fn tally_property(
+    base: &ResourceState,
+    seed: u64,
+    steps: usize,
+    missed_note_from: Option<usize>,
+) -> (u64, bool) {
+    use crate::settle::OperationChecks;
+    let mut rng = SplitMix(seed);
+    let mut state = base.clone();
+    state.begin_boundary_settling(OperationChecks::Limits, true);
+    let mut day = 400_i64;
+    let mut keys = 0_u64;
+    let mut applied = 0_u64;
+    let mut log = vec![format!("seed {seed}")];
+    let fail = |log: &[String]| log.join("\n");
+    assert_tally(&mut state, &fail(&log));
+    let mut missed_note = false;
+    let dropped = |state: &ResourceState, log: &[String]| {
+        assert!(
+            state.undo.tally.is_none(),
+            "a whole-root replacement drops the tally: {}",
+            log.join("\n")
+        );
+    };
+    for step in 0..steps {
+        let at = days(day);
+        if missed_note_from.is_some_and(|from| step >= from)
+            && !missed_note
+            && missed_note_then_correcting_write(&mut state, &mut rng, &log)
+        {
+            missed_note = true;
+            log.push("a missed note, then a write that corrects it".to_owned());
+        }
+        match rng.below(11) {
+            0..=4 => {
+                log.push("operations".to_owned());
+                let checkpoint = state.clone();
+                if let Some(done) =
+                    random_tally_operations(&mut state, &mut rng, at, &mut keys, &mut log)
+                {
+                    applied += done;
+                } else {
+                    log.push("  failed: the attempt is dropped".to_owned());
+                    state = checkpoint;
+                }
+            }
+            5 => {
+                log.push("fork".to_owned());
+                state = state.clone();
+                dropped(&state, &log);
+            }
+            6 => {
+                log.push("save and restore mid-boundary".to_owned());
+                let saved = serde_json::to_vec(&state).expect("the root encodes");
+                let mut restored: ResourceState =
+                    serde_json::from_slice(&saved).expect("the root decodes");
+                restored.begin_boundary_settling(OperationChecks::Limits, true);
+                state = restored;
+                dropped(&state, &log);
+            }
+            7 | 8 => {
+                let adopt = rng.below(2) == 0;
+                log.push(if adopt {
+                    "batch taken in the root's place".to_owned()
+                } else {
+                    "batch abandoned".to_owned()
+                });
+                let mut candidate = state.detach_candidate();
+                match random_tally_operations(&mut candidate, &mut rng, at, &mut keys, &mut log) {
+                    Some(done) if adopt => {
+                        assert_tally(&mut candidate, &fail(&log));
+                        applied += done;
+                        state.adopt_candidate(candidate);
+                    }
+                    Some(_) => {
+                        assert_tally(&mut candidate, &fail(&log));
+                        state.abandon_candidate(&mut candidate);
+                        dropped(&state, &log);
+                    }
+                    None => {
+                        state.abandon_candidate(&mut candidate);
+                        dropped(&state, &log);
+                        // The plugin counts a tally difference a drop kept
+                        // in a failed attempt (review r2, N1 (c)): in this
+                        // fault-free test there is none. A count difference
+                        // is not counted when the attempt fails, and the
+                        // count of a half-written candidate may not encode,
+                        // so it is cleared.
+                        assert_eq!(
+                            state.undo.dropped_tally_mismatch,
+                            None,
+                            "no tally difference at the failed batch's drop: {}",
+                            log.join("\n")
+                        );
+                        state.undo.dropped_count_mismatch = None;
+                    }
+                }
+            }
+            9 => {
+                log.push("whole-root copy put back".to_owned());
+                state.undo.hold_copy();
+                let copy = state.clone();
+                let ran = random_tally_operations(&mut state, &mut rng, at, &mut keys, &mut log);
+                if ran.is_some() {
+                    assert_tally(&mut state, &fail(&log));
+                }
+                state.restore_whole(copy);
+                state.undo.release_copy();
+                dropped(&state, &log);
+                if ran.is_none() {
+                    // As for a failed batch: the plugin counts a kept tally
+                    // difference (review r2, N1 (c)), and there is none
+                    // here; a count difference of the half-written root is
+                    // not counted, and is cleared.
+                    assert_eq!(
+                        state.undo.dropped_tally_mismatch,
+                        None,
+                        "no tally difference at the failed put-back's drop: {}",
+                        log.join("\n")
+                    );
+                    state.undo.dropped_count_mismatch = None;
+                }
+            }
+            _ => {
+                day += 1;
+                log.push(format!("new boundary on day {day}"));
+                state.begin_boundary_settling(OperationChecks::Limits, true);
+            }
+        }
+        assert_tally(&mut state, &fail(&log));
+    }
+    (applied, missed_note)
+}
+
+/// Runs [`tally_property`] for `seeds` of `steps` steps; a third of the
+/// seeds on the route a release build takes, and a third with the fault
+/// sweep on. With `missed_note`, each seed also runs the missed-note shape
+/// once, from a step its seed picks, and some seed must have run it.
+/// `CANWU_G145_TALLY_SEED` runs that one seed instead.
+fn assert_tally_property(seeds: impl IntoIterator<Item = u64>, steps: usize, missed_note: bool) {
+    let (_, base) = lease_reads(SettlePath::Fast);
+    let seeds: Vec<u64> = match std::env::var("CANWU_G145_TALLY_SEED") {
+        Ok(seed) => vec![seed.parse().expect("CANWU_G145_TALLY_SEED is a u64")],
+        Err(_) => seeds.into_iter().collect(),
+    };
+    let mut applied = 0;
+    let mut missed_notes = 0;
+    for seed in seeds {
+        let from = missed_note.then(|| usize::try_from(seed % 8).expect("step"));
+        let run = || tally_property(&base, seed, steps, from);
+        let (done, missed) = match seed % 3 {
+            0 => with_release_checks(true, run),
+            1 => crate::undo::sweep::with_sweep(run),
+            _ => run(),
+        };
+        applied += done;
+        missed_notes += u32::from(missed);
+    }
+    assert!(applied > 0, "some passes applied across the seeds");
+    assert!(
+        !missed_note || missed_notes > 0,
+        "the missed-note shape ran on some seed"
+    );
+}
+
+/// G-145, CM Design's property test: twelve fixed seeds of 24 steps, each
+/// step up to three operations.
+#[test]
+fn the_reservation_tally_follows_random_operations_forks_saves_batches_and_copies() {
+    assert_tally_property((0..12).map(|seed| 145_000 + seed), 24, false);
+}
+
+/// CM Design's missed-note shape (fix round 1): six seeds of 24 steps, two
+/// on each route, each running [`missed_note_then_correcting_write`] once.
+#[test]
+fn the_reservation_tally_finds_a_missed_note_at_its_step_and_a_later_write_corrects_it() {
+    assert_tally_property((0..6).map(|seed| 145_100 + seed), 24, true);
+}
+
+/// The longer variant: 128 seeds of 64 steps.
+#[test]
+#[ignore = "long: run by hand"]
+fn the_reservation_tally_follows_random_operations_forks_saves_batches_and_copies_long() {
+    assert_tally_property((0..128).map(|seed| 145_500 + seed), 64, false);
 }

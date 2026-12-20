@@ -46,7 +46,7 @@ resource simulation:
 
 ```toml
 [dependencies]
-canwu-resource = { version = "=0.33.0", optional = true }
+canwu-resource = { version = "=0.34.0", optional = true }
 
 [features]
 resource = ["dep:canwu-resource"]
@@ -1037,10 +1037,11 @@ completion ingress does.
 
 ### Many operations in one boundary
 
-Since 0.33.0 the lifecycle settles one boundary faster: the time for refused
-passes grows in step with their number, and accepted passes are faster but
-not yet linear (the 0.33.0 known limits in `docs/versioning.md`). The plugin
-first tries a fast path:
+Since 0.33.0 the lifecycle settles one boundary on a fast path, and the time
+for refused passes grows in step with their number. Since 0.34.0 an accepted
+pass no longer copies or encodes the live root for each operation, nor walks
+every reservation and demand for each allocation (the last two items below).
+The plugin first tries the fast path:
 
 - after each packet that is not archive maintenance, the hot terminal records
   it left as archive candidates move aside, out of the working root, and a
@@ -1051,7 +1052,19 @@ first tries a fast path:
 - the whole validation of the root runs once, at the end of the boundary,
   after every record moved aside has been taken back;
 - an allocation pass reads its requester's demands from an index built for
-  the boundary and never persisted.
+  the boundary and never persisted;
+- since 0.34.0, each operation keeps an undo log in place of a copy of the
+  live root (the prior value of each key it writes in the record maps, the
+  indexes, and the candidate queues, and a copy of the other, small fields
+  taken at its start), and the byte cap is checked against a running byte
+  count in place of an encoding of the root. A take-back restores what the
+  log noted. The log and count do not affect persistence, hashing or root equality,
+  and a clone, a fork, and a restored root have none;
+- since 0.34.0, an allocation pass sums its requester's open-demand remainder
+  over that index, and reads what the active reservations hold on each
+  account, and how many are active, from a reservation tally kept for the
+  boundary, in place of a walk of every demand and every reservation. The
+  tally is never persisted either.
 
 Recorded results, state, formats, and `RESOURCE_SEMANTIC_HASH` are unchanged.
 If the fast attempt fails in any way, the plugin settles the boundary again
@@ -1088,15 +1101,49 @@ for fallback in canwu_resource::resource_settle_fallbacks(diagnostics) {
 - `fast_attempt` differs between a debug and a release build: a debug build
   ends the fast attempt at the first operation whose whole validation fails,
   and a release build reports the end-of-boundary validation.
+- Since 0.34.0 every build checks the running byte count before discarding
+  it during settlement and checks any retained count after validation.
+  The reference size comes from encoding a copy of the root. A difference ends the fast attempt like any other failure, and
+  `fast_attempt` then reads "the running byte count (…) differs from the
+  encoded root's (…)". The fallback keeps the whole-root copy and the
+  copy-based count, as does the public `ResourceState::apply_operation`.
 
-Known limits. An accepted pass still copies the live root for its rollback and
-encodes it for the byte cap, so accepted passes keep a cost that grows with
-the open demands and live records (G-144). And in a release build only, a
-broken invariant that a later operation of the same boundary repairs commits
-if no operation in between fails its limit check, with nothing recording the
-break; a debug build fails the boundary. Such a break is an engine bug, not
-input a host can send. See
-`docs/proposals/resource-lifecycle-settle-linear.md`.
+Since 0.34.0 one cause of a fallback is also counted by itself. Every build
+checks any retained tally against all reservations after validation and
+before discarding it during settlement. When they
+differ, the fast attempt leaves a second plugin host diagnostic,
+`RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`
+(`canwu.resource.settle_tally_mismatch.v1`, a JSON object of the boundary id,
+its time, and the difference), beside the fallback it then takes:
+
+```rust
+let mismatches = diagnostics.count(
+    canwu_resource::PLUGIN_NAME,
+    canwu_resource::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
+);
+assert_eq!(mismatches, 0);
+```
+
+A quiet run has none, and any one is a stop for review: report it as an
+engine fault. Like the fallback count it is the run's own, is never saved,
+and is exact while `uncounted()` is 0, so add it up across forks and replaced
+runs. The constant's rustdoc says exactly which differences are counted.
+
+Known limits. In a release build only, a broken invariant that a later
+operation of the same boundary repairs commits if no operation in between
+fails its limit check, with nothing recording the break; a debug build fails
+the boundary. Such a break is an engine bug, not input a host can send. The
+comparisons of the running byte count and of the tally catch, in the
+proposal's words, "a drift that lasts until the count (or the tally, below)
+is dropped or the boundary ends"; a drift that a later write to the same key
+corrects within the boundary is caught only by a debug build, which compares
+after every operation. A debug build also checks every take-back and every
+settled operation against a copy of the root, so it may settle a boundary
+with many operations more slowly than a 0.33.0 debug build. A production
+output batch still copies the root once for the batch, and the demand-expiry
+sweep once for the sweep. See
+`docs/proposals/resource-lifecycle-settle-linear.md` and
+`docs/proposals/resource-operation-undo-log.md`.
 
 ## Reports and restore
 
@@ -1361,14 +1408,29 @@ still has read for it, and a filter that answers the duplicate checks for the
   `max_read_bytes`, `max_write_bytes`) is a host choice and never state. The
   default is 16,384 records and no byte limits; `suggested()` is 1,024
   records, 8 MiB read, and 2 MiB written. It is a target, not a bound. Each
-  part's first unit is always taken, and a step sizes a unit by reading it. A
-  step's reads stay within the larger of the limit and what it charged for the
-  units it took, plus the one unit it read and then turned down: a source blob
-  with the lookup paths of its keys, a leaving record with the commit
-  directories and filter pages read to size it, a lookup leaf, or one hot
-  candidate's lookup path. A step that took a unit past the limit takes no
-  further unit, and a step that turned a unit down reads nothing more. Every
-  read is charged exactly.
+  part's first unit is always taken, and a step sizes a unit by reading it. The
+  read charge can exceed the target for that unit or for sizing a unit
+  left for the next step. A prune may also read uncharged sibling pages
+  when checking whether a lookup page can collapse.
+- **What the byte limits cover, since 0.34.0.** `max_read_bytes` bounds the
+  prepare's reads together with the enqueue's read-back: the objects
+  `PreparedResourceArchiveBatchV1::store_and_verify` loads again after it
+  stores them (the new directory, its blobs, membership and temporal pages,
+  the carried blobs, the new lookup pages on the paths of the keys the step
+  archives or carries, and every new filter page). A carry unit's read-back
+  is part of the unit, so the read limit never ends a chunk inside a source
+  blob; a forced first unit carries its read-back whole and can pass the
+  limit by it. `max_write_bytes` is charged the encoded size of what each
+  unit adds: the lookup rewrite is computed from the index pages the prepare
+  read, with no constant for each key, so carry, filter, and opening steps
+  are charged exactly what they write. A prune estimates writes from the pre-prune
+  index and the stored leaf size plus 700 bytes per leaf. It can exceed
+  the write limit. For a step with no forced unit, charged reads plus the
+  read-back, less the unit turned down, stay within the read limit. A budget
+  with no byte limit plans as it did in 0.33.0; with byte limits a step may
+  take fewer units, so the same advance may need more steps and its step
+  boundaries differ from 0.33.0's. See
+  `docs/proposals/resource-archive-step-estimate.md`.
 - **Lookups.** `archived_resource_terminal_record` and
   `archived_resource_operation_outcome` return `ResourceArchivedRecordV1`:
   `Found` from the cut onward, `BehindHorizon(Filtered { request_digest,

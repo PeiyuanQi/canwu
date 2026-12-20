@@ -28,10 +28,12 @@ cd canwu
 cargo run -p canwu-reference-world --example starter
 ```
 
+Once 0.34.0 is released, run `git checkout v0.34.0` inside the clone before `cargo run` to reproduce the output below.
+
 The first build takes a few minutes. The program prints one line:
 
 ```text
-army_location=3 checkpoint=65c9ef4ae180f9a222a15f5896af733323a9582960af187ceaa4f96a86d78ca6
+army_location=3 checkpoint=122d9ceccf642aaa2f500c835ef6ff6aa08e8ea7a98c62d4d22bb3c881cbfaf6
 ```
 
 Territory `3` is Eastwatch, the army's destination. The `checkpoint` value is the checkpoint hash, a hash of the whole simulation state. The run is deterministic, so running it again prints the same hash. The hash includes the engine and plugin versions, so another Canwu version prints a different one.

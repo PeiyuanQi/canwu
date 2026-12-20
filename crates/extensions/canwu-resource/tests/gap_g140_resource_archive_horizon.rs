@@ -2227,9 +2227,19 @@ fn advance_charged(
 
 /// The stall bound of §5 (B4, S26) with `T_r` and `T_w` as the advance's
 /// charged reads and writes, the sums of what each step's prepare charged
-/// (CM Design's ruling on G-140 run 4, 2026-12-11), and `U` given:
+/// (CM Design's ruling on G-140 run 4, 2026-12-11), and `U` given. `T_r` is
+/// the reads plus the read-back, which the read limit bounds together
+/// (G-140 hardening H1; CM Design, 2026-12-18):
 /// `⌈|R_open| / m⌉ + ⌈2·T_r / B_r⌉ + ⌈2·T_w / B_w⌉ + 2·U + 1`, a byte term
 /// only with its limit set. Prints each step's charge.
+///
+/// The callers' `U` counts stored blobs and filter pages over a quarter of
+/// the limit. Under H1 a unit of §5 is "larger than a quarter of the limit"
+/// when its reads plus read-back pass it, which that count leaves out (a
+/// carry unit's key paths and every unit's read-back), so `U` can fall
+/// short. The bound then holds by the margin of the `T_r` term, which counts
+/// those bytes and each step's declined unit, not by proof (code review
+/// h1h2 r2, n2).
 fn stall_bound(
     r_open: usize,
     budget: ResourceArchiveStepBudgetV1,
@@ -2238,14 +2248,18 @@ fn stall_bound(
 ) -> usize {
     for (index, estimate) in estimates.iter().enumerate() {
         println!(
-            "step {index}: charged read {}, write {}, forced {}, declined {}",
+            "step {index}: charged read {}, read-back {}, write {}, forced {}, declined {}",
             estimate.read_bytes,
+            estimate.read_back_bytes,
             estimate.write_bytes,
             estimate.forced,
             estimate.declined_read_bytes
         );
     }
-    let read: u64 = estimates.iter().map(|estimate| estimate.read_bytes).sum();
+    let read: u64 = estimates
+        .iter()
+        .map(|estimate| estimate.read_bytes + estimate.read_back_bytes)
+        .sum();
     let written: u64 = estimates.iter().map(|estimate| estimate.write_bytes).sum();
     let term = |total: u64, limit: Option<u64>| {
         limit.map_or(0, |limit| (2 * total).div_ceil(limit) as usize)
@@ -2622,13 +2636,16 @@ fn a_carry_larger_than_one_commit_is_written_in_chunks() {
         max_write_bytes: None,
     };
     let objects = bounded.store.resource_objects();
-    // U over-counted as every blob and filter page in the store over a
-    // quarter of the read limit. T_r is what §5 counts: the bytes the
-    // advance's steps charged as read (source and leaving blobs, the
-    // commit directories, the carried keys' lookup paths, the filter pages
-    // the build's inserts read, the opening's lookups), not the stored
-    // objects, which leave out every page read again by a later step (CM
-    // Design's ruling on G-140 run 4, 2026-12-11).
+    // U counted as every blob and filter page in the store over a quarter
+    // of the read limit. That leaves out a carry unit's key paths and every
+    // unit's read-back, so it can fall short of §5's units under H1; the
+    // bound holds by the margin of the T_r term, not by proof (see
+    // `stall_bound`). T_r is what §5 counts: the bytes the advance's steps
+    // charged as read (source and leaving blobs, the commit directories,
+    // the carried keys' lookup paths, the filter pages the build's inserts
+    // read, the opening's lookups) and as read back (G-140 hardening H1),
+    // not the stored objects, which leave out every page read again by a
+    // later step (CM Design's ruling on G-140 run 4, 2026-12-11).
     let oversized = [
         RESOURCE_ARCHIVE_BLOB_NAMESPACE,
         RESOURCE_ARCHIVE_FILTER_PAGE_NAMESPACE,
@@ -3294,6 +3311,31 @@ fn read_bytes(loads: &ObjectLoads, objects: &BTreeMap<String, BTreeMap<String, V
         .sum()
 }
 
+/// Bytes of the budget-counted loads in `loads` of objects that were not in
+/// `objects` (the store before the step): what a step's enqueue read back
+/// of the objects it stored (G-140 hardening H1).
+fn read_back_bytes(
+    loads: &ObjectLoads,
+    objects: &BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    store: &Store,
+) -> u64 {
+    loads
+        .iter()
+        .filter(|((namespace, id), _)| {
+            BUDGET_NAMESPACES.contains(&namespace.as_str())
+                && objects
+                    .get(namespace)
+                    .is_none_or(|ids| !ids.contains_key(id))
+        })
+        .map(|((namespace, id), count)| {
+            count
+                * store
+                    .get(namespace, id)
+                    .map_or(0, |bytes| bytes.len() as u64)
+        })
+        .sum()
+}
+
 /// The filter keys an advance has built so far: the staged count while one
 /// is open, else the filter in force.
 fn filter_keys(horizon: &ResourceArchiveHorizonStateV1) -> u64 {
@@ -3308,10 +3350,11 @@ fn filter_keys(horizon: &ResourceArchiveHorizonStateV1) -> u64 {
 /// filter keys. `None` when nothing is due.
 /// - Read, on every step (CM Design ruling, G-140 run 4 point 3, (a),
 ///   2026-12-11): the bytes its prepare read (distinct blobs, lookup and
-///   filter pages) are at most `limit` plus the one unit it turned down
-///   (read to size it, then left). A step that took a unit over the budget
-///   (`forced`, the progress rule) may read that unit whole: its bound is
-///   what it charged for the units it took, if over `limit`.
+///   filter pages) and its enqueue read back (G-140 hardening H1, CM
+///   Design, 2026-12-18) are at most `limit` plus the one unit it turned
+///   down (read to size it, then left). A step that took a unit over the
+///   budget (`forced`, the progress rule) may read that unit whole: its
+///   bound is what it charged for the units it took, if over `limit`.
 /// - Written, unless the step took one unit alone: at most `limit`.
 fn budgeted_step(fx: &mut Fx<CompactedCanwu>, open: bool, limit: u64) -> Option<Step> {
     let objects = fx.store.resource_objects();
@@ -3340,6 +3383,7 @@ fn budgeted_step(fx: &mut Fx<CompactedCanwu>, open: bool, limit: u64) -> Option<
     fx.store.take_host_loads();
     let step = fx.apply_step(prepared);
     assert!(step.applied(), "{:?}", step.receipt.horizon_refusal);
+    let back = read_back_bytes(&fx.store.take_host_loads(), &objects, &fx.store);
     let written = written_bytes(&objects, &fx.store);
     let after = fx.horizon().expect("horizon");
     let built = filter_keys(&after).saturating_sub(filter_keys(&before));
@@ -3353,17 +3397,20 @@ fn budgeted_step(fx: &mut Fx<CompactedCanwu>, open: bool, limit: u64) -> Option<
         + pruned
         + built as usize;
     println!(
-        "step: read {read}, wrote {written} bytes, {units} units (carried {}, selected {}, \
-         pruned {pruned}, built {built}); charged read {}, write {}, forced {}, declined {} \
-         bytes",
+        "step: read {read}, read back {back}, wrote {written} bytes, {units} units (carried {}, \
+         selected {}, pruned {pruned}, built {built}); charged read {}, read-back {}, write {}, \
+         forced {}, declined {} bytes",
         step.prepared.carried.len(),
         step.prepared.selected.len(),
         estimate.read_bytes,
+        estimate.read_back_bytes,
         estimate.write_bytes,
         estimate.forced,
         estimate.declined_read_bytes,
     );
-    let taken = estimate.read_bytes - estimate.declined_read_bytes;
+    // The read limit bounds the prepare's reads and the enqueue's
+    // read-back together (G-140 hardening H1).
+    let taken = estimate.read_bytes + estimate.read_back_bytes - estimate.declined_read_bytes;
     if !estimate.forced {
         assert!(
             taken <= limit,
@@ -3372,8 +3419,9 @@ fn budgeted_step(fx: &mut Fx<CompactedCanwu>, open: bool, limit: u64) -> Option<
     }
     let allowed = limit.max(taken) + estimate.declined_read_bytes;
     assert!(
-        read <= allowed,
-        "a step of {units} units read {read} bytes, over {allowed} (limit {limit}, declined {})",
+        read + back <= allowed,
+        "a step of {units} units read {read} and read back {back} bytes, over {allowed} \
+         (limit {limit}, declined {})",
         estimate.declined_read_bytes
     );
     // Once a forced step's charge is past the read limit it takes no
@@ -3685,8 +3733,11 @@ fn a_close_in_steps_keeps_each_step_within_byte_limits_that_bind() {
 /// queued before the open, a candidate limit of 4,096 and the smallest
 /// byte budget, the advance still closes within the stall bound of §5
 /// (`T_r` and `T_w` as the bytes the steps charged as read and written, as
-/// §5 counts them, CM Design's ruling on G-140 run 4; `U` over-counted as
-/// every blob and filter page in the store over a quarter of the limit).
+/// §5 counts them, CM Design's ruling on G-140 run 4; `U` counted as every
+/// blob and filter page in the store over a quarter of the limit, which
+/// leaves out a unit's key paths and read-back under H1, so the bound holds
+/// by the `T_r` term's margin, not by proof; here `max_records` 64 limits
+/// each carry step before the byte limits do).
 ///
 /// The bound alone cannot catch a prepare that fills `selected` before the
 /// advance's units (code review r2, m5): the summed charges grow with the

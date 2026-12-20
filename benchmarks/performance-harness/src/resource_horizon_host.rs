@@ -139,6 +139,36 @@ struct Counters {
     /// While set, the ids of loaded source blobs are collected.
     track_blobs: AtomicBool,
     blobs: Mutex<BTreeSet<String>>,
+    /// While set, the bytes written and read back by object kind
+    /// (harness-only attribution of a step's enqueue).
+    kinds: Mutex<Option<KindWindow>>,
+    /// Whether a kind window is open: checked before taking `kinds`, so
+    /// that loads outside a window (the prepare's) take no lock.
+    kinds_open: AtomicBool,
+}
+
+/// The objects written since [`MemoryStore::begin_kinds`], and the bytes
+/// written and read back by kind.
+#[derive(Default)]
+struct KindWindow {
+    written_ids: BTreeSet<(String, String)>,
+    bytes: KindBytes,
+}
+
+/// A step enqueue's store traffic by object kind (the namespace without its
+/// `canwu.resource.archive.` prefix): the bytes it wrote, and the bytes it
+/// loaded of objects it had written itself (the read-back).
+#[derive(Clone, Debug, Default)]
+pub struct KindBytes {
+    pub written: BTreeMap<String, u64>,
+    pub read_back: BTreeMap<String, u64>,
+}
+
+fn kind_of(namespace: &str) -> String {
+    namespace
+        .strip_prefix("canwu.resource.archive.")
+        .unwrap_or(namespace)
+        .to_owned()
 }
 
 /// An in-memory archive store, shared by the host and (as the run's
@@ -184,6 +214,30 @@ impl MemoryStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len() as u64
+    }
+
+    /// Starts counting written and read-back bytes by object kind, from
+    /// empty.
+    pub fn begin_kinds(&self) {
+        *self
+            .counters
+            .kinds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(KindWindow::default());
+        self.counters.kinds_open.store(true, Ordering::Relaxed);
+    }
+
+    /// Stops counting and returns the bytes by kind since
+    /// [`Self::begin_kinds`].
+    pub fn end_kinds(&self) -> KindBytes {
+        self.counters.kinds_open.store(false, Ordering::Relaxed);
+        self.counters
+            .kinds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map(|window| window.bytes)
+            .unwrap_or_default()
     }
 
     /// Calls `visit` with every stored object, in (namespace, id) order.
@@ -236,6 +290,22 @@ impl MemoryStore {
             counters
                 .loaded_bytes
                 .fetch_add(value.len() as u64, Ordering::Relaxed);
+            if counters.kinds_open.load(Ordering::Relaxed)
+                && let Some(window) = counters
+                    .kinds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_mut()
+                && window
+                    .written_ids
+                    .contains(&(namespace.to_owned(), object_id.to_owned()))
+            {
+                *window
+                    .bytes
+                    .read_back
+                    .entry(kind_of(namespace))
+                    .or_default() += value.len() as u64;
+            }
         }
         value
     }
@@ -261,6 +331,19 @@ impl ResourceArchiveStore for MemoryStore {
         self.counters
             .written_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if self.counters.kinds_open.load(Ordering::Relaxed)
+            && let Some(window) = self
+                .counters
+                .kinds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+        {
+            window
+                .written_ids
+                .insert((namespace.to_owned(), object_id.to_owned()));
+            *window.bytes.written.entry(kind_of(namespace)).or_default() += bytes.len() as u64;
+        }
         self.objects
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -485,22 +568,67 @@ pub struct StepRecord {
     pub enqueue_read_bytes: u64,
     pub enqueue_written_bytes: u64,
     pub enqueue_blob_loads: u64,
+    /// The enqueue's written and read-back bytes by object kind
+    /// (harness-only attribution).
+    pub by_kind: KindBytes,
     /// The bytes the prepare charged the step as read and written: its own
     /// estimate (CM Design's D4), printed beside the measured
     /// `enqueue_read_bytes` and `enqueue_written_bytes` so an estimate that
     /// undercounts shows.
     pub estimated_read_bytes: u64,
     pub estimated_write_bytes: u64,
+    /// The read-back the prepare charged against the read limit (G-140
+    /// hardening H1), printed beside the measured read-back
+    /// (`by_kind.read_back`).
+    pub estimated_read_back_bytes: u64,
     /// Whether the prepare took a unit that did not fit what the budget had
     /// left (the progress rule: a forced carry chunk, build or prune unit,
     /// or an opening's line search over the budget). Its time counts
     /// against the 100 ms line like any step's (CM Design's D2 (5)).
     pub forced: bool,
-    /// Whether the enqueue read or wrote past the budget's byte limits: a
-    /// step with one unit larger than what the budget had left.
-    pub oversized: bool,
+    /// The bytes the prepare read to size the one unit it turned down, and
+    /// the unit's kind (`None` when it turned none down): charged in
+    /// `estimated_read_bytes`, the one excess the read rule allows.
+    pub declined_read_bytes: u64,
+    pub declined_unit: Option<String>,
+    /// Whether the enqueue's own measured read or write passed a byte
+    /// limit. Not a forced unit (see `forced`): the enqueue reads its
+    /// check's re-reads and the read-back, which the rule bounds by the
+    /// prepare's charge plus the declined unit; `read_split` splits a read
+    /// past the limit.
+    pub enqueue_over_limit: bool,
+    /// For an enqueue read past the read limit: the part within the charge
+    /// for the units taken, the part within the declined unit's sizing
+    /// read, and any other part (CM Design, 2026-12-18: a nonzero `other`
+    /// is a finding for CM Design).
+    pub read_split: Option<ReadSplit>,
     pub applied: bool,
     pub refusal: Option<String>,
+}
+
+/// An enqueue read past the read limit, split: `charged` up to what the
+/// prepare charged for the units it took (their reads and read-back),
+/// `declined` up to the turned-down unit's sizing read, `other` the rest.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadSplit {
+    pub charged: u64,
+    pub declined: u64,
+    pub other: u64,
+}
+
+impl ReadSplit {
+    /// Splits `read` against a charge of `taken` and a declined read of
+    /// `declined`.
+    #[must_use]
+    pub fn of(read: u64, taken: u64, declined: u64) -> Self {
+        let charged = read.min(taken);
+        let declined = (read - charged).min(declined);
+        Self {
+            charged,
+            declined,
+            other: read - charged - declined,
+        }
+    }
 }
 
 impl StepRecord {
@@ -520,10 +648,21 @@ impl StepRecord {
             "enqueue_read_bytes": self.enqueue_read_bytes,
             "enqueue_written_bytes": self.enqueue_written_bytes,
             "enqueue_blob_loads": self.enqueue_blob_loads,
+            "written_by_kind": self.by_kind.written,
+            "read_back_by_kind": self.by_kind.read_back,
             "estimated_read_bytes": self.estimated_read_bytes,
             "estimated_write_bytes": self.estimated_write_bytes,
+            "estimated_read_back_bytes": self.estimated_read_back_bytes,
+            "measured_read_back_bytes": self.by_kind.read_back.values().sum::<u64>(),
             "forced": self.forced,
-            "oversized_unit": self.oversized,
+            "declined_read_bytes": self.declined_read_bytes,
+            "declined_unit": self.declined_unit,
+            "enqueue_over_limit": self.enqueue_over_limit,
+            "read_split": self.read_split.map(|split| json!({
+                "charged": split.charged,
+                "declined": split.declined,
+                "other": split.other,
+            })),
             "applied": self.applied,
             "refusal": self.refusal,
         })
@@ -1366,23 +1505,34 @@ impl Host {
             });
         }
         let traffic = self.store.traffic();
+        self.store.begin_kinds();
         let started = Instant::now();
-        let receipt = enqueue_resource_archive(&mut self.run, &prepared, &self.store)?;
+        let receipt = enqueue_resource_archive(&mut self.run, &prepared, &self.store);
         let enqueue_ms = milliseconds(started);
+        let by_kind = self.store.end_kinds();
+        let receipt = receipt?;
         let enqueue_traffic = self.store.traffic().since(traffic);
         self.run.settle_boundary(BoundaryRequest::at(at))?;
         let (applied, refusal) = self.disposition(&receipt)?;
         self.acks.push(receipt);
-        let oversized = self
+        let read_over = self
             .config
             .budget
             .max_read_bytes
-            .is_some_and(|limit| enqueue_traffic.loaded_bytes > limit)
+            .is_some_and(|limit| enqueue_traffic.loaded_bytes > limit);
+        let enqueue_over_limit = read_over
             || self
                 .config
                 .budget
                 .max_write_bytes
                 .is_some_and(|limit| enqueue_traffic.written_bytes > limit);
+        let read_split = read_over.then(|| {
+            ReadSplit::of(
+                enqueue_traffic.loaded_bytes,
+                (estimate.read_bytes - estimate.declined_read_bytes) + estimate.read_back_bytes,
+                estimate.declined_read_bytes,
+            )
+        });
         let record = StepRecord {
             day: self.day,
             opens: step.open.is_some(),
@@ -1400,10 +1550,15 @@ impl Host {
             enqueue_read_bytes: enqueue_traffic.loaded_bytes,
             enqueue_written_bytes: enqueue_traffic.written_bytes,
             enqueue_blob_loads: enqueue_traffic.blob_loads + prepare_traffic.blob_loads,
+            by_kind,
             estimated_read_bytes: estimate.read_bytes,
             estimated_write_bytes: estimate.write_bytes,
+            estimated_read_back_bytes: estimate.read_back_bytes,
             forced: estimate.forced,
-            oversized,
+            declined_read_bytes: estimate.declined_read_bytes,
+            declined_unit: estimate.declined_unit.map(|unit| format!("{unit:?}")),
+            enqueue_over_limit,
+            read_split,
             applied,
             refusal,
         };

@@ -188,18 +188,29 @@ assert_eq!(continued.checkpoint_hash(), canwu.checkpoint_hash());
 ## 版本与存档兼容
 
 :::note
-参伍 0.33.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 5。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.33.0 引擎只能加载 0.33.0 写出的存档。0.32.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
+参伍 0.34.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 5。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.34.0 引擎只能加载 0.34.0 写出的存档。0.33.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
 :::
 
-参伍 0.33.0 是次版本，包含三组改动：生产的恢复检查可以在两种运行句柄上运行；资源归档的查找在一个边界之内会留住读到的内容；一个边界里的资源操作很多时结算更快：被拒绝的分配，耗时不再按次数的平方增长；被接受的分配变快了，但还不是线性的。它没有改变任何引擎格式编号、任何插件保存的格式，也没有改变任何插件的语义哈希。请固定 `=0.33.0` 并重新写出存档；存档记录了精确的引擎版本，所以 0.32.0 写出的存档都不能加载：
+**请把所有参伍 crate 的版本都固定为 `=0.34.0`，并重新写出存档。** 存档记录了精确的引擎版本，所以 0.34.0 无法加载 0.33.0 的存档。引擎格式编号、插件的存档格式和语义哈希都不变。受支持的对外 API 保持源码兼容。
 
-- **在恢复出来的运行上检查生产状态。** `validate_production_runtime` 和 `validate_production_runtime_with_archives` 接受两种运行句柄；同一份存档，在原来的运行上和在接续检查点恢复出来的紧凑运行上得到同样的结论。请在恢复出来的句柄上运行这项检查，并用 `CompactedCanwu::from_continuation_checkpoint_verified` 或它的 JSON 形式恢复：恢复出来的运行在切点之前的事故凭证靠接续哈希保证，而只有这两个函数会把它与你保存的哈希比对。见[资源与生产](/architecture/resources-production/#随机性持久化与重放)。
-- **现在会被拒绝的加载。** 生产插件激活时，没有任何已提交的边界判定过的事故凭证会被拒绝，所以初始场景里不能预置事故凭证。如果恢复出来的运行仍保存着判定凭证的那个边界，来源版本不是由这个边界写出的凭证，以及抽样不是由这个边界做出的凭证，同样会被拒绝。每种拒绝都是 `InvalidDomainRecord`。0.33.0 自己写出的存档不会因此被拒绝。
-- **需要修改的代码。** 自己实现了 `CanwuRun` 的类型要补上九个方法：`domain_record_version`、`knowledge`、`boundaries`、`command_attempts`、`random_draws`、`decision_ticket`、`decision_trace`、`continuation_base` 和 `evidence_exists`。自己的插件如果包装了另一个插件，要转发新增的 `SimulationPlugin::validate_activation_in`，否则被包装插件的激活检查会失效，而且不会报错。除此之外没有别的改动会让编译失败。
-- **两个要检查的数。** 资源插件如果不得不用较慢的路径把某个边界重新结算一遍，会给上层应用留下一条[插件诊断](/architecture/settlement/#插件诊断)。请确认 `resource_settle_fallback_count(run.plugin_host_diagnostics())` 和 `run.plugin_host_diagnostics().uncounted()` 都是 0。这些诊断不随存档保存，恢复得到的运行和派生分支都没有任何诊断，所以请在丢弃或替换一个运行之前读取。见[同一边界内的大量操作](/architecture/resources-production/#同一边界内的大量操作)。
-- **内存。** 一个边界里的归档查找会把读到的内容留到边界结束，最多 32 MiB，不含过滤器缓存；一次命令准入、一个边界之外的视图也可以各自再留这么多。
+参伍 0.34.0 加快了同一结算边界内大量资源操作被接受时的结算。快速路径省去了每次操作对活动根的复制和编码，也省去了每次分配对全部资源预留和需求的遍历。[归档上限步](/architecture/resources-production/#资源归档的归档上限)的预算计算方式也有变化。
 
-存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.33.0 条目。
+- **要检查的数。** 请继续确认 `resource_settle_fallback_count(run.plugin_host_diagnostics())` 和 `run.plugin_host_diagnostics().uncounted()` 都是 0。这两个数都不随存档保存，恢复得到的运行和派生分支都从零开始，所以请在丢弃或替换一个运行之前读取，也读取每个派生分支的数，再把它们加起来。见[同一边界内的大量操作](/architecture/resources-production/#同一边界内的大量操作)。
+- **多一个要检查的数。** 请照同样的办法确认 `run.plugin_host_diagnostics().count(canwu_resource::PLUGIN_NAME, canwu_resource::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC)` 是 0。它统计的是资源插件发现有效预留汇总出错的次数；大于 0 就说明引擎有错误，请报告。
+- **设置了字节限制的归档上限步。** 如果上层应用设置了 `max_read_bytes` 或 `max_write_bytes`，一步取走的单元现在可能变少：引擎存入对象后为校验而回读的字节也计入读取限制。写入量按编码后的大小计算，修剪步仍用估计值。所以同一轮推进可能需要更多步，各步所在的边界也会和 0.33.0 不同。请确认一轮推进和随后的修剪仍然能在下一轮推进之前结束；如果你的测试固定了某个设置了字节限制的推进的步数或摘要，请重新记录。不设字节限制的预算，排步方式和以前一样。
+- **调试构建。** 调试构建会把每个资源操作与根的一份副本比对，所以在你的调试测试里，资源操作很多的边界可能比在 0.33.0 上结算得更慢。
+
+存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.34.0 条目。
+
+0.34.0 之前的次版本参伍 0.33.0 包含三组改动：生产的恢复检查开始可以在两种运行句柄上运行；资源归档的查找开始在一个边界之内留住读到的内容；一个边界里的资源操作很多时结算更快：被拒绝的分配，耗时不再按次数的平方增长；被接受的分配变快了，但当时还不是线性的。它没有改变任何引擎格式编号、任何插件保存的格式，也没有改变任何插件的语义哈希；存档记录了精确的引擎版本，所以 0.32.0 写出的存档当时都不能加载。
+
+`validate_production_runtime` 和 `validate_production_runtime_with_archives` 开始接受两种运行句柄；同一份存档，在原来的运行上和在接续检查点恢复出来的紧凑运行上得到同样的结论。上层应用当时要在恢复出来的句柄上运行这项检查，并用 `CompactedCanwu::from_continuation_checkpoint_verified` 或它的 JSON 形式恢复：恢复出来的运行在切点之前的事故凭证靠接续哈希保证，而只有这两个函数会把它与上层应用保存的哈希比对（见[资源与生产](/architecture/resources-production/#随机性持久化与重放)）。
+
+生产插件激活时，开始拒绝没有任何已提交的边界判定过的事故凭证，所以初始场景里不能再预置事故凭证；如果恢复出来的运行仍保存着判定凭证的那个边界，来源版本不是由这个边界写出的凭证，以及抽样不是由这个边界做出的凭证，同样被拒绝。每种拒绝都是 `InvalidDomainRecord`；0.33.0 自己写出的存档不会因此被拒绝。
+
+自己实现了 `CanwuRun` 的类型当时要补上九个方法：`domain_record_version`、`knowledge`、`boundaries`、`command_attempts`、`random_draws`、`decision_ticket`、`decision_trace`、`continuation_base` 和 `evidence_exists`。包装了另一个插件的插件当时要转发新增的 `SimulationPlugin::validate_activation_in`，否则被包装插件的激活检查会失效，而且不会报错；除此之外没有别的改动会让编译失败。
+
+资源插件开始在不得不用较慢的路径把某个边界重新结算一遍时，给上层应用留下一条[插件诊断](/architecture/settlement/#插件诊断)；上层应用开始在丢弃或替换一个运行之前确认 `resource_settle_fallback_count(run.plugin_host_diagnostics())` 和 `run.plugin_host_diagnostics().uncounted()` 都是 0，因为这些诊断不随存档保存，恢复得到的运行和派生分支都没有任何诊断（见[同一边界内的大量操作](/architecture/resources-production/#同一边界内的大量操作)）。一个边界里的归档查找开始把读到的内容留到边界结束，最多 32 MiB，不含过滤器缓存；一次命令准入、一个边界之外的视图也可以各自再留这么多。存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.33.0 条目。
 
 0.33.0 之前的次版本参伍 0.32.0 包含一组改动：资源归档可以设置[归档上限](/architecture/resources-production/#资源归档的归档上限)。它没有改变任何引擎格式编号。资源插件改变了保存的内容，包括它在内的四个插件改变了自身的标识，所以注册了这四个插件中任何一个的运行，即使引擎版本相同，也不能加载 0.31.0 的存档。资源插件的状态格式改为 10，用来保存归档上限的状态：格式 9 的资源根会以 `InvalidDomainRecord` 被拒绝，没有迁移途径；没有设置 `ResourceLimitsV1::archive_horizon` 的运行，资源的各种编码里不会多出任何键，但写出的格式编号同样是新的。资源插件、生产插件，以及参考整合包 `canwu-economy-reference` 和 `canwu-force-supply-reference` 的语义哈希都变了。每次运行，资源插件都登记为归档 `canwu-resource/archive` 的属主，另外三个插件登记为它的归档引用声明参与方，所以无论运行是否设置这个限制，它们的标识都改变了。`archived_resource_terminal_record` 和 `archived_resource_operation_outcome` 不再返回 `Option`，改为返回 `ResourceArchivedRecordV1`（`Found`、`BehindHorizon` 或 `Absent`），原来读取 `Some` 的地方当时要改为调用 `found()` 或 `as_found()`。用结构体字面量构造 `ResourceLimitsV1`、`PreparedResourceArchiveBatchV1`、`VerifiedResourceArchiveCommitV1` 和 `PluginDescriptor`，以及资源归档的查找条目、目录和维护凭证的代码，当时要补上新字段；`ResourceState` 新增了公开字段 `archive_horizon`；对 `ResourceError` 的穷尽匹配要补上 `ArchiveBehindHorizon` 分支。要启用归档上限的上层应用，在激活时设置这个限制，并按[资源归档的归档上限](/architecture/resources-production/#资源归档的归档上限)一节的步骤操作；清理规则见[平行现实](#平行现实)。存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.32.0 条目。
 

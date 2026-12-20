@@ -28,12 +28,16 @@ mod lease;
 mod model;
 mod plugin;
 mod query;
+mod reserved_tally;
 mod root;
+mod root_bytes;
+mod running_bytes;
 mod runtime;
 mod settle;
 #[cfg(test)]
 mod settle_tests;
 mod skip;
+mod undo;
 
 pub use archive::*;
 pub use filter::{
@@ -51,8 +55,8 @@ pub use query::*;
 pub use root::*;
 pub use runtime::*;
 pub use settle::{
-    RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC, ResourceSettleFallback, resource_settle_fallback_count,
-    resource_settle_fallbacks,
+    RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC, RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
+    ResourceSettleFallback, resource_settle_fallback_count, resource_settle_fallbacks,
 };
 pub use skip::*;
 

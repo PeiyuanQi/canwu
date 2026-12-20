@@ -73,7 +73,7 @@ A draw made in the current boundary becomes retained evidence only when that bou
 
 ### Retries after evidence is sealed
 
-An exact retry, with the same address, evidence reference, bound, and purpose, returns the recorded draw whatever has become of the evidence it cites. A run that sealed its evidence with `seal_evidence` therefore answers a retry exactly as its unsealed replay does. A request that differs from the recorded draw fails with `RandomOperationConflict`.
+Until the draw retires, an exact retry with the same address, evidence reference, bound, and purpose returns the recorded draw whatever has become of the evidence it cites. A run that sealed its evidence with `seal_evidence` therefore answers a retry exactly as its unsealed replay does. Before retirement, reusing that address with a different evidence reference, bound, or purpose fails with `RandomOperationConflict`.
 
 Only a fresh draw needs its operation evidence to exist at the reader's cut: retained evidence, or evidence produced earlier in the same boundary. If your system may draw an address for the first time after a seal, cite evidence that survives one, such as the initial-scenario version of a record or evidence newer than the seal. When a fresh draw is refused with `InvalidRandomOperationEvidence`, return the error so that the boundary fails. A handler that swallows the error settles a boundary that the run's own exact replay rejects, because the replay still holds the evidence and makes the draw.
 

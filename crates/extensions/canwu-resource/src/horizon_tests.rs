@@ -746,6 +746,360 @@ fn a_build_step_charges_exactly_what_it_reads() {
     assert!(builds >= 1, "{builds} build steps after the opening");
 }
 
+/// G-140 hardening H1 (CM Design, 2026-12-18): a step's read-back charge
+/// is exactly what its enqueue reads back. An advance that cuts 6,000
+/// leaving records and carries 1,500 pinned ones, and the prune pass its
+/// close opens, run at the smallest byte budget; for each step, the
+/// read-back the prepare charged (`read_back_bytes`) equals the bytes
+/// `store_and_verify` loads from a copy of the store once it has stored
+/// the step: the new directory, its blobs, membership and temporal pages,
+/// the carried blobs, the new lookup pages on the paths of the keys the
+/// step archives or carries, and the new filter pages. The opening, carry
+/// chunks, filter builds and prune steps are all checked. A read-back left
+/// uncharged, charged as the bytes written (a split leaf's pages that hold
+/// no added key are written, never read back), or sized on the index
+/// before a prune edits it, fails here.
+#[test]
+fn a_step_charges_exactly_what_its_enqueue_reads_back() {
+    let mut fx = opted(1193);
+    fx.settle_at(days(1));
+    let mut keys = Vec::new();
+    let mut batch = 0;
+    while keys.len() < 6_000 {
+        let count = (6_000 - keys.len()).min(200);
+        keys.extend(fx.allocate_batch(&format!("read-back:{batch}"), count));
+        fx.commit_all();
+        batch += 1;
+    }
+    // Pinned before the first line is drawn, so the cutting advance
+    // carries them.
+    let pins: Vec<(String, String)> = keys[..1_500]
+        .iter()
+        .map(|key| {
+            (
+                pin_of(&crate::ResourceTerminalRecordKeyV1::Outcome(key.clone())),
+                "read-back".to_owned(),
+            )
+        })
+        .collect();
+    fx.set_pins(&pins);
+    at_the_cutting_advance(&mut fx, &[]);
+    fx.budget = ResourceArchiveStepBudgetV1 {
+        max_records: 1_024,
+        max_read_bytes: Some(crate::MIN_RESOURCE_ARCHIVE_STEP_BYTES),
+        max_write_bytes: Some(crate::MIN_RESOURCE_ARCHIVE_STEP_BYTES),
+    };
+    let mut kinds = BTreeSet::new();
+    let mut open = true;
+    loop {
+        let state = fx.state();
+        let pins = fx.run.pins();
+        let Some((prepared, estimate)) = state
+            .prepare_resource_archive_horizon_estimated(
+                fx.candidate_limit,
+                fx.budget,
+                open,
+                &fx.store,
+                fx.now(),
+                None,
+                &pins,
+            )
+            .expect("prepare a horizon step")
+        else {
+            break;
+        };
+        let scratch = fx.store.deep_copy();
+        prepared
+            .store_and_verify(&scratch)
+            .expect("the step verifies");
+        let read_back: u64 = scratch
+            .take_host_loads()
+            .iter()
+            .map(|((namespace, id), loads)| {
+                loads
+                    * scratch
+                        .get(namespace, id)
+                        .map_or(0, |bytes| bytes.len() as u64)
+            })
+            .sum();
+        let step = prepared.horizon.as_ref().expect("a horizon step");
+        let kind = if step.open.is_some() {
+            "open"
+        } else if step.prune_walk.is_some() {
+            "prune"
+        } else if !prepared.carried.is_empty() {
+            "carry"
+        } else if step.build.is_some() {
+            "filter"
+        } else {
+            "other"
+        };
+        assert_eq!(
+            estimate.read_back_bytes, read_back,
+            "a {kind} step charged {} bytes of read-back for {read_back} read back \
+             ({estimate:?})",
+            estimate.read_back_bytes
+        );
+        kinds.insert(kind);
+        let step = fx.apply_step(prepared);
+        assert!(step.applied(), "{:?}", step.receipt.horizon_refusal);
+        open = false;
+    }
+    for kind in ["open", "carry", "filter", "prune"] {
+        assert!(kinds.contains(kind), "no {kind} step among {kinds:?}");
+    }
+}
+
+/// Names for the S1 advance: seven names whose key digests share a
+/// three-nibble prefix that no key in `taken` starts with, and two more
+/// under that prefix whose fourth nibbles none of the seven has, in at
+/// most six fourth nibbles in all. Returns the seven and the two.
+///
+/// Archived first, the seven fill one leaf of the index with 7 entries.
+/// Selected in one step, the first of the two makes it 8 and the second
+/// splits it 16 ways: the split leaves the seven's pages, which hold no
+/// added key, unread, so the second key's lookup read-back is the new
+/// interior page (at most 6 children) and the two keys' leaves less the
+/// 8-entry leaf charged before it, negative by several hundred bytes.
+fn steered_names(taken: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+    const MOST_CHILDREN: usize = 6;
+    let mut under: BTreeMap<String, BTreeMap<u8, Vec<String>>> = BTreeMap::new();
+    for index in 0..400_000_u32 {
+        let name = format!("s1:{index}");
+        let digest =
+            crate::resource_archive_lookup_key_digest(&outcome_key(&name)).expect("a key digest");
+        if taken.contains(&digest[..3]) {
+            continue;
+        }
+        let group = under.entry(digest[..3].to_owned()).or_default();
+        group.entry(digest.as_bytes()[3]).or_default().push(name);
+        if group.values().map(Vec::len).sum::<usize>() < 9 {
+            continue;
+        }
+        // The seven from the fullest nibbles outside the two's.
+        let seven = |outside: &[u8]| -> Option<(Vec<String>, usize)> {
+            let mut rest: Vec<&Vec<String>> = group
+                .iter()
+                .filter(|(nibble, _)| !outside.contains(*nibble))
+                .map(|(_, names)| names)
+                .collect();
+            rest.sort_by_key(|names| std::cmp::Reverse(names.len()));
+            let mut chosen = Vec::new();
+            let mut nibbles = 0;
+            for names in rest {
+                if chosen.len() == 7 {
+                    break;
+                }
+                nibbles += 1;
+                chosen.extend(names.iter().take(7 - chosen.len()).cloned());
+            }
+            (chosen.len() == 7).then_some((chosen, nibbles))
+        };
+        for (nibble, names) in group.iter() {
+            if names.len() >= 2
+                && let Some((chosen, nibbles)) = seven(&[*nibble])
+                && nibbles < MOST_CHILDREN
+            {
+                return (chosen, names[..2].to_vec());
+            }
+        }
+        for (first, first_names) in group.iter() {
+            for (second, second_names) in group.range(first + 1..) {
+                if let Some((chosen, nibbles)) = seven(&[*first, *second])
+                    && nibbles + 1 < MOST_CHILDREN
+                {
+                    return (
+                        chosen,
+                        vec![first_names[0].clone(), second_names[0].clone()],
+                    );
+                }
+            }
+        }
+    }
+    panic!("no steered names among 400,000");
+}
+
+/// Steps the open or next advance and the prune pass its close opens until
+/// no step is due, each prepared with the run's budget, and returns the
+/// steps' count. Each step must prepare without an error (no `Overflow`),
+/// keep an unforced step's charge within each byte limit set, charge
+/// exactly the read-back its enqueue reads back from a copy of the store,
+/// and apply.
+fn checked_advance(fx: &mut Fx<CompactedCanwu>) -> usize {
+    let mut open = true;
+    let mut steps = 0;
+    loop {
+        let state = fx.state();
+        let pins = fx.run.pins();
+        let Some((prepared, estimate)) = state
+            .prepare_resource_archive_horizon_estimated(
+                fx.candidate_limit,
+                fx.budget,
+                open,
+                &fx.store,
+                fx.now(),
+                None,
+                &pins,
+            )
+            .unwrap_or_else(|error| panic!("step {steps} failed to prepare: {error:?}"))
+        else {
+            break;
+        };
+        if !estimate.forced {
+            if let Some(limit) = fx.budget.max_read_bytes {
+                assert!(
+                    estimate.read_bytes + estimate.read_back_bytes - estimate.declined_read_bytes
+                        <= limit,
+                    "step {steps} passes the read limit ({estimate:?})"
+                );
+            }
+            if let Some(limit) = fx.budget.max_write_bytes {
+                assert!(
+                    estimate.write_bytes <= limit,
+                    "step {steps} passes the write limit ({estimate:?})"
+                );
+            }
+        }
+        let scratch = fx.store.deep_copy();
+        prepared
+            .store_and_verify(&scratch)
+            .expect("the step verifies");
+        let read_back: u64 = scratch
+            .take_host_loads()
+            .iter()
+            .map(|((namespace, id), loads)| {
+                loads
+                    * scratch
+                        .get(namespace, id)
+                        .map_or(0, |bytes| bytes.len() as u64)
+            })
+            .sum();
+        assert_eq!(
+            estimate.read_back_bytes, read_back,
+            "step {steps} charged {} bytes of read-back for {read_back} read back ({estimate:?})",
+            estimate.read_back_bytes
+        );
+        let step = fx.apply_step(prepared);
+        assert!(step.applied(), "{:?}", step.receipt.horizon_refusal);
+        open = false;
+        steps += 1;
+    }
+    steps
+}
+
+/// Fix round 1, S1, in a whole advance (CM Design's condition on H1/H2,
+/// 2026-12-18). The unit test
+/// `a_key_that_splits_a_leaf_of_an_added_key_charges_a_negative_read_back`
+/// prices the case; this runs it through the planner, the enqueue and the
+/// apply. 1,024 records archived at day 1 and seven more whose key
+/// digests fill one leaf of the index with 7 entries ([`steered_names`]:
+/// the digests are steered by choosing the names, so the case is reached by
+/// construction, not by chance); at day H + 10 two records under that leaf
+/// are hot when the first advance draws its line, and the step that
+/// selects them prices the second at a negative lookup read-back share,
+/// the leaf it splits holding the first. A second, cutting advance at
+/// day 2H + 20 follows, with its prune pass.
+///
+/// With [`ResourceArchiveStepBudgetV1::suggested`] and again with both byte
+/// limits `None`, every step of both advances prepares without an error
+/// (no `Overflow`), keeps an unforced step's charge within the limits,
+/// charges exactly the read-back its enqueue reads back, and applies; both
+/// advances draw a line and close. A planner that sums the share unsigned
+/// fails with `Overflow`; one that clamps it at 0 over-charges the
+/// read-back of that step.
+///
+/// The fixture's records encode at about 800 bytes, and a selected unit
+/// adds its membership and temporal elements, so the unit's whole
+/// read-back stays positive here: the most a split gives back is about one
+/// 8-entry leaf less an interior page and a leaf. The test prints the
+/// smallest unit and the lowest share it saw.
+#[test]
+fn a_selected_key_that_splits_a_leaf_of_an_added_key_completes_its_advance() {
+    use crate::horizon_step::{SELECTED_PROBE, SelectedProbe};
+    use std::cell::Cell;
+
+    let base_names = |batch: usize| (0..256).map(move |index| format!("s1-base:{batch}:{index}"));
+    let taken: BTreeSet<String> = (0..4)
+        .flat_map(base_names)
+        .chain([filler_name(days(H_DAYS + 10))])
+        .map(|name| {
+            crate::resource_archive_lookup_key_digest(&outcome_key(&name)).expect("a key digest")
+        })
+        .chain((0..2_048).map(|sequence| {
+            crate::resource_archive_lookup_key_digest(
+                &crate::ResourceTerminalRecordKeyV1::ArchiveMaintenanceReceipt(sequence),
+            )
+            .expect("a receipt digest")
+        }))
+        .map(|digest| digest[..3].to_owned())
+        .collect();
+    let (seven, two) = steered_names(&taken);
+
+    let unlimited = ResourceArchiveStepBudgetV1 {
+        max_read_bytes: None,
+        max_write_bytes: None,
+        ..ResourceArchiveStepBudgetV1::suggested()
+    };
+    for budget in [ResourceArchiveStepBudgetV1::suggested(), unlimited] {
+        let mut fx = opted(1194);
+        fx.budget = budget;
+        fx.settle_at(days(1));
+        for batch in 0..4 {
+            fx.allocate_batch(&format!("s1-base:{batch}"), 256);
+            fx.commit();
+            fx.commit_all();
+        }
+        for name in &seven {
+            fx.allocate(name);
+        }
+        fx.commit_all();
+        filler(&mut fx, days(H_DAYS + 10));
+        for name in &two {
+            fx.allocate(name);
+        }
+        SELECTED_PROBE.with(|probe| probe.set(SelectedProbe::EMPTY));
+        let first = checked_advance(&mut fx);
+        let probe = SELECTED_PROBE.with(Cell::get);
+        println!(
+            "{budget:?}: first advance {first} steps; selected keys: {} negative lookup \
+             shares, lowest {} B; {} negative units; smallest unit {:?} B",
+            probe.negative_lookup_shares,
+            probe.lowest_lookup_share,
+            probe.negative_units,
+            probe.smallest_unit
+        );
+        assert!(first >= 1, "the first advance draws its line ({budget:?})");
+        assert!(
+            probe.negative_lookup_shares >= 1,
+            "no selected key priced a negative lookup read-back share ({budget:?}, {probe:?}); \
+             a key outside the steered names shares their prefix"
+        );
+        assert!(
+            fx.horizon()
+                .is_some_and(|horizon| horizon.advance.is_none() && horizon.prune.is_none()),
+            "the first advance closed ({budget:?})"
+        );
+
+        fx.settle_at(days(H_DAYS + 40));
+        fx.allocate_batch("s1-late", 64);
+        fx.commit();
+        fx.commit_all();
+        fx.settle_at(days(2 * H_DAYS + 20));
+        fx.allocate_batch("s1-hot", 64);
+        let second = checked_advance(&mut fx);
+        println!("{budget:?}: second advance and its prune pass {second} steps");
+        assert!(
+            second >= 1,
+            "the second advance draws its line ({budget:?})"
+        );
+        assert!(
+            fx.horizon()
+                .is_some_and(|horizon| horizon.advance.is_none() && horizon.prune.is_none()),
+            "the second advance and its prune pass closed ({budget:?})"
+        );
+    }
+}
+
 /// Code review r2, m3: a save whose prune cursor is not a key digest is
 /// refused at restore, as an error, never by a panic at the next prepare or
 /// enqueue. The root of a run with a prune pass open restores; the same

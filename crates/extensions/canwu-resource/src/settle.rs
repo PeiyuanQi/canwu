@@ -115,6 +115,55 @@ pub fn resource_settle_fallbacks(
         .collect()
 }
 
+/// The name of the plugin host diagnostic a fast attempt leaves when its
+/// reservation tally differs from a read of every reservation (G-145),
+/// beside the fallback ([`RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`]) the same
+/// attempt then takes: a JSON object of the boundary id, its time, and the
+/// difference. A quiet run has none; any one is a stop for review. Count
+/// them with [`PluginHostDiagnostics::count`] under [`crate::PLUGIN_NAME`]
+/// and this name, as [`resource_settle_fallback_count`] counts the
+/// fallbacks.
+///
+/// **What it catches.** The tally is compared with a read of every
+/// reservation once per boundary, at its end, and whenever it is dropped
+/// in the middle of the boundary (a whole other root takes the root's
+/// place, or the tally fails where the read does not). So, in every build,
+/// a difference found at a drop is counted under this name whatever then
+/// ends the fast attempt, and a difference still held when the attempt
+/// reaches its end compares is counted even when the running count's
+/// difference ends it. A tally that differs but is never dropped, in an
+/// attempt that fails before its end compares (an operation's error, or
+/// the end validation), is neither compared nor counted: the boundary
+/// still falls back. A difference that a later write to the same reservation corrects
+/// within the boundary is not: a release build would need the read of
+/// every reservation after every operation that the tally exists to avoid.
+/// Such a difference is caught by the debug builds' compare at every
+/// allocation pass and after every operation of the fast path, and by the
+/// unit tests' property test, which compares the tally with the read after
+/// every step, on its seeds that take a release build's route as well.
+pub const RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC: &str =
+    "canwu.resource.settle_tally_mismatch.v1";
+
+/// Leaves a tally mismatch, `difference`, of the boundary `context` settles,
+/// for the run's host (see
+/// [`RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`]).
+pub(crate) fn note_tally_mismatch(
+    view: &SimulationView<'_>,
+    context: &canwu_api::BoundaryContext,
+    difference: &str,
+) {
+    let detail = serde_json::json!({
+        "boundary_id": context.boundary_id,
+        "at": context.at,
+        "difference": difference,
+    });
+    let kept = view.record_host_diagnostic(
+        RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
+        detail.to_string(),
+    );
+    debug_assert!(kept, "G-145: a tally mismatch was not recorded");
+}
+
 /// Leaves `fallback` for the run's host, through the boundary system's
 /// `view`.
 pub(crate) fn note_fallback(view: &SimulationView<'_>, fallback: &ResourceSettleFallback) {
@@ -188,6 +237,36 @@ impl BoundarySettling {
         }
     }
 
+    /// Puts demand `id` back under the requester it had when an operation
+    /// started (`prior`, `None` when the state did not hold it), from the
+    /// requester it has now (`current`), as an operation's take-back
+    /// restores the demand map (G-144). Unlike [`Self::forget_demand`] it
+    /// notes nothing: the take-back restores what was noted.
+    pub(crate) fn restore_demand(
+        &mut self,
+        id: &ResourceDemandId,
+        current: Option<&KnowledgeHolderRef>,
+        prior: Option<&KnowledgeHolderRef>,
+    ) {
+        let Some(index) = &mut self.requesters else {
+            return;
+        };
+        if let Some(requester) = current
+            && let Some(ids) = index.get_mut(requester)
+        {
+            ids.remove(id);
+            if ids.is_empty() {
+                index.remove(requester);
+            }
+        }
+        if let Some(requester) = prior {
+            index
+                .entry(requester.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+    }
+
     /// Notes that `demand` left the state's demand map.
     pub(crate) fn forget_demand(&mut self, demand: &ResourceDemand) {
         if let Some(index) = &mut self.requesters
@@ -209,6 +288,13 @@ impl ResourceState {
     /// requester are indexed until the state is persisted.
     pub(crate) fn begin_boundary_settling(&mut self, checks: OperationChecks, index: bool) {
         self.settling.checks = checks;
+        // The running byte count (G-144) starts with the boundary's first
+        // limit check, from the whole root; the reservation tally (G-145)
+        // with its first allocation.
+        self.undo.untrack();
+        self.undo.drop_tally();
+        self.undo.dropped_tally_mismatch = None;
+        self.undo.dropped_count_mismatch = None;
         #[cfg(test)]
         self.settling.forgotten.clear();
         self.settling.requesters = index.then(|| {
@@ -356,6 +442,29 @@ pub(crate) const fn release_checks() -> bool {
 #[cfg(all(debug_assertions, test))]
 pub(crate) use switch::release_checks;
 
+/// Whether a unit test shifted the running byte count by a byte, to see
+/// the boundary fall back: always `false` outside this crate's unit tests.
+#[cfg(not(test))]
+#[inline]
+pub(crate) const fn running_bytes_shifted() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) use switch::running_bytes_shifted;
+
+/// Whether a unit test made the reservation tally differ at the end of each
+/// boundary, to see the boundary fall back: always `false` outside this
+/// crate's unit tests.
+#[cfg(not(test))]
+#[inline]
+pub(crate) const fn reserved_tally_shifted() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) use switch::reserved_tally_shifted;
+
 /// The test-only switches and counters of the differential and rule tests.
 /// They are thread-local, and the simulation settles a boundary on the
 /// thread that asks for it, so a test sets and reads them for its own runs
@@ -393,18 +502,225 @@ pub(crate) mod switch {
         /// left the index earlier in the same boundary (moved aside,
         /// detached or archived).
         pub(crate) index_reads_after_forget: u64,
+        /// Operations the undo log took back (G-144), by route: a
+        /// rejection, a room shortage, and the `LimitExceeded` take-back.
+        pub(crate) log_rollbacks_apply: u64,
+        pub(crate) log_rollbacks_room: u64,
+        pub(crate) log_rollbacks_limit: u64,
+        /// Operations a whole-root copy took back.
+        pub(crate) copy_rollbacks: u64,
+        /// Running byte counts counted from the whole root (G-144, stage
+        /// 2): one per boundary of the fast path, and one per root the
+        /// debug builds' whole-root settlement checks it against.
+        pub(crate) running_counts_from_whole: u64,
+        /// Allocation remainders read from the requester index (G-145,
+        /// fix 1): on the fast path only.
+        pub(crate) remainder_index_reads: u64,
     }
 
     thread_local! {
         static PATH: Cell<SettlePath> = const { Cell::new(SettlePath::Fast) };
         static RELEASE_CHECKS: Cell<bool> = const { Cell::new(false) };
+        static COPY_ROLLBACK: Cell<bool> = const { Cell::new(false) };
+        static RUNNING_SHIFT: Cell<bool> = const { Cell::new(false) };
+        static TALLY_SHIFT: Cell<bool> = const { Cell::new(false) };
+        static MISSED_NOTES: Cell<u32> = const { Cell::new(0) };
+        static INDEX_POISON: Cell<bool> = const { Cell::new(false) };
+        static FAILED_COUNTS: Cell<u32> = const { Cell::new(0) };
+        static MEASURED: RefCell<Option<Vec<(ResourceOperationKey, usize)>>> =
+            const { RefCell::new(None) };
         static FAULT: RefCell<Option<(ResourceOperationKey, Fault)>> = const { RefCell::new(None) };
         static COUNTS: RefCell<Counts> = RefCell::new(Counts::default());
     }
 
-    /// Bumps this thread's counts.
+    /// Bumps this thread's counts; nothing while the fault sweep settles a
+    /// copy ([`crate::undo::sweep`]).
     pub(crate) fn count(bump: impl FnOnce(&mut Counts)) {
+        if crate::undo::sweep::sweeping() {
+            return;
+        }
         COUNTS.with(|counts| bump(&mut counts.borrow_mut()));
+    }
+
+    /// Whether the fast path takes its operations back with a whole-root
+    /// copy instead of the undo log on this thread (G-144).
+    pub(crate) fn copy_rollback() -> bool {
+        COPY_ROLLBACK.with(Cell::get)
+    }
+
+    /// Runs `run` with the fast path's operations taken back by a
+    /// whole-root copy when `copy` holds, as before G-144.
+    pub(crate) fn with_copy_rollback<T>(copy: bool, run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COPY_ROLLBACK.with(|cell| cell.set(self.0));
+            }
+        }
+        let _reset = Reset(COPY_ROLLBACK.with(|cell| cell.replace(copy)));
+        run()
+    }
+
+    /// Whether the running byte count is compared one byte off at the end
+    /// of each boundary on this thread.
+    pub(crate) fn running_bytes_shifted() -> bool {
+        RUNNING_SHIFT.with(Cell::get)
+    }
+
+    /// Runs `run` with the running byte count compared one byte off at the
+    /// end of each boundary, so that the fast attempt fails as a release
+    /// build's mismatch would.
+    pub(crate) fn with_running_bytes_shifted<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RUNNING_SHIFT.with(|cell| cell.set(self.0));
+            }
+        }
+        let _reset = Reset(RUNNING_SHIFT.with(|cell| cell.replace(true)));
+        run()
+    }
+
+    /// Whether the reservation tally is compared as differing at the end of
+    /// each boundary on this thread (G-145).
+    pub(crate) fn reserved_tally_shifted() -> bool {
+        TALLY_SHIFT.with(Cell::get)
+    }
+
+    /// Runs `run` with the reservation tally compared as differing at the
+    /// end of each boundary that keeps one, so that the fast attempt fails
+    /// as a release build's mismatch would.
+    pub(crate) fn with_reserved_tally_shifted<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TALLY_SHIFT.with(|cell| cell.set(self.0));
+            }
+        }
+        let _reset = Reset(TALLY_SHIFT.with(|cell| cell.replace(true)));
+        run()
+    }
+
+    /// Whether the running count being counted fails, as armed by
+    /// [`with_failed_count`]: once, then never again.
+    pub(crate) fn fail_count() -> bool {
+        FAILED_COUNTS.with(|cell| {
+            let armed = cell.get();
+            cell.set(armed.saturating_sub(1));
+            armed > 0
+        })
+    }
+
+    /// Runs `run` with the next running count failing where the split copy
+    /// counts (review r2, nit 3: the count's own drop site). `run` must
+    /// count.
+    pub(crate) fn with_failed_count<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAILED_COUNTS.with(|cell| cell.set(0));
+            }
+        }
+        FAILED_COUNTS.with(|cell| cell.set(1));
+        let _reset = Reset;
+        let ran = run();
+        assert_eq!(
+            FAILED_COUNTS.with(Cell::get),
+            0,
+            "the failed count was armed for a count that never came"
+        );
+        ran
+    }
+
+    /// What a poisoned requester index adds to the remainder an allocation
+    /// reads from it ([`with_requester_index_poisoned`]): nothing unless
+    /// poisoned.
+    pub(crate) fn requester_index_poison() -> u64 {
+        if INDEX_POISON.with(Cell::get) {
+            1_000_000
+        } else {
+            0
+        }
+    }
+
+    /// Runs `run` with the requester index poisoned for the allocations'
+    /// remainder: every remainder read from the index is a million too
+    /// high (CM Design, fix round 1: the fallback never reads it there).
+    pub(crate) fn with_requester_index_poisoned<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                INDEX_POISON.with(|cell| cell.set(self.0));
+            }
+        }
+        let _reset = Reset(INDEX_POISON.with(|cell| cell.replace(true)));
+        run()
+    }
+
+    /// Whether the write being noted misses its note, as armed by
+    /// [`with_missed_note`]: once, then never again.
+    pub(crate) fn miss_note() -> bool {
+        MISSED_NOTES.with(|cell| {
+            let armed = cell.get();
+            cell.set(armed.saturating_sub(1));
+            armed > 0
+        })
+    }
+
+    /// Runs `run` with one note missed (G-145, CM Design's fault hook): the
+    /// first write in it to the map the reservation tally reads, while a
+    /// tally is kept, keeps its prior value for the undo log but neither
+    /// marks the key for the tally nor touches it for the running count.
+    /// `run` must make such a write.
+    pub(crate) fn with_missed_note<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                MISSED_NOTES.with(|cell| cell.set(0));
+            }
+        }
+        MISSED_NOTES.with(|cell| cell.set(1));
+        let _reset = Reset;
+        let ran = run();
+        assert_eq!(
+            MISSED_NOTES.with(Cell::get),
+            0,
+            "the missed note was armed for a write that never came"
+        );
+        ran
+    }
+
+    /// Notes the root size an operation's check measures against the cap,
+    /// while [`measured`] runs; nothing in a fault sweep's copy.
+    pub(crate) fn note_measured(state: &ResourceState, key: &ResourceOperationKey) {
+        if crate::undo::sweep::sweeping() || MEASURED.with(|cell| cell.borrow().is_none()) {
+            return;
+        }
+        // A root that does not count is refused by its check.
+        let Ok(bytes) = state.encoded_root_bytes_by_copy() else {
+            return;
+        };
+        MEASURED.with(|cell| {
+            if let Some(sizes) = cell.borrow_mut().as_mut() {
+                sizes.push((key.clone(), bytes));
+            }
+        });
+    }
+
+    /// Runs `run`, and returns the root size each operation check of its
+    /// settlements measured, by operation key, in order.
+    pub(crate) fn measured<T>(run: impl FnOnce() -> T) -> (T, Vec<(ResourceOperationKey, usize)>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                MEASURED.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        MEASURED.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+        let _reset = Reset;
+        let result = run();
+        let sizes = MEASURED.with(|cell| cell.borrow_mut().take().unwrap_or_default());
+        (result, sizes)
     }
 
     /// Counts one operation check in `checks`.
@@ -496,13 +812,14 @@ pub(crate) mod switch {
         });
         match armed {
             Some(Fault::DanglingDirtyDemand) => {
-                state.dirty_demands.insert(
+                state.undo.dirty_demands.insert(
+                    &mut state.dirty_demands,
                     crate::ResourceDemandId::new("g142:fault:no-such-demand")
                         .expect("the fault's demand id is valid"),
                 );
             }
             Some(Fault::ForgedOutcomeDigest) => {
-                if let Some(outcome) = state.outcomes.get_mut(key) {
+                if let Some(outcome) = state.undo.outcomes.get_mut(&mut state.outcomes, key) {
                     outcome.semantic_digest = "0".repeat(64);
                 }
             }

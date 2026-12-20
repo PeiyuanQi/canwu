@@ -2639,17 +2639,27 @@ fn settle_resource_lifecycle(
     };
     let forced = path == crate::settle::SettlePath::Named;
     let _reads = archive_reads::session();
-    let fast = if forced {
-        Err(CanwuError::new(
+    let (fast, kept_tally) = if forced {
+        let attempt = Err(CanwuError::new(
             ErrorCode::InvalidDomainRecord,
             "the fallback was forced by a unit test",
-        ))
+        ));
+        (attempt, None)
     } else {
         let mut work = crate::ResourceRootWork::new(view, live)?;
         // Whatever the attempt changed is dropped with its work.
-        archive_reads::recording(|| {
+        let fast = archive_reads::recording(|| {
             settle_lifecycle_on(view, context, &admitted, &mut work, checks, !old_path)
-        })
+        });
+        // Except a tally difference a mid-boundary drop kept and the end
+        // compares did not count, the attempt having failed before them: it
+        // is counted with the fallback (G-145, review r2, N1 (c)).
+        let kept = if fast.is_err() {
+            work.state.undo.dropped_tally_mismatch.take()
+        } else {
+            None
+        };
+        (fast, kept)
     };
     let proposal = match fast {
         Ok(proposal) => proposal,
@@ -2666,6 +2676,9 @@ fn settle_resource_lifecycle(
         // It reads the view and the admitted packets only, so a replay of
         // the boundary falls back the same way.
         Err(fast_failure) => {
+            if let Some(kept) = &kept_tally {
+                crate::settle::note_tally_mismatch(view, context, kept);
+            }
             let mut again = crate::ResourceRootWork::new(view, live)?;
             let settled = settle_lifecycle_on(
                 view,
@@ -2690,7 +2703,10 @@ fn settle_resource_lifecycle(
             // on both paths: a fallback that settles the boundary is a bug
             // in the fast path, unless a unit test forced it.
             debug_assert!(
-                forced || settled.is_err(),
+                forced
+                    || crate::settle::running_bytes_shifted()
+                    || crate::settle::reserved_tally_shifted()
+                    || settled.is_err(),
                 "G-142: the fast attempt failed ({fast_failure}), but the per-operation path settles the boundary"
             );
             return settled;
@@ -3513,6 +3529,27 @@ fn settle_lifecycle_on<'s, S: crate::HotTerminalSource<'s>>(
         work.unseal()?;
     }
     work.state.validate().map_err(resource_canwu_error)?;
+    // `<CMD-4>`: the running byte count the operations' limit checks read
+    // (G-144) equals the split copy's, once per boundary in every build. A
+    // difference ends the fast attempt here, and the fallback records it.
+    if checks == crate::settle::OperationChecks::Limits {
+        // G-145: so does the reservation tally the allocations read, with a
+        // read of every reservation, and any difference found when a tally
+        // was dropped earlier in the boundary. A tally difference is counted
+        // in the host diagnostics as well, never only as the fallback that
+        // follows, whichever error ends the attempt (review r2, N1).
+        let (tally, compared) = work.state.compare_at_boundary_end();
+        if let Some(difference) = &tally {
+            crate::settle::note_tally_mismatch(view, context, difference);
+        }
+        compared.map_err(resource_canwu_error)?;
+        if let Some(difference) = tally {
+            return Err(CanwuError::new(
+                ErrorCode::InvalidDomainRecord,
+                format!("G-145: the reservation tally differs: {difference}"),
+            ));
+        }
+    }
     let mut writes = work.persist("Settle resource lifecycle ingress")?;
     writes.append(&mut directives);
     let mut directives = writes;

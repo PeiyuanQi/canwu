@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.33.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.34.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,429 @@ The workspace version is `0.33.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.34.0 is a pre-1.0 minor release with three packages, each described
+below under its own lead, all in `canwu-resource`.
+One finishes what 0.33.0 left of the resource lifecycle settle's cost for each
+operation: an operation on the fast path no longer copies the live root for
+its rollback or encodes it for the byte cap (downstream gap G-144).
+One removes three scans of the base settlement that grew with the square of
+the passes in one boundary, and adds the release's one public item, the name
+of a plugin host diagnostic (downstream gap G-145).
+One makes the resource archive's step estimate cover what a horizon step
+really reads and writes (hardening items H1 and H2 of downstream gap G-140):
+the read limit now also bounds the enqueue's read-back, and the write charge
+is the encoded size computed from the index.
+No format number moves and no plugin moves its semantic hash. As with any
+version change, the engine version in every checkpoint hash changes,
+first-party plugins that take their plugin version from the crate version
+report a new one, and the exact engine-version check rejects 0.33.0 saves. The
+release breaks no build against the supported API; one doc-hidden diagnostic
+struct gains a field (see "The source-incompatible changes" below). So pin
+`=0.34.0` and write fresh saves; nothing written by 0.33.0 loads.
+
+Each package has a proposal under `docs/proposals`. The proposal, this entry,
+and the rustdoc of the changed items are the contract:
+
+- No rollback copy and no root encode for each resource operation
+  (`canwu-resource`: downstream gap G-144; `resource-operation-undo-log.md`).
+- The base settlement's scans (`canwu-resource`: downstream gap G-145; the
+  section "The reservation tally" of `resource-operation-undo-log.md`).
+- The archive step estimate (`canwu-resource`: hardening items H1 and H2 of
+  downstream gap G-140; `resource-archive-step-estimate.md`, beside
+  `resource-archive-horizon.md`).
+
+Formats and hashes. Nothing in this table changes; each row says why:
+
+| Item | 0.33.0 | 0.34.0 | What changed |
+| --- | --- | --- | --- |
+| Snapshot, commitment, checkpoint/evidence-journal, paged-checkpoint, and continuation checkpoint formats | 9, 9, 6, 7, 5 | 9, 9, 6, 7, 5 | unchanged; the engine version in every checkpoint hash changes, as with any version change |
+| Plugin descriptor (every plugin) | — | — | unchanged: no plugin registers a new system, schema, stream, ingress, or event; a plugin host diagnostic is not part of a descriptor |
+| `canwu-resource` plugin | version `0.33.0` (the crate version); `RESOURCE_STATE_FORMAT_VERSION` 10; `RESOURCE_SEMANTIC_HASH` `0bc05b80…f725` | version `0.34.0`; `RESOURCE_STATE_FORMAT_VERSION` 10; `RESOURCE_SEMANTIC_HASH` `0bc05b802c143b0c9e200a50039259cdc7b02f9a6ff3759a4404b56d9836f725` | no format number moves and the hash line is unchanged: the undo log and the running byte count give the same answers, recorded results, digests, and record bytes for the same inputs, and the log is never persisted and compares equal to any other (G-144); the step budget is a host choice and never state, and the boundary checks the room, never the budget (H1, H2) |
+| `canwu-resource` plugin, the reservation tally (G-145) | — | — | nothing persisted or hashed: the tally and the index-summed remainder are the same sums over the same records, and the tally is never serialized, hashed, or compared |
+| `canwu-production`, `canwu-economy-reference`, and `canwu-force-supply-reference` plugins | version `0.33.0` (the crate version); `PRODUCTION_SEMANTIC_HASH` `3aee66c4…570d`; `ECONOMY_SEMANTIC_HASH` `c1b679b5…e508`; `FORCE_SUPPLY_SEMANTIC_HASH` `f0173595…8b31` | version `0.34.0`; the three hashes unchanged | no code of these crates changes; production's manifest moves its `canwu-resource` pin with the version |
+| Resource archive blob format, and the lookup page and filter page encodings | blob format 1 | blob format 1 | unchanged; the step estimate decides which units a step takes, never how an object is written |
+| `ErrorCode`, `ResourceError` | — | — | no new variant |
+
+Plugin semantic hashes. No hash line changes in 0.34.0, so the four 0.32.0
+values stand and a host moves no semantic-hash pin. A semantic hash moves when
+handler behaviour changes. In this release no handler settles a boundary
+differently. The undo log and the running byte count are another route to the
+same proposal, which the unit tests compare byte for byte with the copy route
+and with 0.32.0's route.
+The reservation tally and the index-summed remainder are the same sums over
+the same records, each checked against the scan it replaces (G-145).
+The step estimate is part of the host's prepare, outside every boundary: the
+budget is a host choice and never state, and the boundary checks the room,
+never the budget. A host that sets byte limits prepares other steps than it
+did on 0.33.0, as it would with another budget, and each step settles as the
+same step settled before.
+
+Plugin versions. A plugin whose version is its crate version reports `0.34.0`:
+`canwu-correspondence`, `canwu-culture` (both plugins),
+`canwu-history-research`, `canwu-information`, `canwu-law`, `canwu-movement`,
+`canwu-production`, `canwu-resource`, `canwu-society`, `canwu-technology`,
+`canwu-economy-reference` (the plugin and its evidence plugin), and
+`canwu-force-supply-reference`. The fixed versions do not move: `canwu-fiscal`
+`0.8.0-experimental`, `canwu-military` `0.31.0`, the Ming fiscal adapter `2`,
+and the reference world `1`. So every checkpoint hash of a run that registers
+a crate-versioned plugin changes, as at every release.
+
+**No rollback copy and no root encode for each operation (`canwu-resource`:
+downstream gap G-144).** After 0.33.0 an accepted resource pass still paid two
+costs that grow with the open demands and the live records, once for each
+operation: a copy of the whole live root, kept to take the operation back,
+and a second copy, split and encoded to count the bytes the byte cap bounds.
+Both are gone from the fast path.
+
+- **The undo log.** On the fast path each operation notes the prior value of
+  what it writes, and a take-back restores what was noted. The record maps,
+  the indexes, and the archive candidate queues are logged by key, the first
+  time the operation writes a key. Every other persisted field is copied
+  whole at the operation's start, among them the scalars, the limits, the
+  definitions and units, the run budget, the lease and participant books, the
+  archive head, the two ledgers, and the archive horizon. These are small, or
+  grow with leases, holders, and hot records, never with the open demands or
+  the passes. The take-back routes are the three 0.33.0 had: the apply error
+  of every rejection, the room shortage, and the byte cap's `LimitExceeded`.
+- **The running byte count.** The fast path's limit check reads a count kept
+  from what was written: by entry for the maps the log writes, and by field
+  for the rest, each field encoded again only when it differs from what was
+  counted. The first limit check builds the count from the whole
+  root. Subsequent checks update it from changed entries. If the count is
+  discarded, the next check rebuilds it. A take-back restores the count
+  along with the root.
+- **The comparison, in every build.** After validation, if a count remains,
+  the plugin compares the running count with the size of the
+  encoded root, counted from a copy as 0.33.0 counted it. The reference stays
+  copy-based so that it does not depend on the count it checks (CM Design's
+  ruling). A difference ends the fast attempt: the boundary falls back to the
+  per-operation path, and the fallback's diagnostic records it with the
+  message "the running byte count (…) differs from the encoded root's (…)".
+  A count dropped in the middle of a boundary is compared the same way just
+  before the drop, and the end of the boundary reports the first such
+  difference. What the comparison catches, and what only a debug build
+  catches, is under "Known limits".
+- **Never state.** `ResourceState` gains a non-public field for the log,
+  marked `#[serde(skip)]`: it is not serialized, not hashed, and equal to any
+  other log, so root equality, encodings, and hashes do not see it. A clone,
+  a fork, a decoded root, a restored root, and an assembled root start with
+  an empty, inactive log. Outside an operation every write goes straight
+  through, so a host's calls to public methods return what they returned.
+- **What keeps the copy.** The log runs only on the fast path. The fallback,
+  the public `ResourceState::apply_operation`, and every other caller keep
+  the whole-root copy and the copy-based count. Two copies stay on the fast
+  path, neither of them once for each operation: a production output batch
+  copies the root once for the batch, and the demand-expiry sweep once for
+  the sweep. `resource-settle-bench` prints what one such copy costs
+  (`"root_copy"`).
+- **A take-back keeps the count right.** A take-back on the log notes again
+  every key and every requester the operation wrote, and a whole-root copy
+  that may be put back (the expiry sweep's, an output batch's candidate) is
+  held, so a count taken inside an operation that is then taken back, or
+  between a copy and its return, follows the root. A build of this package
+  had that wrong, and it was fixed before any release; no published version
+  had the fault. Two regression tests pin the two cases:
+  `the_stale_count_bug_a_take_back_on_the_log_after_the_limit_checks_count`
+  and `the_stale_count_bug_a_whole_root_copy_put_back_after_a_count`.
+- **Debug builds check more and run slower.** After every take-back on the
+  log, the restored root must equal a copy taken at the operation's start.
+  After every operation that settles on the log, the log applied to a copy of
+  the result must give that start copy back, so a write the log missed fails
+  the suite that made it. And the running count must equal the copy-based
+  count after every operation. So on the fast path a debug build copies the
+  root twice more for each operation and counts its bytes twice. A release
+  build does none of this.
+- **Unchanged.** Authoritative state, every persisted format, the semantic
+  hash, and the recorded results: outcomes, skips, deferrals, events,
+  digests, the bytes of every written record, and every `NoRoom` decision are
+  the same as 0.33.0's for the same inputs. Any failure of the fast attempt
+  falls back to the per-operation path, which is 0.33.0's, and is counted as
+  before. No public signature or type changes, the types of `ResourceState`'s
+  public fields included.
+- **Measured settlement time per boundary.** The release benchmark
+  (`resource-settle-bench`) used one demand per accepted pass and no archive
+  history. The three builds ran in rotating order on a quiet machine for
+  five rounds. Each time below is the median of five three-sample medians.
+
+  | Accepted passes | 0.33.0 | G-144 alone | 0.34.0 | Speedup over 0.33.0 |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 256 | 162.1 ms | 25.6 ms | 23.4 ms | 6.9× |
+  | 512 | 628.2 ms | 55.0 ms | 48.2 ms | 13.0× |
+  | 2,048 | 10,469.6 ms | 320.2 ms | 203.0 ms | 51.6× |
+
+  With 2,048 demands held fixed, the same three pass counts took 47.5,
+  67.4 and 202.7 ms on 0.34.0, down from 840.5, 1,762.7 and 10,390.7 ms.
+- **New API.** None.
+
+**The base settlement's scans (`canwu-resource`: downstream gap G-145).** With
+the copy and the encode gone, what still grew faster than the number of
+accepted passes was the base settlement itself. Three scans in
+`ResourceState::allocate`, 0.32.0 code, were the cause. Each ran once for each
+allocation pass over every live reservation or demand: the sum of what the
+active reservations hold on each account, the count of active reservations,
+and the remainder of the requester's open demands. The live reservations and
+demands grow with the passes, so the total grew with the square of their
+number.
+
+- **The remainder.** On the fast path an allocation sums its requester's
+  open-demand remainder over the requester index that 0.33.0 built for the
+  boundary. The fallback, and every caller off the fast path such as the
+  public `ResourceState::apply_operation`, read every demand for it, as
+  0.33.0 did, so a fault of the index cannot reach the fallback's remainder.
+- **The reservation tally.** On the fast path an allocation reads what the
+  active reservations hold on each account it draws from, and how many are
+  active, from a tally kept for the boundary. The tally is built with one
+  read of every reservation at the boundary's first allocation, and the undo
+  log marks every reservation written since the tally last read, so each
+  read counts only those again. The tally plays no part in serialization, hashing or root
+  equality. A clone starts without one. The fallback and every caller off the fast path
+  never build or read it.
+- **The checks.** Debug builds compare the tally with a read of every
+  reservation at every allocation pass and after every operation of the fast
+  path. Every build checks a retained tally after validation and checks
+  it before discarding it during settlement. A difference fails the fast attempt with "G-145: the reservation
+  tally differs: …", and the boundary falls back to the per-operation path.
+  The proposal lists every site that drops a count or a tally ("Where a
+  count or a tally is dropped").
+- **The diagnostic, the release's one public addition.** A tally difference
+  is also counted by itself. `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC` is
+  the name `canwu.resource.settle_tally_mismatch.v1`, exported beside
+  `RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`. Its rustdoc is the contract, quoted
+  here in full (links shown as code):
+
+  > The name of the plugin host diagnostic a fast attempt leaves when its
+  > reservation tally differs from a read of every reservation (G-145),
+  > beside the fallback (`RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`) the same
+  > attempt then takes: a JSON object of the boundary id, its time, and the
+  > difference. A quiet run has none; any one is a stop for review. Count
+  > them with `PluginHostDiagnostics::count` under `crate::PLUGIN_NAME`
+  > and this name, as `resource_settle_fallback_count` counts the
+  > fallbacks.
+  >
+  > **What it catches.** The tally is compared with a read of every
+  > reservation once per boundary, at its end, and whenever it is dropped
+  > in the middle of the boundary (a whole other root takes the root's
+  > place, or the tally fails where the read does not). So, in every build,
+  > a difference found at a drop is counted under this name whatever then
+  > ends the fast attempt, and a difference still held when the attempt
+  > reaches its end compares is counted even when the running count's
+  > difference ends it. A tally that differs but is never dropped, in an
+  > attempt that fails before its end compares (an operation's error, or
+  > the end validation), is neither compared nor counted: the boundary
+  > still falls back. A difference that a later write to the same reservation corrects
+  > within the boundary is not: a release build would need the read of
+  > every reservation after every operation that the tally exists to avoid.
+  > Such a difference is caught by the debug builds' compare at every
+  > allocation pass and after every operation of the fast path, and by the
+  > unit tests' property test, which compares the tally with the read after
+  > every step, on its seeds that take a release build's route as well.
+
+  Each difference is counted once. The count is the run's own, like the
+  fallback count: it is not saved, a new, restored, or forked run starts at
+  0, and it is exact while `uncounted()` is 0.
+- **Unchanged.** Authoritative state, every persisted format, the semantic
+  hash, and the recorded results. Every recorded quantity is the same sum
+  over the same set, and an account's sum overflows exactly when the scan's
+  would.
+- **Growth from 512 to 2,048 accepted passes.** In the one-demand-per-pass
+  runs above, settlement time grew 16.67× on 0.33.0, 5.83× with G-144 alone
+  and 4.21× on 0.34.0. All 405 samples recorded zero fallbacks. Only the
+  0.34.0 build tracked tally mismatches, with zero in all 135 samples.
+- **New API, `canwu-resource`.** `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`.
+
+**The archive step estimate (`canwu-resource`: hardening items H1 and H2 of
+downstream gap G-140).** `ResourceArchiveStepBudgetV1` keeps its shape, its
+default (16,384 records and no byte limits), `suggested()` (1,024 records,
+8 MiB read, and 2 MiB written), and `MIN_RESOURCE_ARCHIVE_STEP_BYTES` (1 MiB).
+The 0.33.0 budget omitted the verification reads after storage. It also
+charged 900 bytes per carried or selected key, below the cost of rewriting
+its lookup path. Measured on 0.33.0 at `suggested()` in the stress
+row of G-140's test 26, a step's enqueue read up to 10.7 MB against the 8 MiB
+limit, and carry steps wrote up to 2.65 MB against the 2 MiB limit.
+
+- **`max_read_bytes` covers the read-back (H1).** The limit now bounds two
+  reads together: reads used to plan the step and the
+  enqueue's read-back, which is what
+  `PreparedResourceArchiveBatchV1::store_and_verify` loads again after it
+  stores the step's objects. That is the new directory, its blobs, membership
+  and temporal pages, the carried blobs, the new lookup pages on the paths of
+  the keys the step archives or carries, and every new filter page. Pruned
+  lookup pages are written but not read back, so they charge nothing here.
+- **`max_write_bytes` is charged by encoded size (H2).** Every unit is
+  charged the encoded size of what it adds to the commit: its record in a
+  blob, its membership and temporal entries, the framing of each blob or page
+  it opens, its share of the directory, the rewrite of the lookup pages on
+  its key's path, and the filter pages its insert changes. The lookup rewrite
+  is computed from the index pages the prepare read; there is no constant for
+  each key. Carry, filter, and opening steps are charged exactly what they
+  write. A pruned leaf is still charged its stored size plus 700 bytes, an
+  estimate; on a step that prunes, the whole write charge is therefore an
+  estimate and may pass the limit.
+- **The read-overshoot rule is unchanged.** The planner can exceed the read limit
+  by its progress unit (`forced`) or by the one unit it reads and turns down.
+  Every charge made while units are chosen is checked against what is left.
+  The charges known only once the step is assembled (the directory, the
+  previous receipt's place, and on a step that prunes the lookup read-back)
+  are made first at an upper bound and then at their exact size, which only
+  lowers the charge. So for every step that took no forced unit, the reads
+  plus the read-back, less the unit turned down, stay within the limit.
+- **A carry unit's read-back is part of the unit.** A unit is a source blob,
+  its keys' lookup paths, and now their read-back. The prepare prices every
+  key of the unit before it takes the unit, so the read limit never ends a
+  chunk inside a blob; only the write limit or `max_records` does, as in
+  0.33.0. The first carry unit is still taken whatever the read limit. It now
+  carries its read-back, so a forced step can pass the read limit by up to
+  one blob's read-back, and it reports `forced`.
+- **A key's share of lookup read-back can be negative.** A key that splits a leaf already
+  holding a key the step adds takes the split pages without an added key out
+  of the read-back. The planner uses signed amounts for these changes. The
+  total read-back for a step is always nonnegative.
+- **Step boundaries.** A budget with both byte limits `None` plans byte for
+  byte as 0.33.0 did. With byte limits a step may now take fewer units, so a
+  byte-limited run's step boundaries differ from 0.33.0's. Each step still
+  commits the same kind of object and verifies the same way.
+- **The diagnostic estimate.** `ResourceArchiveStepEstimateV1`
+  (`#[doc(hidden)]`, diagnostic only, not a host contract) gains
+  `read_back_bytes: u64`, the read-back charged against `max_read_bytes`
+  beside `read_bytes`. The struct is now `#[non_exhaustive]`.
+- **Unchanged.** State, every format, and the semantic hash: the budget and
+  the estimate are never state, and no stored object changes its layout.
+- **Measured** (G-140 test 26, `resource-archive-profile --preset horizon` at
+  `suggested()`, release build). All twelve cases finished within the month.
+  Planned cases took 2–8 steps. At triple volume with 3.5 carried records
+  per leaving record, the stress cases took 15 steps at half outcomes and
+  17 at all outcomes. Read-back matched the charge on all 160 steps. The
+  largest carry write was 2,096,948 bytes. The largest enqueue read was
+  8,442,098 bytes, including 8,346,784 for accepted work and 95,314 for
+  the declined record. The slowest step took 216 ms during concurrent builds.
+- **New API.** None in the supported API.
+
+The source-incompatible changes:
+
+- None in the supported API: no public item is removed, no trait gains a
+  required method, no enum gains a variant, and no supported struct gains a
+  field.
+- One doc-hidden item changes. The `#[doc(hidden)]`
+  `ResourceArchiveStepEstimateV1` gains the pub field `read_back_bytes`: a
+  struct literal or an exhaustive pattern of it outside the crate no longer
+  compiles. It is now also `#[non_exhaustive]`, so later fields will not
+  break such code again. The type is diagnostic only: its rustdoc says it
+  "may change or go in any release".
+
+Upgrade notes:
+
+- **Pin `=0.34.0`** for `canwu-api` and every extension, and write fresh saves
+  with 0.34.0. There is no migration: the exact engine-version check refuses
+  every 0.33.0 save, and a run that registers a crate-versioned plugin would
+  also be refused by that plugin's version. Keep the 0.33.0 engine to read
+  0.33.0 data. No semantic-hash pin moves.
+- Keep reading `resource_settle_fallback_count(run.plugin_host_diagnostics())`
+  and `run.plugin_host_diagnostics().uncounted()`, as since 0.33.0. Both are
+  0 on valid input, and either above 0 is an engine fault to report. A
+  running byte count that differs is one more thing a fallback can record.
+- Read the tally mismatch count too:
+  `run.plugin_host_diagnostics().count(canwu_resource::PLUGIN_NAME,
+  canwu_resource::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC)`. A quiet run
+  has none, and any one is an engine fault to report. Like the fallback
+  count it is not saved and a fork or a restored run starts with none, so a
+  host that checks a whole session reads it before dropping or replacing a
+  run, reads each fork's, and adds them up.
+- The same byte budget now gives smaller steps, because a step's enqueue
+  read-back is charged against it. A host that sets `max_read_bytes` or
+  `max_write_bytes` on its horizon steps gets other step boundaries than on
+  0.33.0, and may need more steps for the
+  same advance, because the read-back now counts against the read limit.
+  Check that an advance and its prune pass still end inside the interval
+  between advances (see the limits under "Known limits"), and record again
+  any step count or digest pinned on a byte-limited advance. A host that sets
+  no byte limit sees no change.
+- Code outside the crate that builds or destructures the doc-hidden
+  `ResourceArchiveStepEstimateV1` reads its fields instead: the struct is
+  `#[non_exhaustive]` now, so a literal no longer compiles and a pattern
+  needs `..`. The read charged against `max_read_bytes` is
+  `read_bytes + read_back_bytes`.
+- Allow for slower debug builds where one boundary settles many resource
+  operations (see "Debug builds check more and run slower" above).
+
+Known limits:
+
+- **What the count's and the tally's comparisons catch** (the proposal's
+  words, CM Design's): "In every build, a drift that lasts until the count
+  (or the tally, below) is dropped or the boundary ends. A drift that a later
+  write to the same key corrects within the boundary heals before either
+  comparison and is not caught by them: catching it in a release build would
+  need the per-operation copy count (or read of every reservation) that the
+  running count and the tally exist to avoid. It is caught by the debug
+  builds' comparison after every operation of the fast path, and by the unit
+  tests' property test, which compares after every step on every seed,
+  release-route seeds included".
+- **A write the undo log misses** (the proposal's words): "A missed write in
+  a release build restores a wrong root. The end-point check makes any missed
+  write on a path a debug suite runs fail; a path no suite runs is not
+  covered." The fault sweep of the unit tests does not reach batch members,
+  consumption batches, production output batches, external participant
+  steps, credits, external outflows, losses, rescopes, or capacity and access
+  grants; those kinds are covered by the debug end-point check in their
+  integration suites only.
+- **A tally difference that is not counted** (the proposal's words): "a tally
+  that differs but is never dropped, in an attempt that fails before its end
+  compares (an operation's error, or the end validation in
+  `settle_lifecycle_on`), is neither compared nor counted; the boundary still
+  falls back, and no compare is added there." And two hunks have no test:
+  "the two plugin hunks of N1 (c), in `settle_resource_lifecycle` (taking a
+  kept difference out of the failed attempt's work, and noting it before the
+  fallback). Removing the `take()` would pass every test; they were checked
+  by reading only."
+- **Two copies stay.** A production output batch copies the root once for
+  the batch, and the demand-expiry sweep once for the sweep (see "What keeps
+  the copy" above).
+- **Production still copies its root for each operation.** It is filed as
+  G-143, not in this release.
+- **A tally still wrong when the fast attempt fails for another reason is
+  neither compared nor counted;** the boundary falls back (G-147).
+- **The fallback's candidate choice reads the requester index,** as in
+  0.33.0, and only a debug build checks that index against a scan. It is
+  filed as G-146.
+- **Pruned leaves are still estimated.** A pruned leaf is charged its stored
+  size plus 700 bytes, and a step that prunes may pass `max_write_bytes`.
+- **Pruning can read uncharged pages.** When `LookupEdit::delete` checks
+  whether a page can collapse, it may read unchanged siblings after the
+  charge is fixed. The enqueue check can read them again, even if the
+  pages ultimately stay separate.
+- **Enqueue reads.** Excluding those sibling reads, an unforced step obeys
+  `enqueue read ≤ read_bytes + read_back_bytes ≤ limit + declined`. A
+  forced step can exceed the limit by the unit it needs to make progress.
+- **Rejected passes cost 5–7% more than in 0.33.0.** The undo log and
+  running counts add work. With archive history, boundaries of 256, 512
+  and 2,048 rejected passes took 13.0, 26.5 and 105.2 ms on 0.34.0,
+  up from 12.4, 24.8 and 99.1 ms. At CM's scale of at most two rejected
+  passes per boundary, that is about 0.1 ms per boundary.
+- **Monthly throughput.** Carry-heavy months fit about 10–22% fewer
+  filter keys than in 0.32.0 because verification reads now count against
+  the 8 MiB read budget. Little-carry months are unchanged. No format or
+  semantic hash changes. The search used `suggested()`, daily boundaries,
+  two ordinary commits per month and at most 28 steps. Each pair below
+  gives the largest tested fit and the first miss. The advance and prune
+  pass must both finish within the month. `N` counts leaving records.
+
+  | Carried records | Half outcomes, fit / miss | All outcomes, fit / miss |
+  | --- | ---: | ---: |
+  | Little carry | 9,280 / 10,440 | 11,970 / 13,300 |
+  | `N` | 5,760 / 6,400 | 8,100 / 9,000 |
+  | `3.5N` | 2,100 / 2,400 | 3,605 / 4,120 |
+
+- **Pricing a key copies its leaf group.** The prepare prices a key against a
+  copy of its lookup leaf group, so a young index with a large selection, where
+  one group holds hundreds of entries, prices slowly. A mature index keeps
+  groups at about ten entries.
+- **The other hardening items of 0.32.0 are not in this release:** commit
+  directories are bounded in count, not yet in bytes, and
+  `ResourceLimitsV1::MAX_HOT_RECORD_BYTES` (64 KiB) is declared but not
+  enforced.
+- The known limits of 0.33.0 stand, except "Accepted passes are not yet
+  linear": the copy and the encode that limit names are gone (G-144), and the
+  growth is reported above for 512 to 2,048 accepted passes.
 
 Version 0.33.0 is a pre-1.0 minor release with three packages, each described
 below under its own lead. One answers the downstream gap row G-141: the
@@ -573,6 +996,8 @@ a crate-versioned plugin changes, as at every release.
   and pin lookups, blobs, the commit directories a build walks, lookup pages,
   and the filter pages a build's inserts read. Filter-page writes are charged
   as the filter extension counts them, and lookup-path rewrites by estimate.
+  (0.34.0 also charges the enqueue's read-back to the read limit and computes
+  the lookup rewrite from the index; see the 0.34.0 entry.)
 - **In state.** A horizon step that fails a check settles as a stale commit
   with a `ResourceArchiveHorizonRefusalV1` in its receipt, never a failed
   boundary. The close collects the pins and refuses `PinNotCarried` when a
@@ -743,6 +1168,8 @@ Known limits:
   are `Outcome` or `Loss` and little is carried, 6,400 with a carry of one
   month's leaving records, and 2,700 with a carry of 3.5 times them. When
   every leaving record is one, the figures are 11,970, 9,000 and 4,635.
+  (These are 0.32.0's figures; the 0.34.0 entry restates them with the
+  read-back charged.)
 - The filter grows with every `Outcome` and `Loss` key that leaves (about 57
   and 41 bytes a key, by the proposal's model).
 - The restore check does not find filter damage below the root. The strict

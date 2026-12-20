@@ -1,3 +1,4 @@
+use crate::undo::{Rollback, Route};
 use crate::{
     AllocationLegStatus, CompletionCapacityGrantId, CompletionGrantStateV1,
     CompletionLeaseAcquisitionId, CompletionLeaseActivationCertificateV1,
@@ -1438,6 +1439,40 @@ pub(crate) enum OutputBatchSettlement {
     Refused(ResourceOperationKey, String),
 }
 
+/// What an operation reads of the root before it applies, for the room
+/// it measures after.
+#[derive(Clone, Copy)]
+struct OperationEntry {
+    terminal_work_is_reserved: bool,
+    granted_participant_step: bool,
+    hot_candidates: usize,
+    hot_outcomes: usize,
+    live_participants: usize,
+}
+
+/// The request of one operation and how it settles.
+#[derive(Clone, Copy)]
+struct OperationContext<'a> {
+    request: &'a ResourceOperationRequestV1,
+    allocation_requester: Option<&'a canwu_api::KnowledgeHolderRef>,
+    external_refusal: Option<&'a ResourceError>,
+    settled_at: Option<SimTime>,
+    measure: bool,
+}
+
+/// Whether this crate's unit tests take the fast path's operations back
+/// with a whole-root copy (G-144's property test); never outside them.
+#[cfg(not(test))]
+#[inline]
+const fn copy_rollback_forced() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn copy_rollback_forced() -> bool {
+    crate::settle::switch::copy_rollback()
+}
+
 /// The scalar position of a root before it records a rejection, enough to
 /// take that rejection back without a copy of the whole root.
 struct RecordedRejection {
@@ -1508,6 +1543,7 @@ impl ResourceState {
             custodian_accounts: BTreeMap::new(),
             partition_probes: crate::root::PartitionProbes::default(),
             settling: crate::settle::BoundarySettling::default(),
+            undo: crate::undo::OperationUndo::default(),
             archive_horizon: None,
         })
     }
@@ -1695,11 +1731,13 @@ impl ResourceState {
             .ok_or(ResourceError::Overflow)?;
         // The resource plugin attaches the custodian's index before it
         // settles an account's creation.
-        self.custodian_accounts
-            .entry(account.custodian.clone())
-            .or_default()
+        self.undo
+            .custodian_accounts
+            .entry_or_default(&mut self.custodian_accounts, account.custodian.clone())
             .insert(account.id.clone());
-        self.accounts.insert(account.id.clone(), account);
+        self.undo
+            .accounts
+            .insert(&mut self.accounts, account.id.clone(), account);
         Ok(())
     }
 
@@ -1747,17 +1785,27 @@ impl ResourceState {
             ));
         }
         demand.admitted_sequence = self.next_sequence()?;
-        self.demand_due_index
-            .entry(demand.due_at)
-            .or_default()
-            .insert(demand.id.clone());
-        self.demand_expiry_index
-            .entry(demand.expires_at)
-            .or_default()
-            .insert(demand.id.clone());
-        self.dirty_demands.insert(demand.id.clone());
-        self.settling.note_demand(&demand);
-        self.demands.insert(demand.id.clone(), demand);
+        self.undo.demand_due_index.insert(
+            &mut self.demand_due_index,
+            demand.due_at,
+            demand.id.clone(),
+        );
+        self.undo.demand_expiry_index.insert(
+            &mut self.demand_expiry_index,
+            demand.expires_at,
+            demand.id.clone(),
+        );
+        self.undo
+            .dirty_demands
+            .insert(&mut self.dirty_demands, demand.id.clone());
+        // The demand enters the map before the requester index, so that an
+        // operation's undo log, which restores the index from the demands it
+        // restores, holds it whenever the index does (G-144).
+        let id = demand.id.clone();
+        self.undo
+            .demands
+            .insert(&mut self.demands, id.clone(), demand);
+        self.settling.note_demand(&self.demands[&id]);
         Ok(())
     }
 
@@ -1894,7 +1942,11 @@ impl ResourceState {
         let key =
             crate::ResourceTerminalRecordKeyV1::ExternalCompletionParticipant(acquisition.clone());
         let terminal_sequence = self.next_sequence()?;
-        self.terminal_archive_waiting.insert(terminal_sequence, key);
+        self.undo.terminal_archive_waiting.insert(
+            &mut self.terminal_archive_waiting,
+            terminal_sequence,
+            key,
+        );
         Ok(())
     }
 
@@ -1944,7 +1996,9 @@ impl ResourceState {
                 break;
             }
             let key = key.clone();
-            self.terminal_archive_waiting.remove(&sequence);
+            self.undo
+                .terminal_archive_waiting
+                .remove(&mut self.terminal_archive_waiting, &sequence);
             self.add_hot_candidate(sequence, key)?;
             promoted += 1;
         }
@@ -2532,7 +2586,9 @@ impl ResourceState {
 
     /// What each account has reserved by its active reservations, in one pass
     /// over the reservations.
-    fn reserved_by_account(&self) -> Result<BTreeMap<ResourceAccountId, u64>, ResourceError> {
+    pub(crate) fn reserved_by_account(
+        &self,
+    ) -> Result<BTreeMap<ResourceAccountId, u64>, ResourceError> {
         let mut reserved = BTreeMap::<ResourceAccountId, u64>::new();
         for reservation in self
             .reservations
@@ -2839,7 +2895,68 @@ impl ResourceState {
             .terminal_work_is_reserved(&ResourceOperationRequestV1::Credit(requests[0].clone()));
         let hot_candidates = self.hot_terminal_records();
         let hot_outcomes = self.hot_operation_outcomes();
+        debug_assert!(
+            !self.undo.is_active(),
+            "G-144: an output batch is not settled inside an operation"
+        );
+        let mut candidate = self.detach_candidate();
+        let settled = self.settle_output_batch_on(
+            &mut candidate,
+            requests,
+            reserved_work,
+            hot_candidates,
+            hot_outcomes,
+        );
+        if matches!(settled, Ok(OutputBatchSettlement::Settled(_))) {
+            self.adopt_candidate(candidate);
+        } else {
+            self.abandon_candidate(&mut candidate);
+        }
+        settled
+    }
+
+    /// A copy of this root to settle a unit on, which the root takes in its
+    /// place ([`Self::adopt_candidate`]) or drops
+    /// ([`Self::abandon_candidate`]). The running byte count and the
+    /// reservation tally, with the keys they have still to read, go with
+    /// it, and come back when it is dropped: the root and the candidate
+    /// differ only in keys the candidate's writes note.
+    pub(crate) fn detach_candidate(&mut self) -> Self {
+        self.undo.hold_copy();
         let mut candidate = self.clone();
+        candidate.undo = std::mem::take(&mut self.undo);
+        candidate
+    }
+
+    /// Takes `candidate` ([`Self::detach_candidate`]) in this root's place,
+    /// with its count and its tally.
+    pub(crate) fn adopt_candidate(&mut self, candidate: Self) {
+        *self = candidate;
+        self.undo.release_copy();
+    }
+
+    /// Drops `candidate` ([`Self::detach_candidate`]): the count comes back
+    /// and counts again what the candidate wrote; the tally, which read
+    /// the candidate's reservations, is dropped (G-145), after it is
+    /// compared with them (review r1, N1).
+    pub(crate) fn abandon_candidate(&mut self, candidate: &mut Self) {
+        candidate.compare_before_drop();
+        self.undo = std::mem::take(&mut candidate.undo);
+        self.undo.whole_root_replaced();
+        self.undo.release_copy();
+    }
+
+    /// The credits of an output batch settled on `candidate`, a copy of
+    /// this root, which [`Self::settle_production_output_batch`] keeps only
+    /// when every credit applied.
+    fn settle_output_batch_on(
+        &self,
+        candidate: &mut Self,
+        requests: &[ResourceCreditRequestV1],
+        reserved_work: bool,
+        hot_candidates: usize,
+        hot_outcomes: usize,
+    ) -> Result<OutputBatchSettlement, ResourceError> {
         let mut outcomes = Vec::with_capacity(requests.len());
         for request in requests {
             let credit = ResourceOperationRequestV1::Credit(request.clone());
@@ -2892,7 +3009,6 @@ impl ResourceState {
                 }));
             }
         }
-        *self = candidate;
         Ok(OutputBatchSettlement::Settled(outcomes))
     }
 
@@ -3025,15 +3141,184 @@ impl ResourceState {
         {
             return Ok(OperationSettlement::NoRoom(shortage));
         }
-        let terminal_work_is_reserved = self.terminal_work_is_reserved(request);
-        let granted_participant_step = self.is_granted_participant_step(request);
-        let hot_candidates = self.hot_terminal_records();
-        let hot_outcomes = self.hot_operation_outcomes();
-        let live_participants = self.external_completion_participants.grants.len();
-        // The root as it was. An applied operation keeps it to take the
-        // whole operation back; a rejection restores it at once and is taken
-        // back from its recorded position instead.
-        let mut before = Some(self.clone());
+        #[cfg(test)]
+        self.sweep_operation(
+            request,
+            &request_digest,
+            allocation_requester,
+            external_refusal,
+            settled_at,
+            measure,
+        );
+        let entry = OperationEntry {
+            terminal_work_is_reserved: self.terminal_work_is_reserved(request),
+            granted_participant_step: self.is_granted_participant_step(request),
+            hot_candidates: self.hot_terminal_records(),
+            hot_outcomes: self.hot_operation_outcomes(),
+            live_participants: self.external_completion_participants.grants.len(),
+        };
+        let context = OperationContext {
+            request,
+            allocation_requester,
+            external_refusal,
+            settled_at,
+            measure,
+        };
+        // How the operation is taken back if it does not settle (G-144). The
+        // fast path logs what the operation writes and restores that; every
+        // other path (the fallback, the whole validation of other callers,
+        // and 0.32.0's path in the unit tests) keeps a copy of the whole root
+        // as it was.
+        let fast = self.settling.checks == crate::settle::OperationChecks::Limits;
+        let logged = fast && !copy_rollback_forced();
+        let settled = if logged {
+            // Debug builds keep the copy as a shadow of the log: every
+            // take-back must restore it, and the log of an operation that
+            // settles must take it back to it.
+            #[cfg(any(debug_assertions, test))]
+            let start = Some(self.clone());
+            #[cfg(not(any(debug_assertions, test)))]
+            let start: Option<Self> = None;
+            self.begin_operation_log();
+            let settled = self.settle_operation_body(
+                &context,
+                request_digest,
+                &entry,
+                Rollback::Log,
+                start.as_ref(),
+            );
+            #[cfg(any(debug_assertions, test))]
+            if settled.is_ok()
+                && let Some(start) = &start
+            {
+                self.assert_log_covers(start);
+            }
+            self.end_operation_log();
+            settled
+        } else {
+            // A count or a tally that reads the operation's writes follows
+            // the copy back (G-145).
+            self.undo.hold_copy();
+            let before = Rollback::Copy(Box::new(self.clone()));
+            let settled =
+                self.settle_operation_body(&context, request_digest, &entry, before, None);
+            self.undo.release_copy();
+            settled
+        };
+        // CM Design's condition for stage 2: after every operation of the
+        // fast path, settled or taken back, the running byte count equals
+        // the split copy's (debug builds).
+        #[cfg(any(debug_assertions, test))]
+        if fast && settled.is_ok() {
+            self.assert_running_root_bytes();
+            // And the reservation tally a read of every reservation (G-145).
+            self.assert_reserved_tally();
+        }
+        let _ = fast;
+        settled
+    }
+
+    /// The fault sweep of one operation (test builds only; see
+    /// [`crate::undo::sweep`]): settles it on copies of this root taken back
+    /// after each of its logged writes in turn, and by a forced room
+    /// shortage and a forced `NoRoom(RootLimit)`, and requires each copy to
+    /// be this root again.
+    #[cfg(test)]
+    fn sweep_operation(
+        &self,
+        request: &ResourceOperationRequestV1,
+        request_digest: &str,
+        allocation_requester: Option<&canwu_api::KnowledgeHolderRef>,
+        external_refusal: Option<&ResourceError>,
+        settled_at: Option<SimTime>,
+        measure: bool,
+    ) {
+        use crate::undo::{Route, sweep};
+        if !sweep::active()
+            || self.settling.checks != crate::settle::OperationChecks::Limits
+            || copy_rollback_forced()
+        {
+            return;
+        }
+        let settle = |probe: &mut Self| {
+            probe.settle_operation_measured(
+                request,
+                request_digest.to_owned(),
+                allocation_requester,
+                external_refusal,
+                settled_at,
+                measure,
+            )
+        };
+        // Each copy keeps a running byte count from its start, so that each
+        // take-back is seen to restore the count with the root.
+        let probe_of = |root: &Self| {
+            let mut probe = root.clone();
+            let _ = sweep::as_copy(|| probe.running_root_bytes());
+            probe
+        };
+        for after in 0_u64.. {
+            let mut probe = probe_of(self);
+            let tripped = sweep::as_copy(|| {
+                sweep::arm_trip(after);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| settle(&mut probe)))
+            });
+            match tripped {
+                // The operation made fewer writes: every point was taken back.
+                Ok(_) => break,
+                Err(payload) if payload.is::<sweep::Trip>() => {
+                    probe.rollback_operation_log();
+                    probe.end_operation_log();
+                    crate::undo::assert_restored(&probe, self, Route::Apply);
+                    sweep::as_copy(|| probe.assert_running_root_bytes());
+                    sweep::as_copy(|| probe.assert_reserved_tally());
+                    sweep::note_trip();
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        // The end points: each take-back on the log checks itself against
+        // the copy's own start, which is this root.
+        for route in [Route::Room, Route::Limit] {
+            let mut probe = probe_of(self);
+            let _ = sweep::as_copy(|| {
+                sweep::force(route);
+                settle(&mut probe)
+            });
+        }
+    }
+
+    /// The rest of [`Self::settle_operation_measured`], from the operation's
+    /// apply on: `before` takes the operation back, and `start` (debug
+    /// builds, on the log) is the root as it was, which each take-back on the
+    /// log must restore.
+    fn settle_operation_body(
+        &mut self,
+        context: &OperationContext<'_>,
+        request_digest: String,
+        entry: &OperationEntry,
+        before: Rollback,
+        start: Option<&Self>,
+    ) -> Result<OperationSettlement, ResourceError> {
+        let OperationContext {
+            request,
+            allocation_requester,
+            external_refusal,
+            settled_at,
+            measure,
+        } = *context;
+        let OperationEntry {
+            terminal_work_is_reserved,
+            granted_participant_step,
+            hot_candidates,
+            hot_outcomes,
+            live_participants,
+        } = *entry;
+        let operation_key = request.operation_key();
+        // An applied operation keeps `before` to take the whole operation
+        // back; a rejection is taken back at once and then from its recorded
+        // position instead.
+        let mut before = Some(before);
         let applied = self.apply_inner(
             request,
             &request_digest,
@@ -3042,9 +3327,13 @@ impl ResourceState {
             settled_at,
         );
         if applied.is_err() {
-            *self = before
-                .take()
-                .expect("the root before the operation is kept");
+            self.take_back(
+                before
+                    .take()
+                    .expect("the root before the operation is kept"),
+                Route::Apply,
+                start,
+            );
         } else {
             self.retire_finished_leases();
         }
@@ -3073,15 +3362,19 @@ impl ResourceState {
                     )
                 )
                 && self.external_completion_participants.grants.len() < live_participants);
-        if measure
-            && !queues_outcome
-            && let Some(shortage) =
-                self.room_shortage(terminal_work_is_reserved, hot_candidates, hot_outcomes, 1)?
-        {
-            if let Some(before) = before {
-                *self = before;
+        if measure && !queues_outcome {
+            let shortage =
+                self.room_shortage(terminal_work_is_reserved, hot_candidates, hot_outcomes, 1)?;
+            #[cfg(test)]
+            let shortage = shortage.or_else(|| {
+                crate::undo::sweep::forced(Route::Room).then_some(RoomShortage::ArchiveBacklog)
+            });
+            if let Some(shortage) = shortage {
+                if let Some(before) = before {
+                    self.take_back(before, Route::Room, start);
+                }
+                return Ok(OperationSettlement::NoRoom(shortage));
             }
-            return Ok(OperationSettlement::NoRoom(shortage));
         }
         let (
             status,
@@ -3139,13 +3432,19 @@ impl ResourceState {
         if queues_outcome {
             // It waits behind every older waiting record, the participants
             // it ended included, which took their sequences first.
-            self.terminal_archive_waiting
-                .insert(outcome.sequence, outcome_key);
+            self.undo.terminal_archive_waiting.insert(
+                &mut self.terminal_archive_waiting,
+                outcome.sequence,
+                outcome_key,
+            );
         } else {
             self.add_hot_candidate(outcome.sequence, outcome_key)?;
         }
-        self.outcomes
-            .insert(outcome.operation_key.clone(), outcome.clone());
+        self.undo.outcomes.insert(
+            &mut self.outcomes,
+            outcome.operation_key.clone(),
+            outcome.clone(),
+        );
         if status == ResourceOperationStatus::Applied
             && !matches!(
                 request,
@@ -3172,13 +3471,23 @@ impl ResourceState {
         #[cfg(test)]
         crate::settle::switch::inject_fault(self, &outcome.operation_key);
         // An operation leaves the maintenance reserve of the byte cap free.
-        match self.check_operation(self.limits.operation_state_bytes(), &outcome.operation_key) {
+        let checked =
+            self.check_operation(self.limits.operation_state_bytes(), &outcome.operation_key);
+        #[cfg(test)]
+        let checked = if crate::undo::sweep::forced(Route::Limit) {
+            Err(ResourceError::LimitExceeded(
+                "forced by the G-144 fault sweep".to_owned(),
+            ))
+        } else {
+            checked
+        };
+        match checked {
             Ok(()) => Ok(OperationSettlement::Settled(outcome)),
             // The counted budgets were measured above, so this is another
             // limit, in practice the state byte cap.
             Err(ResourceError::LimitExceeded(_)) => {
                 match before {
-                    Some(before) => *self = before,
+                    Some(before) => self.take_back(before, Route::Limit, start),
                     None => self.take_back_rejection(RecordedRejection {
                         operation_key: outcome.operation_key,
                         sequence: outcome.sequence,
@@ -3192,6 +3501,22 @@ impl ResourceState {
         }
     }
 
+    /// Takes the operation back by `rollback` on `route`. On the log, debug
+    /// builds require the root `start` it began from back.
+    fn take_back(&mut self, rollback: Rollback, route: Route, start: Option<&Self>) {
+        let logged = matches!(rollback, Rollback::Log);
+        self.take_back_operation(rollback, route);
+        #[cfg(any(debug_assertions, test))]
+        if logged && let Some(start) = start {
+            crate::undo::assert_restored(self, start, route);
+            #[cfg(test)]
+            if crate::undo::sweep::sweeping() {
+                crate::undo::sweep::note_forced_take_back(route);
+            }
+        }
+        let _ = (logged, start);
+    }
+
     /// Takes back a rejection recorded on a root that was otherwise left as
     /// it was: its outcome, its archive candidate, and the counters
     /// recording it advanced. A rejection changes nothing else, except that
@@ -3203,16 +3528,21 @@ impl ResourceState {
         // The refused step of a granted participant queued its outcome
         // instead of making it a candidate.
         if self
+            .undo
             .terminal_archive_waiting
-            .remove(&recorded.sequence)
+            .remove(&mut self.terminal_archive_waiting, &recorded.sequence)
             .is_none()
         {
             self.drop_hot_candidate(&crate::ResourceTerminalRecordKeyV1::Outcome(
                 recorded.operation_key.clone(),
             ))?;
         }
-        self.outcomes.remove(&recorded.operation_key);
-        self.terminal_archive_candidates.remove(&recorded.sequence);
+        self.undo
+            .outcomes
+            .remove(&mut self.outcomes, &recorded.operation_key);
+        self.undo
+            .terminal_archive_candidates
+            .remove(&mut self.terminal_archive_candidates, &recorded.sequence);
         self.state_revision = recorded.state_revision;
         self.next_admitted_sequence = recorded.next_admitted_sequence;
         self.refresh_continuation();
@@ -4061,17 +4391,24 @@ impl ResourceState {
         replacement.revision = current.revision.next()?;
         replacement.admitted_sequence = current.admitted_sequence;
         self.unindex_demand(&current.id, current.due_at, current.expires_at);
-        self.demand_due_index
-            .entry(replacement.due_at)
-            .or_default()
-            .insert(replacement.id.clone());
-        self.demand_expiry_index
-            .entry(replacement.expires_at)
-            .or_default()
-            .insert(replacement.id.clone());
-        self.dirty_demands.insert(replacement.id.clone());
-        self.demands
-            .insert(replacement.id.clone(), replacement.clone());
+        self.undo.demand_due_index.insert(
+            &mut self.demand_due_index,
+            replacement.due_at,
+            replacement.id.clone(),
+        );
+        self.undo.demand_expiry_index.insert(
+            &mut self.demand_expiry_index,
+            replacement.expires_at,
+            replacement.id.clone(),
+        );
+        self.undo
+            .dirty_demands
+            .insert(&mut self.dirty_demands, replacement.id.clone());
+        self.undo.demands.insert(
+            &mut self.demands,
+            replacement.id.clone(),
+            replacement.clone(),
+        );
         Ok(AppliedOperation {
             quantity: 0,
             remainder: replacement.remainder(),
@@ -4196,14 +4533,25 @@ impl ResourceState {
         candidates.sort();
         let mut allocated = 0_u64;
         let mut last_leg = None;
-        let mut active_allocation_count = self
-            .reservations
-            .values()
-            .filter(|reservation| reservation.status == ReservationStatus::Active)
-            .count();
-        // One pass over the reservations for the whole pass, kept current as
-        // the pass reserves.
-        let mut reserved_by_account = self.reserved_by_account()?;
+        // What the active reservations hold, and how many there are: on the
+        // fast path from the tally kept beside the root (G-145), otherwise
+        // from one pass over the reservations for the whole pass. `added`
+        // keeps what this pass reserves on top.
+        let tallied = self.sync_reserved_tally()?;
+        #[cfg(any(debug_assertions, test))]
+        if tallied {
+            self.assert_reserved_tally();
+        }
+        let mut active_allocation_count = match self.undo.tally.as_deref() {
+            Some(tally) if tallied => tally.active(),
+            _ => self.active_reservation_count(),
+        };
+        let scanned = if tallied {
+            None
+        } else {
+            Some(self.reserved_by_account()?)
+        };
+        let mut added = BTreeMap::<ResourceAccountId, u64>::new();
         for (_, _, _, _, demand_id) in candidates {
             let demand = self.demands.get(&demand_id).cloned().ok_or_else(|| {
                 ResourceError::NotFound("allocation demand disappeared".to_owned())
@@ -4242,7 +4590,7 @@ impl ResourceState {
                     .checked_add(self.available_for_source(
                         account,
                         &demand,
-                        reserved_by_account.get(account).copied().unwrap_or(0),
+                        self.reserved_on(account, scanned.as_ref(), &added),
                     )?)
                     .ok_or(ResourceError::Overflow)
             })?;
@@ -4273,7 +4621,11 @@ impl ResourceState {
                 && grantable < needed;
             if grantable == 0 || grantable < minimum_remaining || partial_blocked {
                 if drawn == 0 && demand.fulfilled == 0 && grantable < demand.minimum_useful {
-                    let current = self.demands.get_mut(&demand.id).expect("candidate exists");
+                    let current = self
+                        .undo
+                        .demands
+                        .get_mut(&mut self.demands, &demand.id)
+                        .expect("candidate exists");
                     current.status = DemandStatus::RejectedMinimum;
                     current.rejection_reason = Some(if grant_limit == Some(0) {
                         "access_grant_unavailable".to_owned()
@@ -4282,7 +4634,9 @@ impl ResourceState {
                     });
                     current.revision = current.revision.next()?;
                     self.unindex_demand(&demand.id, demand.due_at, demand.expires_at);
-                    self.dirty_demands.remove(&demand.id);
+                    self.undo
+                        .dirty_demands
+                        .remove(&mut self.dirty_demands, &demand.id);
                     self.mark_terminal_demand_closure(&demand.id, false)?;
                 }
                 continue;
@@ -4295,7 +4649,7 @@ impl ResourceState {
                 let available = self.available_for_source(
                     &account_id,
                     &demand,
-                    reserved_by_account.get(&account_id).copied().unwrap_or(0),
+                    self.reserved_on(&account_id, scanned.as_ref(), &added),
                 )?;
                 let quantity = remaining.min(available);
                 if quantity == 0 {
@@ -4342,18 +4696,25 @@ impl ResourceState {
                     status: ReservationStatus::Active,
                     operation_key: request.operation_key.clone(),
                 };
-                self.reservation_by_demand
-                    .entry(demand.id.clone())
-                    .or_default()
+                self.undo
+                    .reservation_by_demand
+                    .entry_or_default(&mut self.reservation_by_demand, demand.id.clone())
                     .insert(reservation_id.clone());
-                let reserved = reserved_by_account
-                    .entry(reservation.account.clone())
-                    .or_default();
+                // The account's reservations with this one must stay within
+                // `u64`, as the pass over the reservations requires.
+                self.reserved_on(&reservation.account, scanned.as_ref(), &added)
+                    .checked_add(quantity)
+                    .ok_or(ResourceError::Overflow)?;
+                let reserved = added.entry(reservation.account.clone()).or_default();
                 *reserved = reserved
                     .checked_add(quantity)
                     .ok_or(ResourceError::Overflow)?;
-                self.reservations.insert(reservation_id, reservation);
-                self.allocation_legs.insert(leg_id.clone(), leg);
+                self.undo
+                    .reservations
+                    .insert(&mut self.reservations, reservation_id, reservation);
+                self.undo
+                    .allocation_legs
+                    .insert(&mut self.allocation_legs, leg_id.clone(), leg);
                 if let Some(grant_id) = demand.source_policy.access_grant() {
                     self.reserve_access_grant(grant_id, quantity)?;
                 }
@@ -4368,13 +4729,18 @@ impl ResourceState {
             }
         }
         for demand_id in candidate_ids {
-            self.dirty_demands.remove(&demand_id);
+            self.undo
+                .dirty_demands
+                .remove(&mut self.dirty_demands, &demand_id);
         }
-        Ok(AppliedOperation {
-            quantity: allocated,
-            remainder: self
-                .demands
-                .values()
+        // What the requester's open demands still need: on the fast path,
+        // with its demands indexed (G-142), from its own demands (G-145),
+        // the same set the pass over every demand selects. The fallback
+        // (`Named`) and every other path read every demand, as 0.33.0 did,
+        // so a fault of the index cannot reach the fallback's remainder
+        // (CM Design, fix round 1).
+        let open_remainder = |demands: &mut dyn Iterator<Item = &ResourceDemand>| {
+            demands
                 .filter(|demand| {
                     matches!(
                         demand.status,
@@ -4385,7 +4751,34 @@ impl ResourceState {
                     total
                         .checked_add(demand.remainder())
                         .ok_or(ResourceError::Overflow)
-                })?,
+                })
+        };
+        let fast = self.settling.checks == crate::settle::OperationChecks::Limits;
+        let own_demands = requester
+            .filter(|_| fast)
+            .and_then(|requester| self.indexed_requester_demands(requester));
+        let remainder = match own_demands {
+            Some(demands) => {
+                let indexed = open_remainder(&mut demands.into_iter());
+                // A unit test counts these reads, and may poison what the
+                // index gives here.
+                #[cfg(test)]
+                crate::settle::switch::count(|counts| counts.remainder_index_reads += 1);
+                #[cfg(test)]
+                let indexed = indexed
+                    .map(|remainder| remainder + crate::settle::switch::requester_index_poison());
+                debug_assert_eq!(
+                    indexed.as_ref().ok(),
+                    open_remainder(&mut self.demands.values()).as_ref().ok(),
+                    "the requester index gave another allocation remainder"
+                );
+                indexed
+            }
+            None => open_remainder(&mut self.demands.values()),
+        }?;
+        Ok(AppliedOperation {
+            quantity: allocated,
+            remainder,
             result_ref: last_leg.map(ResourceRecordRefV1::AllocationLeg),
             exact_evidence: Vec::new(),
         })
@@ -4545,8 +4938,11 @@ impl ResourceState {
         };
         consumption.semantic_digest =
             canonical_digest("canwu.resource.consumption.v1", &consumption)?;
-        self.consumptions
-            .insert(consumption.id.clone(), consumption.clone());
+        self.undo.consumptions.insert(
+            &mut self.consumptions,
+            consumption.id.clone(),
+            consumption.clone(),
+        );
         self.add_hot_candidate(
             consumption.terminal_sequence,
             crate::ResourceTerminalRecordKeyV1::Consumption(consumption.id.clone()),
@@ -4824,7 +5220,9 @@ impl ResourceState {
             outcome.sequence,
             crate::ResourceTerminalRecordKeyV1::Outcome(outcome.operation_key.clone()),
         )?;
-        self.outcomes.insert(outcome.operation_key.clone(), outcome);
+        self.undo
+            .outcomes
+            .insert(&mut self.outcomes, outcome.operation_key.clone(), outcome);
         Ok(())
     }
 
@@ -5094,8 +5492,12 @@ impl ResourceState {
             terminal_sequence: 0,
             access_grant,
         };
-        self.active_transfers.insert(transfer.id.clone());
-        self.transfers.insert(transfer.id.clone(), transfer);
+        self.undo
+            .active_transfers
+            .insert(&mut self.active_transfers, transfer.id.clone());
+        self.undo
+            .transfers
+            .insert(&mut self.transfers, transfer.id.clone(), transfer);
         Ok(())
     }
 
@@ -5104,9 +5506,13 @@ impl ResourceState {
         request: &ResourceTransferProgressRequestV1,
     ) -> Result<AppliedOperation, ResourceError> {
         let link_overrun = self.batch_link_overrun(request);
-        let transfer = self.transfers.get_mut(&request.transfer).ok_or_else(|| {
-            ResourceError::NotFound("resource transfer is unavailable".to_owned())
-        })?;
+        let transfer = self
+            .undo
+            .transfers
+            .get_mut(&mut self.transfers, &request.transfer)
+            .ok_or_else(|| {
+                ResourceError::NotFound("resource transfer is unavailable".to_owned())
+            })?;
         if transfer.revision != request.expected_transfer_revision || transfer.escrow == 0 {
             return Err(ResourceError::VersionConflict(
                 "resource transfer exact revision is stale or terminal".to_owned(),
@@ -5165,9 +5571,13 @@ impl ResourceState {
         &mut self,
         request: &ResourceTransferCancellationRequestV1,
     ) -> Result<AppliedOperation, ResourceError> {
-        let transfer = self.transfers.get_mut(&request.transfer).ok_or_else(|| {
-            ResourceError::NotFound("resource transfer is unavailable".to_owned())
-        })?;
+        let transfer = self
+            .undo
+            .transfers
+            .get_mut(&mut self.transfers, &request.transfer)
+            .ok_or_else(|| {
+                ResourceError::NotFound("resource transfer is unavailable".to_owned())
+            })?;
         if transfer.revision != request.expected_transfer_revision || transfer.escrow == 0 {
             return Err(ResourceError::VersionConflict(
                 "resource transfer cancellation expected a stale or terminal revision".to_owned(),
@@ -5393,14 +5803,17 @@ impl ResourceState {
                     operation_key: request.operation_key.clone(),
                     terminal_sequence: self.next_sequence()?,
                 };
-                self.losses.insert(loss.id.clone(), loss);
+                self.undo
+                    .losses
+                    .insert(&mut self.losses, loss.id.clone(), loss);
                 self.add_hot_candidate(
                     self.losses[loss_id].terminal_sequence,
                     crate::ResourceTerminalRecordKeyV1::Loss(loss_id.clone()),
                 )?;
                 let transfer = self
+                    .undo
                     .transfers
-                    .get_mut(&request.transfer)
+                    .get_mut(&mut self.transfers, &request.transfer)
                     .expect("checked above");
                 // Partial losses may have taken part of the escrow before:
                 // this loses the rest.
@@ -5421,9 +5834,13 @@ impl ResourceState {
                         "return credit requires ReturnPending".to_owned(),
                     ));
                 }
-                let source = self.accounts.get_mut(&snapshot.source).ok_or_else(|| {
-                    ResourceError::NotFound("transfer source account is unavailable".to_owned())
-                })?;
+                let source = self
+                    .undo
+                    .accounts
+                    .get_mut(&mut self.accounts, &snapshot.source)
+                    .ok_or_else(|| {
+                        ResourceError::NotFound("transfer source account is unavailable".to_owned())
+                    })?;
                 if source.revision != *expected_source_revision {
                     return Err(ResourceError::VersionConflict(
                         "return credit expected a stale source account revision".to_owned(),
@@ -5431,8 +5848,9 @@ impl ResourceState {
                 }
                 credit_account(source, quantity)?;
                 let transfer = self
+                    .undo
                     .transfers
-                    .get_mut(&request.transfer)
+                    .get_mut(&mut self.transfers, &request.transfer)
                     .expect("checked above");
                 transfer.returned = quantity;
                 transfer.escrow = 0;
@@ -5448,8 +5866,9 @@ impl ResourceState {
                     .checked_add(u128::from(quantity))
                     .ok_or(ResourceError::Overflow)?;
                 let transfer = self
+                    .undo
                     .transfers
-                    .get_mut(&request.transfer)
+                    .get_mut(&mut self.transfers, &request.transfer)
                     .expect("checked above");
                 transfer.external_outflow = quantity;
                 transfer.escrow = 0;
@@ -5460,8 +5879,9 @@ impl ResourceState {
         };
         let terminal_sequence = self.next_sequence()?;
         let transfer = self
+            .undo
             .transfers
-            .get_mut(&request.transfer)
+            .get_mut(&mut self.transfers, &request.transfer)
             .expect("checked above");
         transfer.exact_evidence = exact_evidence.clone();
         transfer.terminal_sequence = terminal_sequence;
@@ -5469,7 +5889,9 @@ impl ResourceState {
             terminal_sequence,
             crate::ResourceTerminalRecordKeyV1::Transfer(request.transfer.clone()),
         )?;
-        self.active_transfers.remove(&request.transfer);
+        self.undo
+            .active_transfers
+            .remove(&mut self.active_transfers, &request.transfer);
         // A demand that ended while this transfer was in flight held its
         // closure back for it ([`Self::mark_terminal_demand_closure`]); its
         // leg is in the live root until then.
@@ -5521,9 +5943,13 @@ impl ResourceState {
         ),
     ) -> Result<AppliedOperation, ResourceError> {
         let quantity = snapshot.escrow;
-        let account = self.accounts.get_mut(destination).ok_or_else(|| {
-            ResourceError::NotFound("destination account is unavailable".to_owned())
-        })?;
+        let account = self
+            .undo
+            .accounts
+            .get_mut(&mut self.accounts, destination)
+            .ok_or_else(|| {
+                ResourceError::NotFound("destination account is unavailable".to_owned())
+            })?;
         if account.revision != expected_destination_revision
             || account.resource_revision != snapshot.resource_revision
             || account.unit_revision != snapshot.unit_revision
@@ -5543,7 +5969,9 @@ impl ResourceState {
         let fulfillment = self.record_fulfillment(&leg, quantity, request.operation_key.clone())?;
         // The transfer is no longer in flight, so its leg no longer holds
         // back its demand's closure.
-        self.active_transfers.remove(&request.transfer);
+        self.undo
+            .active_transfers
+            .remove(&mut self.active_transfers, &request.transfer);
         self.check_batch_closure_room(
             &request.completion_certificate.acquisition,
             &request.operation_key,
@@ -5552,8 +5980,9 @@ impl ResourceState {
         self.mark_terminal_demand_closure(&leg.demand, true)?;
         let terminal_sequence = self.next_sequence()?;
         let transfer = self
+            .undo
             .transfers
-            .get_mut(&request.transfer)
+            .get_mut(&mut self.transfers, &request.transfer)
             .expect("checked above");
         transfer.accepted = quantity;
         transfer.escrow = 0;
@@ -5613,9 +6042,13 @@ impl ResourceState {
             crate::CompletionOperationBindingV1::new(ResourceOperationKind::Loss, request.quantity),
         )?;
         let quantities = self.account_quantities(&request.account)?;
-        let account = self.accounts.get_mut(&request.account).ok_or_else(|| {
-            ResourceError::NotFound("resource loss account is unavailable".to_owned())
-        })?;
+        let account = self
+            .undo
+            .accounts
+            .get_mut(&mut self.accounts, &request.account)
+            .ok_or_else(|| {
+                ResourceError::NotFound("resource loss account is unavailable".to_owned())
+            })?;
         if account.revision != request.expected_account_revision {
             return Err(ResourceError::VersionConflict(
                 "resource loss expected a stale account revision".to_owned(),
@@ -5655,7 +6088,9 @@ impl ResourceState {
             loss.terminal_sequence,
             crate::ResourceTerminalRecordKeyV1::Loss(loss.id.clone()),
         )?;
-        self.losses.insert(loss.id.clone(), loss);
+        self.undo
+            .losses
+            .insert(&mut self.losses, loss.id.clone(), loss);
         self.complete_redeemed_lease(&request.operation_key, acquisition, grant, &targets)?;
         Ok(AppliedOperation {
             quantity: request.quantity,
@@ -5720,8 +6155,9 @@ impl ResourceState {
             crate::CompletionOperationBindingV1::new(ResourceOperationKind::Loss, request.quantity),
         )?;
         let transfer = self
+            .undo
             .transfers
-            .get_mut(&request.transfer)
+            .get_mut(&mut self.transfers, &request.transfer)
             .expect("checked above");
         transfer.escrow -= request.quantity;
         transfer.lost = transfer
@@ -5753,7 +6189,9 @@ impl ResourceState {
             loss.terminal_sequence,
             crate::ResourceTerminalRecordKeyV1::Loss(loss.id.clone()),
         )?;
-        self.losses.insert(loss.id.clone(), loss);
+        self.undo
+            .losses
+            .insert(&mut self.losses, loss.id.clone(), loss);
         self.complete_redeemed_lease(&request.operation_key, acquisition, grant, &targets)?;
         Ok(AppliedOperation {
             quantity: request.quantity,
@@ -5809,8 +6247,9 @@ impl ResourceState {
             return Err(refusal.clone());
         }
         let account = self
+            .undo
             .accounts
-            .get_mut(&request.account)
+            .get_mut(&mut self.accounts, &request.account)
             .expect("checked above");
         account.place_scope.clone_from(&request.place_scope);
         account.revision = account.revision.next()?;
@@ -5945,8 +6384,9 @@ impl ResourceState {
             return Err(refusal.clone());
         }
         let account = self
+            .undo
             .accounts
-            .get_mut(&request.account)
+            .get_mut(&mut self.accounts, &request.account)
             .expect("checked above");
         account.capacity = request.capacity_after;
         account.revision = account.revision.next()?;
@@ -6193,9 +6633,13 @@ impl ResourceState {
                 ),
             )?
         };
-        let account = self.accounts.get_mut(&request.account).ok_or_else(|| {
-            ResourceError::NotFound("resource credit account is unavailable".to_owned())
-        })?;
+        let account = self
+            .undo
+            .accounts
+            .get_mut(&mut self.accounts, &request.account)
+            .ok_or_else(|| {
+                ResourceError::NotFound("resource credit account is unavailable".to_owned())
+            })?;
         if account.revision != request.expected_account_revision
             || account.resource_revision != request.resource_revision
             || account.unit_revision != request.unit_revision
@@ -6260,9 +6704,13 @@ impl ResourceState {
             ),
         )?;
         let quantities = self.account_quantities(&request.account)?;
-        let account = self.accounts.get_mut(&request.account).ok_or_else(|| {
-            ResourceError::NotFound("external outflow account is unavailable".to_owned())
-        })?;
+        let account = self
+            .undo
+            .accounts
+            .get_mut(&mut self.accounts, &request.account)
+            .ok_or_else(|| {
+                ResourceError::NotFound("external outflow account is unavailable".to_owned())
+            })?;
         if account.revision != request.expected_account_revision {
             return Err(ResourceError::VersionConflict(
                 "external outflow expected a stale account revision".to_owned(),
@@ -6349,9 +6797,13 @@ impl ResourceState {
                 ));
             }
         }
-        let account = self.accounts.get_mut(&request.account).ok_or_else(|| {
-            ResourceError::NotFound("protected-floor account is unavailable".to_owned())
-        })?;
+        let account = self
+            .undo
+            .accounts
+            .get_mut(&mut self.accounts, &request.account)
+            .ok_or_else(|| {
+                ResourceError::NotFound("protected-floor account is unavailable".to_owned())
+            })?;
         if account.revision != request.expected_account_revision {
             return Err(ResourceError::VersionConflict(
                 "protected-floor request expected a stale account revision".to_owned(),
@@ -6435,8 +6887,9 @@ impl ResourceState {
         request: &ResourceCancelDemandRequestV1,
     ) -> Result<AppliedOperation, ResourceError> {
         let demand = self
+            .undo
             .demands
-            .get_mut(&request.demand)
+            .get_mut(&mut self.demands, &request.demand)
             .ok_or_else(|| ResourceError::NotFound("resource demand is unavailable".to_owned()))?;
         if demand.revision != request.expected_demand_revision {
             return Err(ResourceError::VersionConflict(
@@ -6464,11 +6917,15 @@ impl ResourceState {
             .cloned()
             .unwrap_or_default();
         for reservation_id in reservation_ids {
-            let reservation = self.reservations.get_mut(&reservation_id).ok_or_else(|| {
-                ResourceError::InvalidDefinition(
-                    "resource demand reservation index is broken".to_owned(),
-                )
-            })?;
+            let reservation = self
+                .undo
+                .reservations
+                .get_mut(&mut self.reservations, &reservation_id)
+                .ok_or_else(|| {
+                    ResourceError::InvalidDefinition(
+                        "resource demand reservation index is broken".to_owned(),
+                    )
+                })?;
             if reservation.status != ReservationStatus::Active {
                 continue;
             }
@@ -6477,7 +6934,11 @@ impl ResourceState {
             released = released
                 .checked_add(reservation.quantity)
                 .ok_or(ResourceError::Overflow)?;
-            if let Some(leg) = self.allocation_legs.get_mut(&reservation.allocation_leg) {
+            if let Some(leg) = self
+                .undo
+                .allocation_legs
+                .get_mut(&mut self.allocation_legs, &reservation.allocation_leg)
+            {
                 leg.status = AllocationLegStatus::Released;
                 leg.revision = leg.revision.next()?;
                 leg.semantic_digest.clear();
@@ -6489,15 +6950,23 @@ impl ResourceState {
         {
             self.release_access_grant(grant_id, released)?;
         }
-        if let Some(ids) = self.demand_due_index.get_mut(&due_at) {
-            ids.remove(&request.demand);
-        }
-        if let Some(ids) = self.demand_expiry_index.get_mut(&expires_at) {
-            ids.remove(&request.demand);
-        }
-        self.demand_due_index.retain(|_, ids| !ids.is_empty());
-        self.demand_expiry_index.retain(|_, ids| !ids.is_empty());
-        self.dirty_demands.remove(&request.demand);
+        self.undo
+            .demand_due_index
+            .remove(&mut self.demand_due_index, &due_at, &request.demand);
+        self.undo.demand_expiry_index.remove(
+            &mut self.demand_expiry_index,
+            &expires_at,
+            &request.demand,
+        );
+        self.undo
+            .demand_due_index
+            .retain_nonempty(&mut self.demand_due_index);
+        self.undo
+            .demand_expiry_index
+            .retain_nonempty(&mut self.demand_expiry_index);
+        self.undo
+            .dirty_demands
+            .remove(&mut self.dirty_demands, &request.demand);
         self.mark_terminal_demand_closure(&request.demand, false)?;
         Ok(AppliedOperation {
             quantity: 0,
@@ -6517,9 +6986,13 @@ impl ResourceState {
                 "resource allocation leg is not consumable".to_owned(),
             ));
         }
-        let reservation = self.reservations.get_mut(&leg.reservation).ok_or_else(|| {
-            ResourceError::InvalidDefinition("allocation leg lost its reservation".to_owned())
-        })?;
+        let reservation = self
+            .undo
+            .reservations
+            .get_mut(&mut self.reservations, &leg.reservation)
+            .ok_or_else(|| {
+                ResourceError::InvalidDefinition("allocation leg lost its reservation".to_owned())
+            })?;
         if reservation.status != ReservationStatus::Active
             || reservation.account != leg.account
             || reservation.quantity != leg.quantity
@@ -6528,9 +7001,13 @@ impl ResourceState {
                 "allocation reservation is unavailable or differs".to_owned(),
             ));
         }
-        let account = self.accounts.get_mut(&leg.account).ok_or_else(|| {
-            ResourceError::NotFound("allocation account is unavailable".to_owned())
-        })?;
+        let account = self
+            .undo
+            .accounts
+            .get_mut(&mut self.accounts, &leg.account)
+            .ok_or_else(|| {
+                ResourceError::NotFound("allocation account is unavailable".to_owned())
+            })?;
         if account.revision != expected_account_revision
             || account.resource_revision != leg.resource_revision
             || account.unit_revision != leg.unit_revision
@@ -6542,7 +7019,11 @@ impl ResourceState {
         debit_account(account, leg.quantity)?;
         reservation.status = ReservationStatus::Consumed;
         reservation.revision = reservation.revision.next()?;
-        let current_leg = self.allocation_legs.get_mut(&leg.id).expect("leg exists");
+        let current_leg = self
+            .undo
+            .allocation_legs
+            .get_mut(&mut self.allocation_legs, &leg.id)
+            .expect("leg exists");
         current_leg.status = AllocationLegStatus::Consumed;
         current_leg.revision = current_leg.revision.next()?;
         current_leg.semantic_digest.clear();
@@ -6575,9 +7056,13 @@ impl ResourceState {
         operation_key: ResourceOperationKey,
     ) -> Result<ResourceFulfillment, ResourceError> {
         let (demand_id, remainder, due_at, expires_at, open) = {
-            let demand = self.demands.get_mut(&leg.demand).ok_or_else(|| {
-                ResourceError::InvalidDefinition("allocation leg lost its demand".to_owned())
-            })?;
+            let demand = self
+                .undo
+                .demands
+                .get_mut(&mut self.demands, &leg.demand)
+                .ok_or_else(|| {
+                    ResourceError::InvalidDefinition("allocation leg lost its demand".to_owned())
+                })?;
             demand.fulfilled = demand
                 .fulfilled
                 .checked_add(quantity)
@@ -6609,17 +7094,27 @@ impl ResourceState {
         };
         // A terminal demand left its indexes when it became terminal.
         if open && remainder == 0 {
-            if let Some(ids) = self.demand_due_index.get_mut(&due_at) {
-                ids.remove(&demand_id);
-            }
-            if let Some(ids) = self.demand_expiry_index.get_mut(&expires_at) {
-                ids.remove(&demand_id);
-            }
-            self.demand_due_index.retain(|_, ids| !ids.is_empty());
-            self.demand_expiry_index.retain(|_, ids| !ids.is_empty());
-            self.dirty_demands.remove(&demand_id);
+            self.undo
+                .demand_due_index
+                .remove(&mut self.demand_due_index, &due_at, &demand_id);
+            self.undo.demand_expiry_index.remove(
+                &mut self.demand_expiry_index,
+                &expires_at,
+                &demand_id,
+            );
+            self.undo
+                .demand_due_index
+                .retain_nonempty(&mut self.demand_due_index);
+            self.undo
+                .demand_expiry_index
+                .retain_nonempty(&mut self.demand_expiry_index);
+            self.undo
+                .dirty_demands
+                .remove(&mut self.dirty_demands, &demand_id);
         } else if open {
-            self.dirty_demands.insert(demand_id.clone());
+            self.undo
+                .dirty_demands
+                .insert(&mut self.dirty_demands, demand_id.clone());
         }
         let sequence = self.next_sequence()?;
         let id = ResourceFulfillmentId::new(format!("resource:fulfillment:{sequence}"))?;
@@ -6643,7 +7138,9 @@ impl ResourceState {
         };
         fulfillment.semantic_digest =
             canonical_digest("canwu.resource.fulfillment.v1", &fulfillment)?;
-        self.fulfillments.insert(id, fulfillment.clone());
+        self.undo
+            .fulfillments
+            .insert(&mut self.fulfillments, id, fulfillment.clone());
         self.add_hot_candidate(
             fulfillment.terminal_sequence,
             crate::ResourceTerminalRecordKeyV1::Fulfillment(fulfillment.id.clone()),
@@ -7463,7 +7960,8 @@ impl ResourceState {
             ));
         }
         self.validate_access_grant_contract(grant)?;
-        self.access_grants.insert(
+        self.undo.access_grants.insert(
+            &mut self.access_grants,
             grant.grant_id.clone(),
             crate::ResourceAccessGrantRecordV1 {
                 grant: grant.clone(),
@@ -7486,8 +7984,9 @@ impl ResourceState {
         request: &ResourceRevokeAccessGrantRequestV1,
     ) -> Result<AppliedOperation, ResourceError> {
         let record = self
+            .undo
             .access_grants
-            .get_mut(&request.grant_id)
+            .get_mut(&mut self.access_grants, &request.grant_id)
             .ok_or_else(|| {
                 ResourceError::NotFound("resource access grant is unavailable".to_owned())
             })?;
@@ -7538,9 +8037,12 @@ impl ResourceState {
         &mut self,
         grant_id: &crate::ResourceAccessGrantId,
     ) -> Result<&mut crate::ResourceAccessGrantRecordV1, ResourceError> {
-        self.access_grants.get_mut(grant_id).ok_or_else(|| {
-            ResourceError::InvalidDefinition("resource demand lost its access grant".to_owned())
-        })
+        self.undo
+            .access_grants
+            .get_mut(&mut self.access_grants, grant_id)
+            .ok_or_else(|| {
+                ResourceError::InvalidDefinition("resource demand lost its access grant".to_owned())
+            })
     }
 
     /// Charges a new reservation to its grant's cap.
@@ -8043,8 +8545,12 @@ impl ResourceState {
         for demand_id in expired {
             self.expire_demand(&demand_id, false)?;
         }
-        self.demand_due_index.retain(|_, ids| !ids.is_empty());
-        self.demand_expiry_index.retain(|_, ids| !ids.is_empty());
+        self.undo
+            .demand_due_index
+            .retain_nonempty(&mut self.demand_due_index);
+        self.undo
+            .demand_expiry_index
+            .retain_nonempty(&mut self.demand_expiry_index);
         Ok(())
     }
 
@@ -8074,7 +8580,11 @@ impl ResourceState {
         ) {
             return Ok(());
         }
-        let demand = self.demands.get_mut(demand_id).expect("selected above");
+        let demand = self
+            .undo
+            .demands
+            .get_mut(&mut self.demands, demand_id)
+            .expect("selected above");
         demand.status = DemandStatus::Expired;
         demand.revision = demand.revision.next()?;
         let mut released = 0_u64;
@@ -8084,12 +8594,16 @@ impl ResourceState {
             .cloned()
             .unwrap_or_default();
         for reservation_id in reservation_ids {
-            let reservation = self.reservations.get_mut(&reservation_id).ok_or_else(|| {
-                ResourceError::InvalidDefinition(
-                    "resource demand reservation index contains an unavailable reservation"
-                        .to_owned(),
-                )
-            })?;
+            let reservation = self
+                .undo
+                .reservations
+                .get_mut(&mut self.reservations, &reservation_id)
+                .ok_or_else(|| {
+                    ResourceError::InvalidDefinition(
+                        "resource demand reservation index contains an unavailable reservation"
+                            .to_owned(),
+                    )
+                })?;
             if reservation.status != ReservationStatus::Active {
                 continue;
             }
@@ -8098,7 +8612,11 @@ impl ResourceState {
             released = released
                 .checked_add(reservation.quantity)
                 .ok_or(ResourceError::Overflow)?;
-            if let Some(leg) = self.allocation_legs.get_mut(&reservation.allocation_leg) {
+            if let Some(leg) = self
+                .undo
+                .allocation_legs
+                .get_mut(&mut self.allocation_legs, &reservation.allocation_leg)
+            {
                 leg.status = AllocationLegStatus::Expired;
                 leg.revision = leg.revision.next()?;
                 leg.semantic_digest.clear();
@@ -8111,7 +8629,9 @@ impl ResourceState {
             self.release_access_grant(grant_id, released)?;
         }
         self.unindex_demand(demand_id, snapshot.due_at, snapshot.expires_at);
-        self.dirty_demands.remove(demand_id);
+        self.undo
+            .dirty_demands
+            .remove(&mut self.dirty_demands, demand_id);
         self.mark_terminal_demand_closure(demand_id, room_is_measured_after)
     }
 
@@ -8125,17 +8645,29 @@ impl ResourceState {
         due_at: SimTime,
         expires_at: SimTime,
     ) {
-        if let Some(ids) = self.demand_due_index.get_mut(&due_at) {
-            ids.remove(demand_id);
-            if ids.is_empty() {
-                self.demand_due_index.remove(&due_at);
-            }
+        self.undo
+            .demand_due_index
+            .remove(&mut self.demand_due_index, &due_at, demand_id);
+        if self
+            .demand_due_index
+            .get(&due_at)
+            .is_some_and(BTreeSet::is_empty)
+        {
+            self.undo
+                .demand_due_index
+                .remove_key(&mut self.demand_due_index, &due_at);
         }
-        if let Some(ids) = self.demand_expiry_index.get_mut(&expires_at) {
-            ids.remove(demand_id);
-            if ids.is_empty() {
-                self.demand_expiry_index.remove(&expires_at);
-            }
+        self.undo
+            .demand_expiry_index
+            .remove(&mut self.demand_expiry_index, &expires_at, demand_id);
+        if self
+            .demand_expiry_index
+            .get(&expires_at)
+            .is_some_and(BTreeSet::is_empty)
+        {
+            self.undo
+                .demand_expiry_index
+                .remove_key(&mut self.demand_expiry_index, &expires_at);
         }
     }
 
@@ -8358,12 +8890,30 @@ impl ResourceState {
         let DemandExpirySelection {
             demands,
             records,
-            mut more_due,
-            mut shortage,
+            more_due,
+            shortage,
         } = selection;
         if demands.is_empty() {
             return Ok(shortage.map_or(DemandExpirySweep::Quiet, DemandExpirySweep::NoRoom));
         }
+        debug_assert!(
+            !self.undo.is_active(),
+            "G-144: the expiry sweep is not an operation"
+        );
+        self.undo.hold_copy();
+        let swept = self.expire_selected_demands_on_copy(demands, records, more_due, shortage);
+        self.undo.release_copy();
+        swept
+    }
+
+    /// [`Self::expire_selected_demands`], with its copy held.
+    fn expire_selected_demands_on_copy(
+        &mut self,
+        demands: Vec<ResourceDemandId>,
+        records: usize,
+        mut more_due: bool,
+        mut shortage: Option<RoomShortage>,
+    ) -> Result<DemandExpirySweep, ResourceError> {
         let before = self.clone();
         for demand_id in &demands {
             self.expire_demand(demand_id, true)?;
@@ -8376,7 +8926,9 @@ impl ResourceState {
         let mut kept = demands;
         loop {
             if kept.is_empty() {
-                *self = before;
+                // The running byte count stays, and counts the keys the
+                // expiries touched again from the copy.
+                self.restore_whole(before);
                 return Ok(DemandExpirySweep::NoRoom(RoomShortage::RootLimit));
             }
             self.report_dirty_grants
@@ -8399,7 +8951,7 @@ impl ResourceState {
                     kept.truncate(kept.len() / 2);
                     shortage = Some(RoomShortage::RootLimit);
                     more_due = false;
-                    *self = before.clone();
+                    self.restore_whole(before.clone());
                     for demand_id in &kept {
                         self.expire_demand(demand_id, true)?;
                     }
@@ -9185,7 +9737,7 @@ impl ResourceState {
     /// which reports the error. Its cost is the live root's encoding and
     /// the books of leases and budgets, not the records the boundary
     /// settled.
-    fn check_operation_limits(&self, max_state_bytes: usize) -> Result<(), ResourceError> {
+    fn check_operation_limits(&mut self, max_state_bytes: usize) -> Result<(), ResourceError> {
         let exceeded = || {
             Err(ResourceError::LimitExceeded(
                 "a resource limit may be exceeded".to_owned(),
@@ -9206,7 +9758,9 @@ impl ResourceState {
         self.completion_leases.validate(&self.run_budget)?;
         self.external_completion_participants
             .validate(&self.run_budget)?;
-        if self.encoded_root_bytes()? > max_state_bytes {
+        // The running count (G-144, stage 2): what the operation wrote is
+        // counted again, not the whole root.
+        if self.running_root_bytes()? > max_state_bytes {
             return exceeded();
         }
         Ok(())
@@ -9221,13 +9775,15 @@ impl ResourceState {
     /// it is, and ends the fast attempt, which the plugin's fallback then
     /// replaces.
     fn check_operation(
-        &self,
+        &mut self,
         max_state_bytes: usize,
         key: &ResourceOperationKey,
     ) -> Result<(), ResourceError> {
         use crate::settle::OperationChecks;
         #[cfg(test)]
         crate::settle::switch::count_check(self.settling.checks);
+        #[cfg(test)]
+        crate::settle::switch::note_measured(self, key);
         match self.settling.checks {
             OperationChecks::Full => self.validate_within(max_state_bytes),
             OperationChecks::Named => {

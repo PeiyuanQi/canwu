@@ -1323,18 +1323,34 @@ records, bytes read, and bytes written), the close included. The budget is a
 host choice and never state: the boundary checks the room (16,384 carried
 records, 64 carried blobs), never the budget. It is a target, not a bound. A
 step always takes the first unit of its work, and it sizes a unit by reading
-it, so a step passes its read limit in two ways only. A unit it had to take to
-make progress may exceed the limit; the step's reads are then held to what it
-charged for the units it took, and it takes no further unit. And the one unit
-it read and then turned down is charged and left for the next step, after
-which the step reads nothing more: a source blob with the lookup paths of its
-keys, a leaving record with the commit directories and filter pages read to
-size it, a lookup leaf, or one hot record's lookup path. Every read is charged
-exactly: blobs, commit directories, lookup pages, and filter pages;
-filter-page writes are charged as the filter extension counts them, and
-lookup-path rewrites by estimate. One step settles in each boundary when the
-host enqueues the previous step's retention acknowledgement before the next
-step.
+it. The charge may exceed the read target for a unit needed to make
+progress or for the reads used to size one unit the step then declines.
+When testing whether a lookup page can collapse, a prune can also read
+unchanged siblings after the charge is fixed. These reads are uncharged.
+One step settles in each boundary when the host enqueues the
+previous step's retention acknowledgement before the next step.
+
+Since 0.34.0 the budget includes verification reads and lookup rewrites.
+The read limit bounds the prepare's reads together with the enqueue's
+read-back: the objects the enqueue loads again after it stores them (the new
+directory, its blobs and pages, the carried blobs, the new lookup pages on the
+paths of the keys the step adds, and every new filter page). Each unit is
+charged its share of the read-back as it is taken, and a carry unit's
+read-back is part of the unit, so the read limit never ends a chunk inside a
+source blob. Writes are charged at their encoded size: the rewrite of the
+lookup pages on a key's path is computed from the index pages the prepare
+read, with no constant for each key, and filter pages are charged as the
+filter extension counts them. Carry, filter, and opening steps are charged
+exactly what they write. A prune prices lookup rewrites before deletion and
+estimates each pruned leaf at its stored size plus 700 bytes. The whole
+step can therefore exceed the write target. The
+overshoot rule above is unchanged: for a step that took no forced unit, the
+charged reads plus read-back, less the declined unit, stay within the read
+limit. A budget without byte limits plans as it did in 0.33.0; with them a
+step may take fewer units, so a byte-limited run's step boundaries differ from
+0.33.0's. The budget is still never state, and no stored object changes. See
+the [archive step estimate
+proposal](proposals/resource-archive-step-estimate.md).
 
 Each step lists the lookup pages and the staged filter pages it superseded
 (`superseded_lookup_pages`, `superseded_filter_pages`). Pages are
@@ -1378,11 +1394,10 @@ boundaries (`ArchiveObjectCache::interior_sweeps` tells a held page when to
 touch the cache again). One case differs: a held object that the store loses
 in the middle of a boundary still answers for the rest of that scope.
 
-Since 0.33.0 the resource lifecycle settles a boundary faster: the time for
-refused passes grows in step with their number, and accepted passes are
-faster but not yet linear (see the 0.33.0 known limits in
-`docs/versioning.md`). After each packet that is not
-archive maintenance, the hot terminal records it left as archive candidates
+Since 0.33.0 the resource lifecycle settles a boundary on a fast path, and
+the time for refused passes grows in step with their number; 0.34.0 removes
+the costs 0.33.0 left on accepted passes (the next two paragraphs). After each
+packet that is not archive maintenance, the hot terminal records it left as archive candidates
 move aside, out of the working root; a later packet that reads one takes it
 back under the attach rules above, as it reads a record settled in an earlier
 boundary. Each operation checks the limits only (the record counts, the
@@ -1399,10 +1414,52 @@ never reaches it. Each fallback leaves the host the plugin host diagnostic
 `canwu.resource.settle_fallback.v1` (see "plugin host diagnostics" below),
 which `resource_settle_fallback_count` counts for a run: any count above 0 is
 an engine fault. Recorded results, state, formats, and the semantic hash are
-unchanged. An accepted pass still copies and encodes the live root, so
-accepted passes keep a cost that grows with the open demands (G-144). See the
-[linear resource lifecycle settle
+unchanged. See the [linear resource lifecycle settle
 proposal](proposals/resource-lifecycle-settle-linear.md).
+
+Since 0.34.0 an operation on the fast path no longer copies the live root for
+its rollback or encodes it for the byte cap. Each operation keeps an undo log:
+the prior value of every key it writes in the record maps, the indexes, and
+the archive candidate queues, and a copy, taken at its start, of the other
+fields, which are small or grow with leases, holders, and hot records. A
+take-back (a rejection's apply error, a room shortage, or the byte cap's
+refusal) restores what was noted. The limit check reads a running byte count
+built at the first check and rebuilt if discarded. The log and count
+do not affect persistence, hashing or root equality. A clone, fork,
+decoded root or restored root starts with neither. Every build checks
+the count before discarding it during settlement and checks any count
+retained after validation against the encoded size of a copy. A mismatch
+ends the fast attempt. The fallback settles the boundary and records the
+difference. The
+fallback and the public `ResourceState::apply_operation` keep the whole-root
+copy, a production output batch still copies the root once for the batch, and
+the demand-expiry sweep once for the sweep. What the comparison catches is
+stated in the proposal: "In every build, a drift that lasts until the count
+(or the tally, below) is dropped or the boundary ends. A drift that a later
+write to the same key corrects within the boundary heals before either
+comparison and is not caught by them"; debug builds compare after every
+operation, check every take-back and every settled operation against a copy,
+and so run slower. Recorded results, state, formats, and the semantic hash are
+unchanged. See the [resource operation undo log
+proposal](proposals/resource-operation-undo-log.md).
+
+Since 0.34.0 an allocation pass on the fast path also no longer walks every
+reservation and every demand. It sums its requester's open-demand remainder
+over the requester index, and it reads what the active reservations hold on
+each account, and how many are active, from a reservation tally kept for the
+boundary and brought up to date from the reservations the undo log marks as
+written. The tally is excluded from persistence, hashing and root equality.
+The fallback builds no tally and reads every demand for the remainder.
+Every build checks any retained tally against all reservations after
+validation and before discarding it during settlement. A difference
+ends the fast attempt and leaves the host a second plugin host diagnostic,
+`canwu.resource.settle_tally_mismatch.v1`
+(`RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`), beside the fallback's; a host
+counts it with `PluginHostDiagnostics::count` under the resource plugin's
+name, and any count above 0 is an engine fault. Its comparisons catch what
+the running count's do, in the words quoted above. See the section "The
+reservation tally" of the [resource operation undo log
+proposal](proposals/resource-operation-undo-log.md).
 
 No packet a host application or a holder can send fails a resource boundary.
 Room is measured on the result: a refused operation needs room for its

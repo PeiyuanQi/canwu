@@ -35,8 +35,20 @@
 //!
 //! Each sample also reports its run's G-142 settlement fallbacks
 //! (`"fallbacks"`, per sample and summed per size), which a quiet bench
-//! keeps at zero. 0.32.0 has no such count: to build the bin against it,
-//! delete every line that contains `fallbacks` (`sed /fallbacks/d`).
+//! keeps at zero. Beside them it reports the run's G-145 reservation tally
+//! mismatches (`"tally_mismatches"`, per sample and summed per size), which
+//! a quiet bench keeps at zero as well. Either count above zero is a stop:
+//! the bin warns, and fails after its report. Every line of the tally count
+//! is marked `g145-strip`. To build the bin against 0.33.0, which has no
+//! tally, delete those lines (`sed /g145-strip/d`); against 0.32.0, which
+//! has neither count, delete every line that contains `fallbacks` as well
+//! (`sed '/fallbacks\|g145-strip/d'`).
+//!
+//! Each sample also times one copy of the live root the boundary left
+//! (`"root_copy"`, `ResourceState::clone`; G-144, CM Design's `<CMD-2>`
+//! answer): the copy that a production output batch takes once per batch,
+//! and that the demand expiry sweep takes once per sweep. Neither is taken
+//! once per operation; the figure says what each costs at that root size.
 //!
 //! Run it in release mode: `cargo run --release --bin resource-settle-bench
 //! -- [--sizes 256,512,2048] [--samples N] [--arm rejected|accepted|both]
@@ -436,6 +448,10 @@ fn archive_run() -> BenchResult<(Canwu, Value)> {
 // Samples
 // ---------------------------------------------------------------------------
 
+// The G-145 reservation tally mismatches of a run (g145-strip).
+const TALLY_MISMATCH: &str = canwu_resource::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC; // g145-strip
+const PLUGIN: &str = canwu_resource::PLUGIN_NAME; // g145-strip
+
 struct Sample {
     settle_ms: f64,
     handler_ms: Option<f64>,
@@ -444,6 +460,11 @@ struct Sample {
     unsettled: usize,
     /// The fork's resource settlement fallbacks: zero on a quiet bench.
     fallbacks: u64,
+    /// Its reservation tally mismatches (G-145): zero on a quiet bench (g145-strip).
+    tally_mismatches: u64, // g145-strip
+    /// One copy of the live root the boundary left: the output batch's and
+    /// the expiry sweep's copy.
+    root_copy_ms: f64,
     start_utc: String,
     end_utc: String,
 }
@@ -506,6 +527,10 @@ fn sample(
         .pop()
         .map(|profile| lifecycle_ms(&profile));
     let (_, root) = resource_state(&fork)?.ok_or("the resource root is missing")?;
+    let copied = Instant::now();
+    let copy = std::hint::black_box(ResourceState::clone(&root));
+    let root_copy_ms = milliseconds(copied);
+    drop(copy);
     let mut sample = Sample {
         settle_ms,
         handler_ms,
@@ -513,6 +538,8 @@ fn sample(
         rejected: 0,
         unsettled: 0,
         fallbacks: canwu_resource::resource_settle_fallback_count(fork.plugin_host_diagnostics()),
+        tally_mismatches: fork.plugin_host_diagnostics().count(PLUGIN, TALLY_MISMATCH), // g145-strip
+        root_copy_ms,
         start_utc,
         end_utc,
     };
@@ -590,11 +617,22 @@ fn measure_arm(arm: Arm, options: &Options, warnings: &mut Vec<String>) -> Bench
         }
         let settle: Vec<f64> = list.iter().map(|sample| sample.settle_ms).collect();
         let handler: Vec<f64> = list.iter().filter_map(|sample| sample.handler_ms).collect();
+        let copy: Vec<f64> = list.iter().map(|sample| sample.root_copy_ms).collect();
+        // Any fallbacks are a STOP (G-144, `<CMD-4>`): the bin warns, and fails after its report.
+        let fallbacks: Vec<u64> = list.iter().map(|sample| sample.fallbacks).collect();
+        let fallbacks_seen = fallbacks.iter().any(|&count| count > 0);
+        warnings.extend(fallbacks_seen.then(|| format!("{passes}: fallbacks {fallbacks:?}")));
+        // So are tally mismatches (G-145) (g145-strip).
+        let tally: Vec<u64> = list.iter().map(|sample| sample.tally_mismatches).collect(); // g145-strip
+        let tally_seen = tally.iter().any(|&count| count > 0); // g145-strip
+        warnings.extend(tally_seen.then(|| format!("{passes}: tally mismatches {tally:?}"))); // g145-strip
         sizes.push(json!({
             "passes": passes,
             "settle_boundary": spread(&settle),
             "fallbacks": list.iter().map(|sample| sample.fallbacks).sum::<u64>(),
+            "tally_mismatches": tally.iter().sum::<u64>(), // g145-strip
             "lifecycle_handler": spread(&handler),
+            "root_copy": spread(&copy),
             "per_sample": list
                 .iter()
                 .map(|sample| json!({
@@ -604,6 +642,8 @@ fn measure_arm(arm: Arm, options: &Options, warnings: &mut Vec<String>) -> Bench
                     "rejected": sample.rejected,
                     "unsettled": sample.unsettled,
                     "fallbacks": sample.fallbacks,
+                    "tally_mismatches": sample.tally_mismatches, // g145-strip
+                    "root_copy_ms": sample.root_copy_ms,
                     "start_utc": sample.start_utc,
                     "end_utc": sample.end_utc,
                 }))
@@ -651,5 +691,9 @@ fn main() -> BenchResult<()> {
         Some(path) => fs::write(path, text)?,
         None => println!("{text}"),
     }
+    let fallbacks = warnings.iter().any(|warning| warning.contains("fallbacks"));
+    assert!(!fallbacks, "fallbacks: a quiet bench has none");
+    let tally = warnings.iter().any(|w| w.contains("tally mismatches")); // g145-strip
+    assert!(!tally, "tally mismatches: a quiet bench has none"); // g145-strip
     Ok(())
 }

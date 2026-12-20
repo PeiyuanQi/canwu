@@ -6,6 +6,12 @@ changes": B11-B14 closed, the figures hold with the prune budgeted per step) and
 S39 and N30-N34 folded into the text below and the build's notes in §24. §23 maps each r7 finding to this
 text; §22 to §17 keep the earlier tables.
 
+**0.34.0 (hardening items H1 and H2).** What the step budget's byte limits charge changes: `max_read_bytes` also
+bounds the enqueue's read-back, and `max_write_bytes` is charged the encoded size computed from the index. The
+contract is `resource-archive-step-estimate.md`. The sentences of this text that it replaces are marked "0.34.0"
+where they stand: §5's bound and stated limit, §13, D43, and §24's step budget and estimate. The stated limit is
+given for the 0.34.0 candidate in §5, with first misses in §3 of the step estimate proposal.
+
 What changed from revision 7, in short:
 
 - **B15.** An entry without `r` (a root activated with an archive head) reads as revision `F − 1` everywhere: `R`,
@@ -888,6 +894,11 @@ Proof, by induction over the commits applied after the opening one:
      step is read again; a source blob is read by two chunks only where `max_records` or, from revision 7, the write limit
      splits it, and such a step filled that limit; `selected` fills after the advance's units, revision 7 S30),
      so the step did more than half a limit of new work, out of `T_r` or `T_w`.
+   - **0.34.0 (H1).** The read limit also bounds the read-back, so `T_r` is the steps' reads plus their read-back,
+     and a unit is "larger than a quarter of the byte limit" when its reads plus its read-back are. A carry unit of
+     256 keys can pass a quarter of the read limit that way while no stored object does. Tests 17 and 30 count
+     stored blobs and filter pages over a quarter of the limit as their `U`, which leaves out a unit's key paths
+     and read-back, so their bound holds by the margin of the `T_r` term, not by this proof.
    - Then the build cursor is at `C_k`, `R` is empty, and the canonical prepare sets `closes` on the next step (the
      `+ 1`), or on the last working step itself.
 
@@ -992,6 +1003,12 @@ revision 6's ruling 2).**
     one month's records, and about 9,280 with little carry; at all outcomes about 4,635, 9,000 and 11,970. These
     hold with 2 ordinary commits a month and daily boundaries. The formula above is an estimate for other mixes, and
     it overstates the limit by up to 20 % with little carry.
+  - **0.34.0 (H1, H2).** The figures above were measured on 0.32.0, whose steps did not charge the read-back. With
+    it charged a carry chunk ends sooner, so an advance with a heavy carry takes more steps: the stress row (CM's ×3
+    rate, `C` = 3.5 `N`) took 13 steps a month at half outcomes and 15 at all outcomes before. On 0.34.0 those
+    cases took 15 and 17 steps. With little carry, `C = N` and `C = 3.5N` respectively, the largest tested fits
+    were 9,280, 5,760 and 2,100 filter keys a month at half outcomes, or 11,970, 8,100 and 3,605 at all outcomes.
+    Carry-heavy months fit about 10–22% fewer keys because the read-back counts against 8 MiB.
   - **Hosts above the limit are out of scope** (CM Design's ruling). Their remedy is **more than one step per
     boundary**, which this design names and does not build. (Bigger steps break the 100 ms budget; a build ordered by
     key across steps would roughly halve its writes; neither is needed at CM's rate.)
@@ -2087,7 +2104,7 @@ this is transient and not growth. Each chunk of an advance writes its carried re
   about 6,400 with one month's carry, about 9,280 with little carry (measured; §5), with 2 ordinary commits a month
   and daily boundaries. Hosts above it are out of scope; their remedy is more than one step per boundary, not built
   here. A paused month grows at the full pre-horizon rate, and catching up takes two advances (§5). The release notes
-  state both.
+  state both. **0.34.0 (H1, H2):** §5 gives the revised fits with read-back charged.
 - **The figures hold only for a host that saves after the prune finishes** (CM Design's note on revision 8), and
   assume each cut removes whole months (S37). A host
   that always saves before the pass ends reads about 19-22 % in the first month after the first cut and about
@@ -2308,7 +2325,8 @@ D1-D13 stand as revision 2 left them, with the changes below. D14 is withdrawn.
   at half outcomes with carries up to 3.5 times the leaving records; about 6,400 with one month's carry; about 11,600
   with little carry; formula in §5), in this proposal and the release notes beside the monthly-advance assumption.
   After test 26 the stated figures are the ones measured to fit (CM Design, 2026-12-17): about 2,700, 6,400 and 9,280
-  at half outcomes, and 4,635, 9,000 and 11,970 at all outcomes. Hosts above it are out of scope; their remedy, more
+  at half outcomes, and 4,635, 9,000 and 11,970 at all outcomes (0.34.0, with the read-back charged:
+  2,100, 5,760 and 9,280 at half outcomes, or 3,605, 8,100 and 11,970 at all outcomes). Hosts above it are out of scope; their remedy, more
   than one step per boundary, is named, not built. Scale B is withdrawn; test 26 reports horizon steps a month (CM's
   STOP counts steps, above 14 trips) at scale A and at the limit, and the formula stays in §5 (CM Design's note on
   revision 8).
@@ -2473,6 +2491,9 @@ build adds or settles these points; the hand-back (`run-next/handbacks/g140-code
   Filter-page writes are the extension's own count; the lookup-path rewrites (about 900 B a carried or selected key;
   a pruned leaf plus about 700 B) stay the §5 estimates. A step passes the read limit only by its progress unit or by
   the one unit it reads and turns down (§5, run 4 point 3). The budget is a host choice, never state.
+  **0.34.0 (H1, H2):** the read limit also bounds the enqueue's read-back, a carry unit's read-back included in the
+  unit; the lookup rewrite of a carried or selected key is computed from the index pages the prepare read, and the
+  900 B a key is gone; a pruned leaf stays at its stored size plus 700 B (`resource-archive-step-estimate.md`).
 - **The handle rule and one step a boundary.** A step meets `HandleOpen` while the previous commit's handle is
   unacknowledged. The retention acknowledgement does not move the source root and settles before the step when it is
   enqueued first, so the host finalizes the previous step, enqueues its acknowledgement, then enqueues the next
@@ -2516,7 +2537,9 @@ build adds or settles these points; the hand-back (`run-next/handbacks/g140-code
 - **The estimate (CM Design's D4).** Blob, leaf and line-search bytes are counted exactly; lookup-path and
   filter-path rewrites by §5's estimates. Test 26 prints, per step, the prepare's estimated read and written bytes
   beside the enqueue's measured ones (`prepare_resource_archive_horizon_estimated`, a hidden diagnostic read, not a
-  host contract), so an estimate that undercounts shows.
+  host contract), so an estimate that undercounts shows. **0.34.0 (H1, H2):** the estimate gains `read_back_bytes`;
+  on carry, filter and opening steps the write charge and the read-back charge are exact, and only pruned leaves are
+  still estimated.
 - **Cache tiers (fix pass, review r1a R5).** `ArchiveObjectCache` runs two clocks, as §6 says: leaf filter pages are
   evicted first, interior pages only once no leaf is left (`ArchiveObjectTier`, `insert_in_tier`).
 - **Pin participant names (deviation 6, worded as review r1a has it).** `PinsUnavailable.plugin` is the error

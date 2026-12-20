@@ -64,6 +64,24 @@ cargo run --locked -p canwu-reference-world --example starter
 cargo run --locked -p canwu-api --example phased_boundary
 cargo run --locked -p canwu-api --example plugin
 cargo run --locked -p canwu-api --example decision_ticket
+cargo run --locked -p canwu-ming-fiscal-reference --example ming_fiscal_starter -- hongwu-1391
+cargo run --locked -p canwu-ming-fiscal-reference --example ming_fiscal_starter -- wanli-1581
+cargo run --locked -p canwu-ming-fiscal-reference --example ming_fiscal_starter -- hongguang-1644
+cargo run --locked -p canwu-ming-fiscal-reference --example ming_fiscal_starter -- hongwu-1391 --days 365 --cadence monthly
+cargo run --locked -p canwu-economy-reference --example grain_loop
+cargo run --locked -p canwu-api --example uncertainty_resolution
+cargo run --locked -p canwu-api --example governance_transition
+cargo run --locked -p canwu-api --example continuous_game_loop
+cargo run --locked -p canwu-society --example local_community_diffusion
+cargo run --locked -p canwu-information --example confidential_copy_release
+cargo run --locked -p canwu-information --example encoded_interception
+cargo run --locked -p canwu-correspondence --example routed_correspondence
+cargo run --locked -p canwu-military-reference --example military_starter
+cargo run --locked -p canwu-technology --example technology_diffusion
+cargo run --locked -p canwu-resource --example resource_lifecycle
+cargo run --locked -p canwu-resource --example completion_lease
+cargo run --locked -p canwu-production --example process_constraints
+cargo run --locked -p canwu-routing --example routing_scale
 cargo +1.88.0 check --locked --workspace --all-targets
 cargo fmt --manifest-path benchmarks/performance-harness/Cargo.toml -- --check
 cargo clippy --locked --manifest-path benchmarks/performance-harness/Cargo.toml --all-targets --all-features -- -D warnings
@@ -75,6 +93,13 @@ cargo test --locked --workspace --features canwu-api/continuation-gate,canwu-tec
 ```
 
 - `RUSTDOCFLAGS=-Dwarnings` makes any rustdoc warning fail the doc build.
+- The `cargo run` lines run every example that the README or the website
+  shows. An example that does not build or run holds the release. Compare
+  each value a page prints (checkpoint hashes, counts, ids, tables) with the
+  release run's output, and correct the page from that output where they
+  differ. Together they take about 20 minutes on a warm compile cache, most
+  of it `uncertainty_resolution` (about 12 minutes in a debug build) and
+  `grain_loop` (about 4).
 - `+1.88.0` proves the `rust-version` that the workspace declares; install it
   with `rustup toolchain install 1.88.0 --profile minimal`, and move it
   whenever `rust-version` moves.

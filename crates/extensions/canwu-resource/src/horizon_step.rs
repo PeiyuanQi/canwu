@@ -122,6 +122,17 @@ impl<'a> StepReader<'a> {
         self.memo.loaded_bytes.get()
     }
 
+    /// The stored size of an object this reader loaded, 0 for one it has
+    /// not loaded or found absent. Reads nothing.
+    fn loaded_size(&self, namespace: &str, id: &str) -> u64 {
+        self.memo
+            .loaded
+            .borrow()
+            .get(&(namespace.to_owned(), id.to_owned()))
+            .and_then(Option::as_ref)
+            .map_or(0, |bytes| bytes.len() as u64)
+    }
+
     /// One directory, authenticated once a step.
     pub(crate) fn directory(
         &self,
@@ -869,11 +880,762 @@ pub(crate) fn place_pins<'k>(
     Ok(placed)
 }
 
+/// The encoded size of `value`, as [`crate::store_encoded`] writes it.
+fn encoded_len<T: serde::Serialize>(value: &T) -> Result<u64, ResourceError> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|error| ResourceError::InvalidDefinition(error.to_string()))
+}
+
+/// A 64-character id, the length of every content id and digest a commit's
+/// objects name: what the planner sizes an object's ids by before they
+/// exist.
+fn placeholder_id() -> String {
+    "0".repeat(64)
+}
+
+/// The framing of the objects a horizon step writes, measured once a
+/// prepare by encoding empty ones (G-140 hardening H2), so that an object's
+/// charge is its encoded size: the framing, then each element and the
+/// comma before every element but the first.
+struct Frames {
+    /// A blob with no records.
+    blob: u64,
+    /// A membership page with no memberships.
+    membership_page: u64,
+    /// A temporal page with no entries.
+    temporal_page: u64,
+    /// A lookup leaf at the empty prefix, without its entries.
+    lookup_leaf: u64,
+    /// A lookup interior page at the empty prefix, without its children.
+    lookup_interior: u64,
+    /// One child of an interior page, `"<nibble>":"<page id>"`.
+    lookup_child: u64,
+    /// The largest directory a step with one blob and no carried copies
+    /// can write: every optional field present, every count at its widest.
+    directory: u64,
+    /// What a directory's carried list adds before its first blob id.
+    directory_carried: u64,
+    /// One id in a directory's list.
+    directory_id: u64,
+    /// The largest lookup leaf: the most entries a leaf holds, each at its
+    /// widest, at the deepest prefix. What a prune can add to the read-back
+    /// of one added key's path (see [`ObjectCharge::fold_reserve`]).
+    lookup_leaf_bound: u64,
+}
+
+impl Frames {
+    fn new() -> Result<Self, ResourceError> {
+        let id = placeholder_id();
+        let entry = ResourceArchiveLookupEntryV1 {
+            key_digest: id.clone(),
+            blob_id: id.clone(),
+            ordinal: 0,
+            r: None,
+        };
+        let child = BTreeMap::from([("0".to_owned(), id.clone())]);
+        // `{}` around the one child.
+        let lookup_child = encoded_len(&child)? - 2;
+        let point = ResourceArchiveCommitPointV1 {
+            revision: u64::MAX,
+            receipt_sequence: u64::MAX,
+            directory_root: id.clone(),
+            behind_record_count: u64::MAX,
+        };
+        let mut directory = crate::ResourceArchiveIndexDirectoryV1 {
+            id: id.clone(),
+            previous_root: Some(id.clone()),
+            membership_pages: vec![id.clone()],
+            temporal_pages: vec![id.clone()],
+            blob_ids: vec![id.clone()],
+            archived_record_count: u64::MAX,
+            lookup_root: id.clone(),
+            semantic_digest: id.clone(),
+            horizon: Some(ResourceArchiveDirectoryHorizonV1 {
+                line: Some(ResourceArchiveLineV1 {
+                    point: point.clone(),
+                    before: SimTime::from_minutes(i64::MIN),
+                }),
+                cut: Some(point),
+                filter_root: Some(id.clone()),
+                filter_count: u64::MAX,
+                staged_filter_root: Some(id.clone()),
+            }),
+            carried: None,
+        };
+        let largest = encoded_len(&directory)?;
+        directory.carried = Some(ResourceArchiveCarriedV1 {
+            record_count: u64::MAX,
+            blobs: Vec::new(),
+        });
+        let directory_carried = encoded_len(&directory)? - largest;
+        let directory_id = encoded_len(&id)?;
+        let widest = ResourceArchiveLookupEntryV1 {
+            key_digest: id.clone(),
+            blob_id: id.clone(),
+            ordinal: u16::MAX,
+            r: Some(u64::MAX),
+        };
+        let lookup_leaf_bound = encoded_len(&crate::ResourceArchiveLookupPageV1 {
+            prefix: "0".repeat(crate::MAX_RESOURCE_ARCHIVE_LOOKUP_DEPTH),
+            entries: vec![widest; crate::MAX_RESOURCE_ARCHIVE_LOOKUP_LEAF_ENTRIES],
+            children: BTreeMap::new(),
+        })?;
+        Ok(Self {
+            lookup_leaf_bound,
+            directory: largest,
+            directory_carried,
+            directory_id,
+            blob: encoded_len(&crate::ResourceArchiveBlobV1 {
+                format_version: 1,
+                expected_source_root: id.clone(),
+                records: Vec::new(),
+                content_id: id.clone(),
+            })?,
+            membership_page: encoded_len(&crate::ResourceArchiveMembershipPageV1 {
+                id: id.clone(),
+                memberships: Vec::new(),
+                semantic_digest: id.clone(),
+            })?,
+            temporal_page: encoded_len(&crate::ResourceArchiveTemporalPageV1 {
+                id: id.clone(),
+                entries: Vec::new(),
+                semantic_digest: id,
+            })?,
+            lookup_leaf: encoded_len(&crate::ResourceArchiveLookupPageV1 {
+                prefix: String::new(),
+                entries: vec![entry.clone()],
+                children: BTreeMap::new(),
+            })? - encoded_len(&entry)?,
+            lookup_interior: encoded_len(&crate::ResourceArchiveLookupPageV1 {
+                prefix: String::new(),
+                entries: Vec::new(),
+                children: child,
+            })? - lookup_child,
+            lookup_child,
+        })
+    }
+
+    /// The encoded bytes of the canonical lookup pages over `entries`, the
+    /// complete key set under a prefix of `depth` nibbles, ordered by key
+    /// digest, each with its encoded size and whether the step adds it: one
+    /// leaf while they fit, otherwise an interior page over one subtree per
+    /// next nibble, as the lookup extension builds them. Returns the bytes
+    /// written and the bytes the read-back loads: the pages on the paths of
+    /// the added entries (a split leaf's new pages that hold no added entry
+    /// are written, never read back).
+    fn lookup_subtree(&self, depth: usize, entries: &[(&str, u64, bool)]) -> (u64, u64) {
+        let depth_bytes = depth as u64;
+        let added = entries.iter().any(|(_, _, added)| *added);
+        if entries.len() <= crate::MAX_RESOURCE_ARCHIVE_LOOKUP_LEAF_ENTRIES
+            || depth >= crate::MAX_RESOURCE_ARCHIVE_LOOKUP_DEPTH
+        {
+            let sum: u64 = entries.iter().map(|(_, bytes, _)| bytes).sum();
+            let bytes =
+                self.lookup_leaf + depth_bytes + sum + (entries.len() as u64).saturating_sub(1);
+            return (bytes, if added { bytes } else { 0 });
+        }
+        let mut written = 0;
+        let mut back = 0;
+        let mut children = 0_u64;
+        for group in entries.chunk_by(|(left, _, _), (right, _, _)| {
+            left.as_bytes()[depth] == right.as_bytes()[depth]
+        }) {
+            children += 1;
+            let (group_written, group_back) = self.lookup_subtree(depth + 1, group);
+            written += group_written;
+            back += group_back;
+        }
+        let page = self.lookup_interior + depth_bytes + children * self.lookup_child + children - 1;
+        (written + page, if added { back + page } else { 0 })
+    }
+}
+
+/// The rewrite of the lookup index a horizon step's added keys cost, as
+/// the planner charges it (G-140 hardening H2, CM Design's (b): a charge
+/// computed from the index the prepare reads, page by page). A key's path
+/// is read before it is charged, so pricing it reads nothing. Every page on
+/// the path is rewritten once a step: an interior page at its stored size
+/// (a child id keeps its length), and one more child where the key opens a
+/// nibble the page has none for; the leaf, or the new subtree under the
+/// missing child, at the encoded size of the canonical pages over its
+/// stored entries and the step's added ones, a split included. The
+/// enqueue's read-back reads the pages on the added keys' paths, which is
+/// all of them but the new pages of a split leaf that hold no added key. A
+/// prune in the same step changes the pages it is computed from: the
+/// planner does not size that.
+struct IndexCharge {
+    /// The head directory's lookup root; `None` before the first commit.
+    root: Option<String>,
+    /// The interior pages on the step's paths, by prefix: stored size and
+    /// the nibbles of the children the step adds.
+    interiors: BTreeMap<String, (u64, BTreeSet<u8>)>,
+    /// The leaves the step rewrites and the subtrees it adds, by prefix:
+    /// every entry the rewritten pages hold, by key digest, with its
+    /// encoded size and whether the step adds it.
+    leaves: BTreeMap<String, BTreeMap<String, (u64, bool)>>,
+    /// The read-back charged so far.
+    charged_back: u64,
+}
+
+/// One key's price against an [`IndexCharge`], applied when the key is
+/// taken.
+#[derive(Clone)]
+struct IndexPrice {
+    /// The change of the bytes written and read back. Either can be
+    /// negative: a key that splits a leaf already holding an added key
+    /// leaves the split pages without one out of the read-back (G-140
+    /// hardening fix round 1, S1).
+    written: i64,
+    back: i64,
+    /// Interior pages the key's path first touches, with their stored size.
+    interiors: Vec<(String, u64)>,
+    /// The child the key adds to an interior page.
+    child: Option<(String, u8)>,
+    /// The leaf or new subtree the key lands in, and its entries after it.
+    leaf: String,
+    entries: BTreeMap<String, (u64, bool)>,
+}
+
+impl IndexCharge {
+    fn subtree(
+        frames: &Frames,
+        depth: usize,
+        entries: &BTreeMap<String, (u64, bool)>,
+    ) -> (u64, u64) {
+        let entries: Vec<(&str, u64, bool)> = entries
+            .iter()
+            .map(|(digest, (bytes, added))| (digest.as_str(), *bytes, *added))
+            .collect();
+        frames.lookup_subtree(depth, &entries)
+    }
+
+    /// What adding `key_digest`, with an entry of `entry_bytes`, costs. The
+    /// key's path must have been read through `reader`.
+    fn price(
+        &self,
+        reader: &StepReader<'_>,
+        frames: &Frames,
+        key_digest: &str,
+        entry_bytes: u64,
+    ) -> Result<IndexPrice, ResourceError> {
+        let mut bytes = 0_u64;
+        let mut interiors = Vec::new();
+        let mut child = None;
+        let mut stored = None;
+        let mut leaf = String::new();
+        if let Some(root) = &self.root {
+            let mut page_id = root.clone();
+            let mut depth = 0;
+            loop {
+                let prefix = &key_digest[..depth];
+                let page = reader.page(&page_id, prefix)?;
+                if page.children.is_empty() {
+                    leaf = prefix.to_owned();
+                    if !self.leaves.contains_key(prefix) {
+                        let mut entries = BTreeMap::new();
+                        for entry in &page.entries {
+                            entries.insert(entry.key_digest.clone(), (encoded_len(entry)?, false));
+                        }
+                        stored = Some(entries);
+                    }
+                    break;
+                }
+                if !self.interiors.contains_key(prefix) {
+                    let size =
+                        reader.loaded_size(crate::RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE, &page_id);
+                    interiors.push((prefix.to_owned(), size));
+                    bytes += size;
+                }
+                let nibble = &key_digest[depth..=depth];
+                if let Some(next) = page.children.get(nibble) {
+                    page_id.clone_from(next);
+                    depth += 1;
+                    if depth > crate::MAX_RESOURCE_ARCHIVE_LOOKUP_DEPTH {
+                        return Err(invalid_input("a lookup path passes its depth bound"));
+                    }
+                    continue;
+                }
+                let nibble = nibble.as_bytes()[0];
+                if !self
+                    .interiors
+                    .get(prefix)
+                    .is_some_and(|(_, added)| added.contains(&nibble))
+                {
+                    bytes += frames.lookup_child + 1;
+                    child = Some((prefix.to_owned(), nibble));
+                }
+                leaf = key_digest[..=depth].to_owned();
+                break;
+            }
+        }
+        let (before, mut entries) = match self.leaves.get(&leaf) {
+            Some(entries) => (Self::subtree(frames, leaf.len(), entries), entries.clone()),
+            None => ((0, 0), stored.unwrap_or_default()),
+        };
+        entries.insert(key_digest.to_owned(), (entry_bytes, true));
+        let after = Self::subtree(frames, leaf.len(), &entries);
+        let signed = |bytes: u64| i64::try_from(bytes).map_err(|_| ResourceError::Overflow);
+        // The interior pages and the child are on the key's own path: read
+        // back as written.
+        Ok(IndexPrice {
+            written: signed(bytes + after.0)? - signed(before.0)?,
+            back: signed(bytes + after.1)? - signed(before.1)?,
+            interiors,
+            child,
+            leaf,
+            entries,
+        })
+    }
+
+    fn apply(&mut self, price: IndexPrice) -> Result<(), ResourceError> {
+        self.apply_logged(price, None)
+    }
+
+    /// [`Self::apply`], recording in `undo` what it replaces.
+    fn apply_logged(
+        &mut self,
+        price: IndexPrice,
+        mut undo: Option<&mut IndexUndo>,
+    ) -> Result<(), ResourceError> {
+        if let Some(undo) = undo.as_deref_mut() {
+            undo.charged_back.get_or_insert(self.charged_back);
+        }
+        for (prefix, size) in price.interiors {
+            let old = self
+                .interiors
+                .insert(prefix.clone(), (size, BTreeSet::new()));
+            if let Some(undo) = undo.as_deref_mut() {
+                undo.interiors.push((prefix, old));
+            }
+        }
+        if let Some((prefix, nibble)) = price.child {
+            if let Some(undo) = undo.as_deref_mut() {
+                undo.interiors
+                    .push((prefix.clone(), self.interiors.get(&prefix).cloned()));
+            }
+            self.interiors.entry(prefix).or_default().1.insert(nibble);
+        }
+        let old = self.leaves.insert(price.leaf.clone(), price.entries);
+        if let Some(undo) = undo {
+            undo.leaves.push((price.leaf, old));
+        }
+        self.charged_back = add_signed(self.charged_back, price.back)?;
+        Ok(())
+    }
+
+    /// Restores what the prices applied with `undo` replaced.
+    fn rollback(&mut self, undo: IndexUndo) {
+        for (prefix, old) in undo.leaves.into_iter().rev() {
+            match old {
+                Some(entries) => self.leaves.insert(prefix, entries),
+                None => self.leaves.remove(&prefix),
+            };
+        }
+        for (prefix, old) in undo.interiors.into_iter().rev() {
+            match old {
+                Some(interior) => self.interiors.insert(prefix, interior),
+                None => self.interiors.remove(&prefix),
+            };
+        }
+        if let Some(charged_back) = undo.charged_back {
+            self.charged_back = charged_back;
+        }
+    }
+}
+
+/// What prices applied to an [`IndexCharge`] replaced, so that a carry unit
+/// can be priced whole before the step decides to take it.
+#[derive(Default)]
+struct IndexUndo {
+    interiors: Vec<(String, Option<IndexInterior>)>,
+    leaves: Vec<(String, Option<IndexLeafGroup>)>,
+    charged_back: Option<u64>,
+}
+
+/// An interior page an [`IndexCharge`] charged: its stored size and the
+/// nibbles of the children the step adds.
+type IndexInterior = (u64, BTreeSet<u8>);
+
+/// A leaf group an [`IndexCharge`] charged: its entries by key digest, each
+/// with its encoded size and whether the step adds it.
+type IndexLeafGroup = BTreeMap<String, (u64, bool)>;
+
+/// What the objects of a horizon step are charged as its units are taken
+/// (G-140 hardening H1 and H2): the blobs, membership and temporal pages
+/// of its selected and carried records, the directory, and the lookup
+/// rewrite of their keys. The enqueue reads every part back but a split
+/// leaf's pages that hold no added key.
+struct ObjectCharge {
+    frames: Frames,
+    index: IndexCharge,
+    /// The revision the commit's lookup entries carry.
+    revision: Option<u64>,
+    /// Records taken so far, which place the next one in its blob.
+    selected: usize,
+    carried: usize,
+    /// The sequence of the previous receipt, the step's first selected
+    /// record, and its place among the selection once it is known.
+    receipt_sequence: u64,
+    /// The directory's reservation charged so far: an upper bound of the
+    /// directory the step writes, which the assembled step's own size
+    /// replaces.
+    directory: u64,
+}
+
+impl ObjectCharge {
+    fn new(
+        state: &ResourceState,
+        reader: &StepReader<'_>,
+        receipt_sequence: u64,
+    ) -> Result<Self, ResourceError> {
+        let root = match &state.archive_head.directory_root {
+            Some(head) => Some(reader.directory(head)?.lookup_root.clone()),
+            None => None,
+        };
+        Ok(Self {
+            frames: Frames::new()?,
+            index: IndexCharge {
+                root,
+                interiors: BTreeMap::new(),
+                leaves: BTreeMap::new(),
+                charged_back: 0,
+            },
+            revision: Some(
+                state
+                    .archive_head
+                    .revision
+                    .checked_add(1)
+                    .ok_or(ResourceError::Overflow)?,
+            ),
+            selected: 0,
+            carried: 0,
+            receipt_sequence,
+            directory: 0,
+        })
+    }
+
+    /// The bytes one more element of a list of `taken` costs in a page of
+    /// `frame` bytes: the page's framing when the element opens a new page,
+    /// else a comma.
+    fn element(taken: usize, frame: u64, bytes: u64) -> u64 {
+        if taken.is_multiple_of(crate::MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES) {
+            frame + bytes
+        } else {
+            bytes + 1
+        }
+    }
+
+    fn entry_bytes(&self, key_digest: &str, taken: usize) -> Result<u64, ResourceError> {
+        encoded_len(&ResourceArchiveLookupEntryV1 {
+            key_digest: key_digest.to_owned(),
+            blob_id: placeholder_id(),
+            ordinal: u16::try_from(taken % crate::MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES)
+                .map_err(|_| ResourceError::Overflow)?,
+            r: self.revision,
+        })
+    }
+
+    /// The place of a selected record in the step's selection, which the
+    /// commit orders by terminal sequence. The planner takes the previous
+    /// receipt first and the rest in sequence order, so the place of each
+    /// later record is known when it is taken. The receipt's is known only
+    /// once the selection is done ([`Self::receipt_place`]): until then it
+    /// is charged at the widest place, so that its correction only lowers
+    /// the charge.
+    fn selected_place(&self, sequence: u64) -> usize {
+        if self.selected == 0 {
+            return RECEIPT_PLACE;
+        }
+        self.selected - 1 + usize::from(self.receipt_sequence < sequence)
+    }
+
+    /// The receipt's place once the selection is done: one past every
+    /// other selected record with a smaller sequence.
+    fn receipt_place(&self, selected: &[(u64, ResourceTerminalRecordKeyV1)]) -> usize {
+        selected
+            .iter()
+            .filter(|(sequence, _)| *sequence < self.receipt_sequence)
+            .count()
+    }
+
+    /// The directory's share of one more selected record: three ids when
+    /// it opens a blob beyond the first.
+    fn selected_directory(&self) -> u64 {
+        if self.selected == 0 {
+            self.frames.directory
+        } else if self
+            .selected
+            .is_multiple_of(crate::MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES)
+        {
+            3 * (self.frames.directory_id + 1)
+        } else {
+            0
+        }
+    }
+
+    /// The directory's share of the carried record taken `taken`-th: its
+    /// carried list on the first, an id when it opens a blob.
+    fn carried_directory(&self, taken: usize) -> u64 {
+        if taken == 0 {
+            self.frames.directory_carried + self.frames.directory_id
+        } else if taken.is_multiple_of(crate::MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES) {
+            self.frames.directory_id + 1
+        } else {
+            0
+        }
+    }
+
+    /// A selected record's blob, membership and temporal bytes, at its
+    /// place in the step's selection, and its share of the directory.
+    fn selected_record(
+        &self,
+        record: &ResourceTerminalArchiveRecordV1,
+    ) -> Result<u64, ResourceError> {
+        let ordinal = u16::try_from(
+            self.selected_place(record.terminal_sequence)
+                % crate::MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES,
+        )
+        .map_err(|_| ResourceError::Overflow)?;
+        let membership = encoded_len(&crate::ResourceArchiveMembershipV1 {
+            key: record.key.clone(),
+            blob_id: placeholder_id(),
+            ordinal,
+            terminal_sequence: record.terminal_sequence,
+            semantic_digest: record.semantic_digest.clone(),
+        })?;
+        let temporal = encoded_len(&crate::ResourceArchiveTemporalEntryV1 {
+            terminal_sequence: record.terminal_sequence,
+            key: record.key.clone(),
+        })?;
+        Ok(
+            Self::element(self.selected, self.frames.blob, record_bytes(record)?)
+                + Self::element(self.selected, self.frames.membership_page, membership)
+                + Self::element(self.selected, self.frames.temporal_page, temporal)
+                + self.selected_directory(),
+        )
+    }
+
+    /// A selected key's lookup rewrite; its path must have been read.
+    fn selected_lookup(
+        &self,
+        reader: &StepReader<'_>,
+        key_digest: &str,
+        sequence: u64,
+    ) -> Result<IndexPrice, ResourceError> {
+        let entry = self.entry_bytes(key_digest, self.selected_place(sequence))?;
+        self.index.price(reader, &self.frames, key_digest, entry)
+    }
+
+    fn take_selected(&mut self, price: IndexPrice) -> Result<(), ResourceError> {
+        self.directory += self.selected_directory();
+        self.selected += 1;
+        self.index.apply(price)
+    }
+
+    /// A carried record's bytes in its carried blob, its share of the
+    /// directory and its key's lookup rewrite, written and read back, as the
+    /// carried record taken `offset` places after those taken so far; the
+    /// key's path must have been read, and the prices of the records before
+    /// it applied.
+    fn carried_record(
+        &self,
+        reader: &StepReader<'_>,
+        record: &ResourceTerminalArchiveRecordV1,
+        key_digest: &str,
+        offset: usize,
+    ) -> Result<CarriedUnit, ResourceError> {
+        let taken = self.carried + offset;
+        let blob = signed(
+            Self::element(taken, self.frames.blob, record_bytes(record)?)
+                + self.carried_directory(taken),
+        )?;
+        let entry = self.entry_bytes(key_digest, taken)?;
+        let price = self.index.price(reader, &self.frames, key_digest, entry)?;
+        Ok(CarriedUnit {
+            write: blob + price.written,
+            back: blob + price.back,
+            price,
+        })
+    }
+
+    fn take_carried(&mut self, price: IndexPrice) -> Result<(), ResourceError> {
+        self.directory += self.carried_directory(self.carried);
+        self.carried += 1;
+        self.index.apply(price)
+    }
+
+    /// A unit's charge, written and read back: `bytes` of its own and its
+    /// key's lookup `price`, which may be negative (fix round 1, S1).
+    fn unit(bytes: u64, price: &IndexPrice) -> Result<(i64, i64), ResourceError> {
+        let bytes = signed(bytes)?;
+        Ok((bytes + price.written, bytes + price.back))
+    }
+
+    /// What placing the receipt at `place` instead of [`RECEIPT_PLACE`]
+    /// changes: the width of its ordinal, once in its membership and once
+    /// in its lookup entry, both read back. Never more than 0.
+    fn receipt_moved(place: usize) -> Result<i64, ResourceError> {
+        let width = |place: usize| -> Result<i64, ResourceError> {
+            i64::try_from(encoded_len(
+                &(place % crate::MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES),
+            )?)
+            .map_err(|_| ResourceError::Overflow)
+        };
+        width(place).and_then(|moved| width(RECEIPT_PLACE).map(|charged| moved - charged))
+    }
+
+    /// What a prune in the step can add to the lookup read-back the step
+    /// charged for `keys` added keys: a fold (a delete that leaves a
+    /// subtree few enough entries for one leaf) puts one leaf on an added
+    /// key's path in place of pages charged already, and a delete only
+    /// shrinks the other pages on it. So each added key's path reads back
+    /// at most one leaf more than charged, which this reserves; the step's
+    /// exact lookup read-back replaces the charge and the reserve once it
+    /// is assembled, which only lowers the charge.
+    fn fold_reserve(&self, keys: usize) -> u64 {
+        self.frames.lookup_leaf_bound * keys as u64
+    }
+
+    /// Keys the step adds to the index so far.
+    fn added(&self) -> usize {
+        self.selected + self.carried
+    }
+}
+
+/// The place the previous receipt is charged at until the step's selection
+/// is done: one with the widest ordinal.
+const RECEIPT_PLACE: usize = crate::MAX_RESOURCE_ARCHIVE_PAGE_ENTRIES - 1;
+
+/// One carried record's charge, priced before the step takes it.
+struct CarriedUnit {
+    write: i64,
+    back: i64,
+    price: IndexPrice,
+}
+
+fn signed(bytes: u64) -> Result<i64, ResourceError> {
+    i64::try_from(bytes).map_err(|_| ResourceError::Overflow)
+}
+
+fn add_signed(bytes: u64, delta: i64) -> Result<u64, ResourceError> {
+    bytes
+        .checked_add_signed(delta)
+        .ok_or(ResourceError::Overflow)
+}
+
+/// Test-only record of the selected keys the planner took on this thread
+/// (fix round 1, S1; CM Design's condition, 2026-12-18): how many had a
+/// negative lookup read-back share, the lowest share, how many whole units
+/// read back less than nothing, and the smallest unit's own bytes (its
+/// record, membership and temporal elements and directory share).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectedProbe {
+    pub(crate) negative_lookup_shares: u64,
+    pub(crate) lowest_lookup_share: i64,
+    pub(crate) negative_units: u64,
+    pub(crate) smallest_unit: Option<u64>,
+}
+
+#[cfg(test)]
+impl SelectedProbe {
+    pub(crate) const EMPTY: Self = Self {
+        negative_lookup_shares: 0,
+        lowest_lookup_share: 0,
+        negative_units: 0,
+        smallest_unit: None,
+    };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SELECTED_PROBE: Cell<SelectedProbe> = const { Cell::new(SelectedProbe::EMPTY) };
+}
+
+/// Notes a selected key taken: its unit's own `bytes`, its lookup
+/// read-back `share` and the unit's whole read-back `back`.
+#[cfg(test)]
+fn note_selected(bytes: u64, share: i64, back: i64) {
+    SELECTED_PROBE.with(|probe| {
+        let mut seen = probe.get();
+        if share < 0 {
+            seen.negative_lookup_shares += 1;
+        }
+        seen.lowest_lookup_share = seen.lowest_lookup_share.min(share);
+        if back < 0 {
+            seen.negative_units += 1;
+        }
+        seen.smallest_unit = Some(
+            seen.smallest_unit
+                .map_or(bytes, |smallest| smallest.min(bytes)),
+        );
+        probe.set(seen);
+    });
+}
+
+/// The bytes the enqueue reads back of a step's lookup pages: the pages
+/// on the paths of the keys the step archives or carries, from the new
+/// root (`verify_resource_archive_lookup_entries`). Every such page is one
+/// the step writes, so the walk reads only `prepared`'s own pages and adds
+/// no I/O (CM Design, 2026-12-18); a page it does not hold fails loudly.
+fn lookup_read_back(prepared: &PreparedResourceArchiveBatchV1) -> Result<u64, ResourceError> {
+    let mut keys = prepared
+        .selected
+        .iter()
+        .chain(&prepared.carried)
+        .map(crate::resource_archive_lookup_key_digest)
+        .collect::<Result<Vec<_>, _>>()?;
+    keys.sort();
+    lookup_pages_read_back(
+        &prepared.lookup_pages,
+        &prepared.directory.lookup_root,
+        &keys,
+    )
+}
+
+/// The encoded bytes of the pages of `pages` on the paths of `keys`
+/// (sorted key digests) from `root`, each page once.
+fn lookup_pages_read_back(
+    pages: &BTreeMap<String, crate::ResourceArchiveLookupPageV1>,
+    root: &str,
+    keys: &[String],
+) -> Result<u64, ResourceError> {
+    fn walk(
+        pages: &BTreeMap<String, crate::ResourceArchiveLookupPageV1>,
+        id: &str,
+        depth: usize,
+        keys: &[String],
+    ) -> Result<u64, ResourceError> {
+        let page = pages
+            .get(id)
+            .ok_or_else(|| invalid_input("a read-back page is not new"))?;
+        let mut total = encoded_len(page)?;
+        if page.children.is_empty() {
+            return Ok(total);
+        }
+        for group in keys.chunk_by(|left, right| left.as_bytes()[depth] == right.as_bytes()[depth])
+        {
+            if let Some(child) = page.children.get(&group[0][depth..=depth]) {
+                total += walk(pages, child, depth + 1, group)?;
+            }
+        }
+        Ok(total)
+    }
+    walk(pages, root, 0, keys)
+}
+
 /// A step's budget as it is spent.
 struct Spend {
     budget: ResourceArchiveStepBudgetV1,
     read: u64,
     write: u64,
+    /// The read-back charged (G-140 hardening H1): counted against the read
+    /// limit with [`Self::read`].
+    back: u64,
+    /// Whether the step prunes a key: then each added key's read-back
+    /// holds a fold reserve ([`ObjectCharge::fold_reserve`]).
+    prunes: bool,
     /// Whether the step took a unit that did not fit what was left: the
     /// progress rule (§5; deviation 5), reported by
     /// [`ResourceArchiveStepEstimateV1::forced`].
@@ -887,29 +1649,34 @@ struct Spend {
 }
 
 impl Spend {
-    fn fits(&self, read: u64, write: u64) -> bool {
-        self.budget
-            .max_read_bytes
-            .is_none_or(|limit| self.read + read <= limit)
-            && self
-                .budget
-                .max_write_bytes
-                .is_none_or(|limit| self.write + write <= limit)
+    /// Whether a unit that reads `read` bytes, writes `write` and has
+    /// `back` bytes read back fits what is left: the read limit bounds the
+    /// reads and the read-back together (G-140 hardening H1). A unit's
+    /// write and read-back are signed: a key can shrink the lookup pages
+    /// the step reads back (fix round 1, S1); the step's totals never fall
+    /// below 0, since each is the exact size of what the units taken add.
+    fn fits(&self, read: u64, write: i64, back: i64) -> bool {
+        self.budget.max_read_bytes.is_none_or(|limit| {
+            i128::from(self.read) + i128::from(read) + i128::from(self.back) + i128::from(back)
+                <= i128::from(limit)
+        }) && self.fits_write(write)
     }
 
     /// Whether `write` more bytes fit the write limit, whatever was read.
-    fn fits_write(&self, write: u64) -> bool {
+    fn fits_write(&self, write: i64) -> bool {
         self.budget
             .max_write_bytes
-            .is_none_or(|limit| self.write + write <= limit)
+            .is_none_or(|limit| i128::from(self.write) + i128::from(write) <= i128::from(limit))
     }
 
-    fn take(&mut self, read: u64, write: u64) {
-        if !self.fits(read, write) {
+    fn take(&mut self, read: u64, write: i64, back: i64) -> Result<(), ResourceError> {
+        if !self.fits(read, write, back) {
             self.forced = true;
         }
         self.read += read;
-        self.write += write;
+        self.write = add_signed(self.write, write)?;
+        self.back = add_signed(self.back, back)?;
+        Ok(())
     }
 
     /// Turns down the unit whose sizing read `peeked` bytes: the read is
@@ -963,16 +1730,20 @@ impl ResourceState {
     /// after the previous step's retention acknowledgement, so that one step
     /// applies a boundary.
     ///
-    /// The budget is a target, not a bound: the step always takes its first
-    /// unit (the opening's line search and its pins' lookups, the first
-    /// carry blob, the first leaving record or leaf of the build and prune)
-    /// even when it does not fit, so a step can pass a limit by one such
-    /// unit. It sizes a unit by reading it, so a unit it then turns down
-    /// was read: its bytes are charged, the step reads nothing more, and
-    /// the read limit is passed by at most that one blob, lookup path or
-    /// leaf (see [`ResourceArchiveStepBudgetV1::max_read_bytes`]). Every
-    /// read is charged exactly; filter-page writes as the filter extension
-    /// counts them; lookup-path rewrites are estimates (§5).
+    /// The budget is a target. The step always takes its first unit (the
+    /// opening's line search and its pins' lookups, the first carry blob,
+    /// the first leaving record or leaf of the build and prune), even when
+    /// it does not fit. The read charge includes all reads made to select
+    /// units and the enqueue read-back. If a unit does not fit and is
+    /// declined, selection stops and the excess charge is at most that
+    /// unit's sizing reads (see [`ResourceArchiveStepBudgetV1::max_read_bytes`]).
+    /// After selection, pruning may read unchanged sibling pages to check
+    /// whether pages can collapse. Those reads are outside the charge, and
+    /// the enqueue check may repeat them. Each unit's writes are charged at
+    /// the encoded size of the objects it adds, the lookup rewrite computed
+    /// from the index pages the prepare read; pruned leaves are estimates
+    /// (G-140 hardening H1 and H2; see
+    /// [`ResourceArchiveStepBudgetV1::max_write_bytes`]).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_resource_archive_horizon(
         &self,
@@ -1120,6 +1891,8 @@ impl ResourceState {
             budget,
             read: 0,
             write: 0,
+            back: 0,
+            prunes: false,
             forced: false,
             declined: None,
         };
@@ -1137,7 +1910,7 @@ impl ResourceState {
         }
         // 0. The opening's line search and receipt reads: the step's first
         // unit, always taken (review r1a, R2).
-        spend.take(reader.loaded_bytes(), 0);
+        spend.take(reader.loaded_bytes(), 0, 0)?;
         // 1. The previous receipt.
         let previous_receipt = self
             .archive_maintenance_receipts
@@ -1163,12 +1936,21 @@ impl ResourceState {
         let receipt_digest = crate::resource_archive_lookup_key_digest(&receipt_key)?;
         // Every selected or carried key's lookup path is read exactly
         // (CM Design ruling, G-140 run 4 point 2); the receipt's is taken
-        // with it.
-        spend.take(
-            lookup_path_read(&reader, &receipt_digest)?,
-            record_bytes(&self.terminal_archive_record(&receipt_key, previous_receipt)?)?
-                + lookup_bytes_per_key(),
-        );
+        // with it. Each unit is charged what it adds to the commit, written
+        // and read back (G-140 hardening H1 and H2): the receipt its record
+        // in the step's first blob and pages, its lookup rewrite and the
+        // directory, reserved at the largest the step can write and charged
+        // at its own size once the step is assembled.
+        let path = lookup_path_read(&reader, &receipt_digest)?;
+        let mut charge = ObjectCharge::new(self, &reader, previous_receipt)?;
+        let price = charge.selected_lookup(&reader, &receipt_digest, previous_receipt)?;
+        let (write, back) = ObjectCharge::unit(
+            charge
+                .selected_record(&self.terminal_archive_record(&receipt_key, previous_receipt)?)?,
+            &price,
+        )?;
+        spend.take(path, write, back)?;
+        charge.take_selected(price)?;
         let mut selected_digests = BTreeSet::from([receipt_digest]);
         // 2. The carry chunk.
         let mut carried = Vec::new();
@@ -1189,7 +1971,7 @@ impl ResourceState {
             } else {
                 let looked_up = reader.loaded_bytes();
                 let range = carry_range(horizon, &reader, advance, pins, &selected_digests)?;
-                spend.take(reader.loaded_bytes() - looked_up, 0);
+                spend.take(reader.loaded_bytes() - looked_up, 0, 0)?;
                 range
             };
             let mut index = 0;
@@ -1217,7 +1999,7 @@ impl ResourceState {
                 // or path this step read already costs nothing.
                 let before = reader.loaded_bytes();
                 let (blob, _) = reader.blob(blob_id)?;
-                if !forced && !spend.fits(reader.loaded_bytes() - before, 0) {
+                if !forced && !spend.fits(reader.loaded_bytes() - before, 0, 0) {
                     spend.decline(
                         reader.loaded_bytes() - before,
                         ResourceArchiveDeclinedUnitV1::CarryBlob,
@@ -1226,7 +2008,7 @@ impl ResourceState {
                 }
                 for (_, entry) in &range[index..unit_end] {
                     reader.entry(&entry.key_digest)?;
-                    if !forced && !spend.fits(reader.loaded_bytes() - before, 0) {
+                    if !forced && !spend.fits(reader.loaded_bytes() - before, 0, 0) {
                         spend.decline(
                             reader.loaded_bytes() - before,
                             ResourceArchiveDeclinedUnitV1::CarryBlob,
@@ -1234,8 +2016,17 @@ impl ResourceState {
                         break 'blobs;
                     }
                 }
-                spend.take(reader.loaded_bytes() - before, 0);
-                for (_, entry) in &range[index..unit_end] {
+                // Each key's record in a carried blob and its lookup
+                // rewrite, written and read back (G-140 hardening H1 and
+                // H2), priced in the order the keys are taken. The unit's
+                // read-back is part of the unit, as its reads are: the
+                // unit is turned down unless the most its read-back reaches
+                // over its keys fits with its reads, so the read limit
+                // never ends the chunk inside a blob (S26).
+                let mut undo = IndexUndo::default();
+                let mut units = Vec::with_capacity(unit_end - index);
+                let (mut back, mut peak) = (0_i64, 0_i64);
+                for (offset, (_, entry)) in range[index..unit_end].iter().enumerate() {
                     let record = blob
                         .records
                         .get(usize::from(entry.ordinal))
@@ -1243,15 +2034,33 @@ impl ResourceState {
                         .ok_or_else(|| {
                             invalid_input("a pinned entry's ordinal is outside its blob")
                         })?;
-                    let write = record_bytes(&record)? + lookup_bytes_per_key();
-                    // The blob and its paths are read already: only the
-                    // write limit can end the chunk inside it, so a unit
-                    // over the read limit is carried whole (S26).
-                    if !(carried.is_empty() || spend.fits_write(write)) {
+                    let unit =
+                        charge.carried_record(&reader, &record, &entry.key_digest, offset)?;
+                    back += unit.back;
+                    peak = peak.max(back);
+                    charge
+                        .index
+                        .apply_logged(unit.price.clone(), Some(&mut undo))?;
+                    units.push((record.key.clone(), unit));
+                }
+                charge.index.rollback(undo);
+                let read = reader.loaded_bytes() - before;
+                if !forced && !spend.fits(read, 0, peak) {
+                    spend.decline(read, ResourceArchiveDeclinedUnitV1::CarryBlob);
+                    break;
+                }
+                spend.take(read, 0, 0)?;
+                for (key, unit) in units {
+                    // The blob, its paths and their read-back are charged
+                    // with the unit: only the write limit can end the chunk
+                    // inside it, so a unit over the read limit is carried
+                    // whole (S26).
+                    if !(carried.is_empty() || spend.fits_write(unit.write)) {
                         break 'blobs;
                     }
-                    spend.take(0, write);
-                    carried.push(record.key.clone());
+                    spend.take(0, unit.write, unit.back)?;
+                    charge.take_carried(unit.price)?;
+                    carried.push(key);
                     index += 1;
                 }
                 // A blob is taken whole or not at all, except at the limits.
@@ -1294,13 +2103,15 @@ impl ResourceState {
                 }
                 let read = reader.loaded_bytes() - taken_at;
                 let write = extension.write_bytes.saturating_sub(written_before);
-                if progressed && !spend.fits(read, write) {
+                // The filter pages it changes are read back as written.
+                let write = signed(write)?;
+                if progressed && !spend.fits(read, write, write) {
                     stopped = true;
                     spend.decline(read, ResourceArchiveDeclinedUnitV1::LeavingRecord);
                     return Ok(false);
                 }
                 progressed = true;
-                spend.take(read, write);
+                spend.take(read, write, write)?;
                 taken_at = reader.loaded_bytes();
                 last = Some(leaving.position);
                 Ok(true)
@@ -1315,11 +2126,11 @@ impl ResourceState {
             // unit, or turned down with the build left unfinished.
             let trailing = reader.loaded_bytes() - taken_at;
             if !stopped && trailing > 0 {
-                if progressed && !spend.fits(trailing, 0) {
+                if progressed && !spend.fits(trailing, 0, 0) {
                     stopped = true;
                     spend.decline(trailing, ResourceArchiveDeclinedUnitV1::LeavingRecord);
                 } else {
-                    spend.take(trailing, 0);
+                    spend.take(trailing, 0, 0)?;
                 }
             }
             if walked_to.is_some() {
@@ -1349,6 +2160,9 @@ impl ResourceState {
             // down charges the pages read to reach it (CM Design ruling,
             // G-140 run 4 point 3, (a)).
             let mut taken_at = reader.loaded_bytes();
+            // The fold reserve of the keys added so far, taken with the
+            // first leaf the step prunes.
+            let reserve = charge.fold_reserve(charge.added());
             let ended = crate::walk_lookup_leaves(
                 &reader,
                 &directory.lookup_root,
@@ -1372,14 +2186,23 @@ impl ResourceState {
                     // The leaf and the interior pages read to reach it,
                     // exactly; 0 for pages this step read already.
                     let read = reader.loaded_bytes() - taken_at;
-                    if ((progressed || !forced) && !spend.fits(read, write))
+                    // A pruned leaf is not read back; the first one the step
+                    // prunes takes the fold reserve.
+                    let write = signed(write)?;
+                    let back = if stale > 0 && !spend.prunes {
+                        signed(reserve)?
+                    } else {
+                        0
+                    };
+                    if ((progressed || !forced) && !spend.fits(read, write, back))
                         || pruned + stale > MAX_RESOURCE_ARCHIVE_PRUNE_KEYS
                     {
                         spend.decline(read, ResourceArchiveDeclinedUnitV1::PruneLeaf);
                         return Ok(false);
                     }
                     progressed = true;
-                    spend.take(read, write);
+                    spend.take(read, write, back)?;
+                    spend.prunes |= stale > 0;
                     taken_at = reader.loaded_bytes();
                     pruned += stale;
                     if let Some(entry) = page.entries.last() {
@@ -1405,21 +2228,30 @@ impl ResourceState {
             if *sequence == previous_receipt {
                 continue;
             }
-            let write = record_bytes(&self.terminal_archive_record(key, *sequence)?)?
-                + lookup_bytes_per_key();
-            if !spend.fits(0, write) {
+            // Its record in the step's blob and pages, written and read
+            // back (G-140 hardening H1 and H2).
+            let record = charge.selected_record(&self.terminal_archive_record(key, *sequence)?)?;
+            if !spend.fits(0, signed(record)?, signed(record)?) {
                 break;
             }
             // Its lookup path, read exactly to size it (CM Design ruling,
-            // G-140 run 4 point 2); a path that does not fit is the step's
-            // one unit turned down (point 3).
+            // G-140 run 4 point 2), and its rewrite; a path that does not
+            // fit is the step's one unit turned down (point 3).
             let digest = crate::resource_archive_lookup_key_digest(key)?;
             let read = lookup_path_read(&reader, &digest)?;
-            if !spend.fits(read, write) {
+            let price = charge.selected_lookup(&reader, &digest, *sequence)?;
+            let (write, mut back) = ObjectCharge::unit(record, &price)?;
+            if spend.prunes {
+                back += signed(charge.fold_reserve(1))?;
+            }
+            if !spend.fits(read, write, back) {
                 spend.decline(read, ResourceArchiveDeclinedUnitV1::SelectedKey);
                 break;
             }
-            spend.take(read, write);
+            spend.take(read, write, back)?;
+            #[cfg(test)]
+            note_selected(record, price.back, back);
+            charge.take_selected(price)?;
             selected.push((*sequence, key.clone()));
             selected_digests.insert(digest);
         }
@@ -1436,15 +2268,52 @@ impl ResourceState {
             prune_to,
             closes,
         };
+        // The receipt at its place in the selection, now that it is done
+        // (G-140 hardening H1 and H2).
+        let moved = ObjectCharge::receipt_moved(charge.receipt_place(&plan.selected))?;
+        spend.write = add_signed(spend.write, 2 * moved)?;
+        spend.back = add_signed(spend.back, 2 * moved)?;
+        charge.index.charged_back = add_signed(charge.index.charged_back, moved)?;
+        let prepared = self.assemble_horizon_step(&reader, &plan)?;
+        // The directory at its own size, for the bound reserved above; it
+        // is written and read back.
+        let directory = encoded_len(&prepared.directory)?;
+        spend.write = (spend.write + directory).saturating_sub(charge.directory);
+        spend.back = (spend.back + directory).saturating_sub(charge.directory);
+        // A prune edits the index before the step's keys are added, so
+        // the pages their paths read back are known only now: on a step
+        // that prunes, the lookup read-back is its exact size.
+        if prepared
+            .horizon
+            .as_ref()
+            .is_some_and(|horizon| !horizon.pruned.is_empty())
+        {
+            // Every key added before the first pruned leaf took its reserve
+            // with that leaf, every later one with itself.
+            let reserved = if spend.prunes {
+                charge.fold_reserve(charge.added())
+            } else {
+                0
+            };
+            let charged = charge.index.charged_back + reserved;
+            let exact = lookup_read_back(&prepared)?;
+            // The reserve covers what a prune adds to the added keys' paths
+            // (fix round 1, N3): the exact size only lowers the charge.
+            debug_assert!(
+                exact <= charged,
+                "a prune step's lookup read-back {exact} passes its charge and reserve {charged}"
+            );
+            spend.back = (spend.back + exact).saturating_sub(charged);
+        }
         let estimate = ResourceArchiveStepEstimateV1 {
             read_bytes: spend.read,
             write_bytes: spend.write,
+            read_back_bytes: spend.back,
             forced: spend.forced,
             declined_read_bytes: spend.declined.map_or(0, |(bytes, _)| bytes),
             declined_unit: spend.declined.map(|(_, unit)| unit),
         };
-        self.assemble_horizon_step(&reader, &plan)
-            .map(|prepared| Some((prepared, estimate)))
+        Ok(Some((prepared, estimate)))
     }
 
     /// Assembles the horizon step `plan` fixes: the carried copies, the
@@ -2063,4 +2932,243 @@ pub(crate) struct ReceiptDating {
     pub(crate) applied_at: Option<SimTime>,
     pub(crate) dangling_pins: Option<u64>,
     pub(crate) horizon_refusal: Option<ResourceArchiveHorizonRefusalV1>,
+}
+
+#[cfg(test)]
+mod tests {
+    //! The step planner's charges against the lookup extension itself
+    //! (G-140 hardening fix round 1, S1 and N3).
+
+    use super::*;
+    use crate::{
+        LookupEdit, RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE, ResourceArchiveRetentionHandleV1,
+        ResourceArchiveRetentionPhaseV1, ResourceArchiveStepBudgetV1,
+    };
+
+    /// An in-memory store of lookup pages.
+    #[derive(Default)]
+    struct Pages(RefCell<BTreeMap<(String, String), Vec<u8>>>);
+
+    impl ResourceArchiveStore for Pages {
+        fn store_resource_archive_object(
+            &self,
+            namespace: &str,
+            object_id: &str,
+            bytes: &[u8],
+        ) -> Result<(), ResourceError> {
+            self.0
+                .borrow_mut()
+                .insert((namespace.to_owned(), object_id.to_owned()), bytes.to_vec());
+            Ok(())
+        }
+
+        fn load_resource_archive_object(
+            &self,
+            namespace: &str,
+            object_id: &str,
+        ) -> Result<Option<Vec<u8>>, ResourceError> {
+            Ok(self
+                .0
+                .borrow()
+                .get(&(namespace.to_owned(), object_id.to_owned()))
+                .cloned())
+        }
+
+        fn persist_resource_archive_retention(
+            &self,
+            _handle: &ResourceArchiveRetentionHandleV1,
+        ) -> Result<(), ResourceError> {
+            Ok(())
+        }
+
+        fn finalize_resource_archive_retention(
+            &self,
+            _handle_id: &str,
+            _phase: ResourceArchiveRetentionPhaseV1,
+        ) -> Result<(), ResourceError> {
+            Ok(())
+        }
+    }
+
+    /// A key digest: `prefix`, then `n` in hexadecimal, 64 characters.
+    fn key(prefix: &str, n: u64) -> String {
+        format!("{prefix}{n:0width$x}", width = 64 - prefix.len())
+    }
+
+    fn entry(key: &str, blob: u64, ordinal: u16, r: u64) -> ResourceArchiveLookupEntryV1 {
+        ResourceArchiveLookupEntryV1 {
+            key_digest: key.to_owned(),
+            blob_id: format!("{blob:064x}"),
+            ordinal,
+            r: Some(r),
+        }
+    }
+
+    /// Builds the canonical index over `entries` in `store`: its root.
+    fn index(store: &Pages, entries: Vec<ResourceArchiveLookupEntryV1>) -> String {
+        let mut edit = LookupEdit::new(store, None);
+        edit.insert(entries).expect("insert");
+        let lookup = edit.finish().expect("finish");
+        for (id, page) in &lookup.pages {
+            store
+                .store_resource_archive_object(
+                    RESOURCE_ARCHIVE_LOOKUP_PAGE_NAMESPACE,
+                    id,
+                    &serde_json::to_vec(page).expect("encode"),
+                )
+                .expect("store");
+        }
+        lookup.root
+    }
+
+    fn charge(root: &str) -> IndexCharge {
+        IndexCharge {
+            root: Some(root.to_owned()),
+            interiors: BTreeMap::new(),
+            leaves: BTreeMap::new(),
+            charged_back: 0,
+        }
+    }
+
+    fn spend(max_bytes: Option<u64>) -> Spend {
+        Spend {
+            budget: ResourceArchiveStepBudgetV1 {
+                max_records: 1_024,
+                max_read_bytes: max_bytes,
+                max_write_bytes: max_bytes,
+            },
+            read: 0,
+            write: 0,
+            back: 0,
+            prunes: false,
+            forced: false,
+            declined: None,
+        }
+    }
+
+    /// Fix round 1, S1. A leaf holds 8 stored keys, 7 under nibble `0` and
+    /// A under `5`. A step carries A (its entry rewritten in place, so the
+    /// whole leaf is read back), then selects B under `5`: the leaf splits,
+    /// and the 7 keys' page leaves the read-back, so B's lookup read-back is
+    /// negative, by more than a small record's own bytes. The planner takes
+    /// both units, with and without byte limits, and its charges are those
+    /// of the lookup extension's own edit: written, every new page; read
+    /// back, the pages on A's and B's paths. A charge that sums a unit's
+    /// share as unsigned fails B with `Overflow`; one that clamps it at 0
+    /// over-charges the read-back.
+    #[test]
+    fn a_key_that_splits_a_leaf_of_an_added_key_charges_a_negative_read_back() {
+        let store = Pages::default();
+        let a = key("5", 1);
+        let b = key("5", 2);
+        let mut stored: Vec<_> = (1..=7_u16)
+            .map(|n| entry(&key("0", u64::from(n)), 1, n, 1))
+            .collect();
+        stored.push(entry(&a, 1, 0, 1));
+        let root = index(&store, stored);
+        let frames = Frames::new().expect("frames");
+        let reader = StepReader::at_head(None, &store);
+        let mut index_charge = charge(&root);
+        let a_new = entry(&a, 2, 0, 2);
+        let b_new = entry(&b, 3, 0, 2);
+        let price_a = index_charge
+            .price(&reader, &frames, &a, encoded_len(&a_new).expect("a"))
+            .expect("price A");
+        index_charge.apply(price_a.clone()).expect("apply A");
+        let price_b = index_charge
+            .price(&reader, &frames, &b, encoded_len(&b_new).expect("b"))
+            .expect("price B");
+        // A selected record of under 450 bytes, its blob, membership and
+        // temporal elements included.
+        let small = 400_u64;
+        assert!(
+            small.checked_add_signed(price_b.back).is_none(),
+            "B's read-back {} would not go negative for a {small}-byte record",
+            price_b.back
+        );
+        index_charge.apply(price_b.clone()).expect("apply B");
+
+        let mut edit = LookupEdit::new(&store, Some(&root));
+        edit.insert(vec![a_new, b_new]).expect("insert");
+        let lookup = edit.finish().expect("finish");
+        let mut keys = vec![a.clone(), b.clone()];
+        keys.sort();
+        let read_back = lookup_pages_read_back(&lookup.pages, &lookup.root, &keys).expect("walk");
+        let written: u64 = lookup
+            .pages
+            .values()
+            .map(|page| encoded_len(page).expect("page"))
+            .sum();
+        assert_eq!(index_charge.charged_back, read_back, "the lookup read-back");
+        assert_eq!(
+            price_a.written + price_b.written,
+            i64::try_from(written).expect("written"),
+            "the lookup pages written"
+        );
+
+        for limit in [None, Some(crate::MIN_RESOURCE_ARCHIVE_STEP_BYTES)] {
+            let mut spend = spend(limit);
+            for price in [&price_a, &price_b] {
+                let (write, back) = ObjectCharge::unit(small, price).expect("unit");
+                assert!(spend.fits(0, write, back), "{limit:?}");
+                spend.take(0, write, back).expect("take");
+            }
+            assert!(!spend.forced, "{limit:?}");
+            assert_eq!(spend.back, 2 * small + read_back, "{limit:?}");
+            assert_eq!(spend.write, 2 * small + written, "{limit:?}");
+        }
+    }
+
+    /// Fix round 1, N3: the fold reserve covers a prune that collapses the
+    /// pages on an added key's path. Nine keys under `a` (R and X under
+    /// `a5`, one under each other nibble 0-7) and one under `b`: the root
+    /// and `a` are interior pages. A step updates R in place, priced on the
+    /// index before its prune, then prunes the key under `a0`: `a` falls to
+    /// 8 keys and folds into one leaf on R's path. The exact read-back of
+    /// R's path (the root and the folded leaf) passes what R was priced
+    /// at, and stays within that plus one key's reserve.
+    #[test]
+    fn the_fold_reserve_covers_a_prune_that_collapses_an_added_keys_path() {
+        let store = Pages::default();
+        let r = key("a5", 1);
+        let pruned = key("a0", 1);
+        let mut stored = vec![entry(&r, 1, 0, 1), entry(&key("a5", 2), 1, 1, 1)];
+        for (ordinal, nibble) in (2_u16..).zip(["a0", "a1", "a2", "a3", "a4", "a6", "a7"]) {
+            stored.push(entry(&key(nibble, 1), 1, ordinal, 1));
+        }
+        stored.push(entry(&key("b", 1), 1, 9, 1));
+        let root = index(&store, stored);
+        let frames = Frames::new().expect("frames");
+        let reader = StepReader::at_head(None, &store);
+        let mut index_charge = charge(&root);
+        let r_new = entry(&r, 2, 0, 2);
+        let price = index_charge
+            .price(&reader, &frames, &r, encoded_len(&r_new).expect("r"))
+            .expect("price R");
+        index_charge.apply(price).expect("apply R");
+
+        let mut edit = LookupEdit::new(&store, Some(&root));
+        edit.prune(&[pruned]).expect("prune");
+        edit.insert(vec![r_new]).expect("insert");
+        let lookup = edit.finish().expect("finish");
+        let exact = lookup_pages_read_back(&lookup.pages, &lookup.root, std::slice::from_ref(&r))
+            .expect("walk");
+        let folded = lookup
+            .pages
+            .values()
+            .find(|page| page.prefix == "a")
+            .expect("the prune folds `a` into one page");
+        assert!(folded.children.is_empty(), "`a` is a leaf after the prune");
+        assert!(
+            exact > index_charge.charged_back,
+            "the fold adds to R's read-back: {exact} against {}",
+            index_charge.charged_back
+        );
+        assert!(
+            exact <= index_charge.charged_back + frames.lookup_leaf_bound,
+            "the reserve {} covers the fold: {exact} against {}",
+            frames.lookup_leaf_bound,
+            index_charge.charged_back
+        );
+    }
 }

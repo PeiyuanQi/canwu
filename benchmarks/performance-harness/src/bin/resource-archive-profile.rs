@@ -867,6 +867,38 @@ fn horizon_case(case: &HorizonCase, request_digest: &str) -> HostResult<Value> {
                 step.estimated_write_bytes,
                 step.enqueue_written_bytes,
             );
+            eprintln!(
+                "    read back est {} / measured {} B; written by kind {:?}; read back by kind {:?}",
+                step.estimated_read_back_bytes,
+                step.by_kind.read_back.values().sum::<u64>(),
+                step.by_kind.written,
+                step.by_kind.read_back,
+            );
+            eprintln!(
+                "    turned down: {} B, {}",
+                step.declined_read_bytes,
+                step.declined_unit.as_deref().unwrap_or("none"),
+            );
+            if let Some(split) = step.read_split {
+                eprintln!(
+                    "    enqueue read over the limit: charged {} B, declined {} B, other {} B",
+                    split.charged, split.declined, split.other,
+                );
+            }
+        }
+    }
+    // An enqueue read past the read limit by more than the prepare's charge
+    // and its declined unit: a finding for CM Design (CM Design,
+    // 2026-12-18).
+    for advance in &measured {
+        for step in advance.steps.iter().filter(|step| step.applied) {
+            if let Some(split) = step.read_split.filter(|split| split.other > 0) {
+                lines.push(format!(
+                    "to CM Design (finding): the enqueue on day {} read {} B past the limit \
+                     beyond its charge and its declined unit (charged {} B, declined {} B)",
+                    step.day, split.other, split.charged, split.declined
+                ));
+            }
         }
     }
     if suggested {

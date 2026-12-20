@@ -23,7 +23,9 @@ const {
   diagramLoading = "Rendering diagram…",
   sourceSummary = "View diagram source",
   noScriptMessage = "JavaScript is required for the diagram preview; the text-source fallback remains available above.",
-  renderFailureMessage = "Diagram preview unavailable — source shown below.",
+  renderFailureMessage = Astro.url.pathname.startsWith("/en/")
+    ? "Diagram preview unavailable. Expand the diagram source below."
+    : "图表预览不可用。请展开下方的图表源码。",
   zoomable = false,
   zoomControlsLabel = "Diagram zoom",
   zoomInLabel = "Zoom in",

@@ -34,9 +34,6 @@ pub const MAX_RESOURCE_ARCHIVE_CARRY_RECORDS: usize = 16_384;
 pub const MAX_RESOURCE_ARCHIVE_PRUNE_KEYS: usize = 16_384;
 /// The least a byte limit of [`ResourceArchiveStepBudgetV1`] may be.
 pub const MIN_RESOURCE_ARCHIVE_STEP_BYTES: u64 = 1024 * 1024;
-/// Bytes a lookup index rewrite is estimated at for each key a step adds,
-/// in its budget: the key's leaf and its share of the path above.
-const LOOKUP_PATH_BYTES_PER_KEY: u64 = 900;
 /// Bytes of the path above a pruned leaf, in a step's budget.
 const LOOKUP_PATH_BYTES_PER_LEAF: u64 = 700;
 
@@ -411,23 +408,48 @@ pub enum ResourceArchiveHorizonRefusalV1 {
 pub struct ResourceArchiveStepBudgetV1 {
     /// Carried records a step; `1..=16,384`.
     pub max_records: u32,
-    /// Store bytes a step's enqueue reads; `None`, or at least 1 MiB.
+    /// Target for charged store reads, in bytes. Use `None` for no limit,
+    /// or at least 1 MiB. After selection, pruning may read unchanged sibling
+    /// pages to check whether pages can collapse. These reads are outside the
+    /// charge, and the enqueue check may repeat them.
     ///
-    /// Every object the prepare reads is counted, exactly: the opening's
-    /// line search and pin lookups, source and leaving blobs, the commit
-    /// directories a build walks, lookup leaves, every selected or carried
-    /// key's lookup path, and the filter pages a build's inserts read (code
-    /// review r2, m1 and m2).
-    /// A step may pass this limit in two ways only (CM Design ruling, G-140
-    /// run 4 point 3, (a), 2026-12-11):
+    /// The charge covers two kinds of reads (G-140 hardening H1, CM Design,
+    /// 2026-12-18):
+    /// - all reads to select units, counted exactly: the opening's line
+    ///   search and pin lookups, source and leaving blobs, the commit
+    ///   directories a build walks, lookup leaves, every selected or
+    ///   carried key's lookup path, and the filter pages a build's inserts
+    ///   read (code review r2, m1 and m2);
+    /// - the read-back: the objects
+    ///   [`crate::PreparedResourceArchiveBatchV1::store_and_verify`] loads
+    ///   again after storing them (the new directory, its blobs, membership
+    ///   and temporal pages, the carried blobs, the new lookup pages on the
+    ///   paths of the keys the step archives or carries, and every new
+    ///   filter page). Each unit is charged its share as it is taken, at the
+    ///   encoded size of the objects it adds, computed from the index pages
+    ///   the prepare read. A key's share can be negative: one that splits
+    ///   a leaf already holding an added key leaves the split pages without
+    ///   one out of the read-back. A carry unit's read-back is charged with
+    ///   its blob and paths, so the read limit never ends a chunk inside a
+    ///   blob (S26). Three parts are known only once the step is assembled,
+    ///   and are charged at an upper bound while units are chosen, then at
+    ///   their exact size: the directory; the previous receipt's place in
+    ///   the selection (charged at the widest ordinal); and on a step that
+    ///   prunes, the lookup pages of the read-back (a prune changes the
+    ///   pages above the keys a step adds; each added key holds one largest
+    ///   leaf in reserve). So the exact charge never exceeds what the units
+    ///   were chosen against.
+    ///
+    /// The charge may pass this limit in two ways (CM Design ruling,
+    /// G-140 run 4 point 3, (a), 2026-12-11):
     /// - by the unit it must take to make progress (the progress rule);
-    /// - by the one unit it turns down: to size a unit the step reads it,
-    ///   and a unit that then does not fit is left for the next step with
-    ///   the reads made to size it charged. The step reads nothing after
-    ///   that, so it passes the limit by at most that one unit's sizing
-    ///   reads. The unit is not always a source blob; it is one of:
+    /// - by the one unit it turns down. The step charges the reads it made
+    ///   to size that unit, leaves it for the next step, and stops selecting
+    ///   units. In this case the excess charge is at most that unit's
+    ///   sizing reads. The declined unit can be one of:
     ///   - a carry unit: a source blob, then its keys' lookup paths up to
-    ///     the one that did not fit;
+    ///     the one that did not fit, or all of them when the unit's
+    ///     read-back does not fit;
     ///   - a leaving record of the build: the commit directories the walk
     ///     reads first (on the step's first record, or when no record is
     ///     left), its blob unless already read, and the filter pages its
@@ -442,6 +464,20 @@ pub struct ResourceArchiveStepBudgetV1 {
     /// engine does not enforce yet.
     pub max_read_bytes: Option<u64>,
     /// Store bytes a step's enqueue writes; `None`, or at least 1 MiB.
+    ///
+    /// Each unit is charged the encoded size of what it adds to the
+    /// commit (G-140 hardening H2): its record in a blob (and, for a
+    /// selected record, in a membership and a temporal page), the
+    /// framing of each blob and page it opens, the rewrite of the lookup
+    /// pages on its key's path (computed from the index pages the prepare
+    /// read: each page's stored size, the entry the key adds, a new child
+    /// or a split leaf), and the filter pages its key's insert changes;
+    /// the directory is charged at an upper bound, then at its exact size
+    /// once the step is assembled. A pruned leaf is charged its stored
+    /// size and 700 bytes of the path above it, an estimate; on a step that
+    /// prunes, the added keys' lookup rewrite is also priced on the index
+    /// before the prune, so that step's whole write charge is an estimate,
+    /// and it may pass this limit (CM Design's H-Q3).
     pub max_write_bytes: Option<u64>,
 }
 
@@ -499,16 +535,27 @@ impl ResourceArchiveStepBudgetV1 {
 /// go in any release.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ResourceArchiveStepEstimateV1 {
-    /// Store bytes the prepare charged as read, every object it loaded
-    /// exactly (the opening's line search, blobs, directories, lookup pages
-    /// and filter pages), the unit turned down
-    /// ([`Self::declined_read_bytes`]) included.
+    /// Exact store bytes read to select units, including sizing reads for
+    /// the declined unit ([`Self::declined_read_bytes`]). This excludes
+    /// unchanged sibling pages read after selection to check whether pages
+    /// can collapse during pruning. The enqueue read-back is counted
+    /// separately in [`Self::read_back_bytes`].
     pub read_bytes: u64,
-    /// Store bytes the prepare charged as written: carried and selected
-    /// records exactly, filter pages as the filter extension counts them,
-    /// lookup-path rewrites by §5's estimates.
+    /// Store bytes the prepare charged as written (see
+    /// [`ResourceArchiveStepBudgetV1::max_write_bytes`]): blobs, membership
+    /// and temporal pages, the lookup rewrite on the paths of the keys the
+    /// step adds, filter pages and the directory at their encoded sizes,
+    /// pruned leaves by estimate.
     pub write_bytes: u64,
+    /// Store bytes the prepare charged for the enqueue's read-back, against
+    /// [`ResourceArchiveStepBudgetV1::max_read_bytes`] beside
+    /// [`Self::read_bytes`] (G-140 hardening H1): the objects
+    /// [`crate::PreparedResourceArchiveBatchV1::store_and_verify`] loads
+    /// after storing them. Pruned leaves are not read back and charge
+    /// nothing here.
+    pub read_back_bytes: u64,
     /// Whether the step took a unit that did not fit what the budget had
     /// left (the progress rule: the first unit of each part is always
     /// taken).
@@ -530,8 +577,9 @@ pub struct ResourceArchiveStepEstimateV1 {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ResourceArchiveDeclinedUnitV1 {
     /// A carry unit: its source blob, unless the step read it already, and
-    /// the lookup paths of its keys up to the one that did not fit. The
-    /// blob's bound (256 records) holds while records stay within
+    /// the lookup paths of its keys up to the one that did not fit, or all
+    /// of them when the unit's read-back (G-140 hardening H1) does not fit.
+    /// The blob's bound (256 records) holds while records stay within
     /// [`crate::ResourceLimitsV1::MAX_HOT_RECORD_BYTES`] (64 KiB, not
     /// enforced by the engine yet).
     CarryBlob,
@@ -1639,11 +1687,6 @@ pub(crate) fn first_holder(holders: &BTreeSet<ArchivePinHolder>) -> ArchivePinHo
         plugin: String::new(),
         holder: String::new(),
     })
-}
-
-/// [`LOOKUP_PATH_BYTES_PER_KEY`] for the step planner.
-pub(crate) const fn lookup_bytes_per_key() -> u64 {
-    LOOKUP_PATH_BYTES_PER_KEY
 }
 
 /// [`LOOKUP_PATH_BYTES_PER_LEAF`] for the step planner.

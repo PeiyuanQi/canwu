@@ -415,7 +415,7 @@ pub struct ResourceLiveLedgerV1 {
 
 impl ResourceLiveLedgerV1 {
     /// Counts one live entry of `bytes` encoded bytes in or out.
-    fn count(
+    pub(crate) fn count(
         &mut self,
         payload: &ResourceLivePayloadV1,
         bytes: u64,
@@ -466,7 +466,7 @@ impl ResourceLiveLedgerV1 {
     }
 
     /// Counts every record `other` counts in or out, field by field.
-    fn merge(&mut self, other: &Self, add: bool) -> Result<(), ResourceError> {
+    pub(crate) fn merge(&mut self, other: &Self, add: bool) -> Result<(), ResourceError> {
         let Self {
             accounts,
             balance,
@@ -665,7 +665,7 @@ impl ResourceHotTerminalEntryV1 {
     }
 
     /// Bytes this entry adds to the encoded root.
-    fn encoded_len(&self) -> Result<u64, ResourceError> {
+    pub(crate) fn encoded_len(&self) -> Result<u64, ResourceError> {
         encoded_len(self)
     }
 
@@ -721,7 +721,7 @@ impl ResourceLiveEntryV1 {
     }
 }
 
-fn encoded_len<T: Serialize>(value: &T) -> Result<u64, ResourceError> {
+pub(crate) fn encoded_len<T: Serialize>(value: &T) -> Result<u64, ResourceError> {
     /// Counts the bytes written to it and keeps none.
     struct Counter(u64);
     impl std::io::Write for Counter {
@@ -1342,6 +1342,13 @@ impl ResourceState {
     /// [`Self::into_records`] derives it, so only fixtures that edit the map
     /// themselves call this.
     pub fn refresh_custodian_index(&mut self) {
+        debug_assert!(
+            !self.undo.is_active(),
+            "G-144: the custodian index is rebuilt outside an operation"
+        );
+        // A whole-field write the running byte count does not follow: it
+        // counts the root again when next asked.
+        self.undo.untrack();
         self.custodian_accounts = BTreeMap::new();
         for account in self.accounts.values() {
             self.custodian_accounts
@@ -1356,6 +1363,11 @@ impl ResourceState {
     /// operation keeps the ledger current; this is for fixtures that place
     /// candidates in the maps themselves.
     pub fn refresh_hot_terminal_ledger(&mut self) -> Result<(), ResourceError> {
+        debug_assert!(
+            !self.undo.is_active(),
+            "G-144: the hot terminal ledger is rebuilt outside an operation"
+        );
+        self.undo.untrack();
         self.hot_terminal = ResourceHotTerminalLedgerV1::of_attached(self)?;
         Ok(())
     }
@@ -1371,9 +1383,11 @@ impl ResourceState {
         let counted = ledger.count(self, &key, true);
         self.hot_terminal = ledger;
         counted?;
+        self.note_hot_requester(&key);
         if self
+            .undo
             .terminal_archive_candidates
-            .insert(sequence, key)
+            .insert(&mut self.terminal_archive_candidates, sequence, key)
             .is_some()
         {
             return Err(ResourceError::InvalidDefinition(
@@ -1392,7 +1406,19 @@ impl ResourceState {
         let mut ledger = std::mem::take(&mut self.hot_terminal);
         let counted = ledger.count(self, key, false);
         self.hot_terminal = ledger;
-        counted
+        counted?;
+        self.note_hot_requester(key);
+        Ok(())
+    }
+
+    /// Notes, for the running byte count, the requester whose count of hot
+    /// terminal demands the ledger just changed, when `key` is a demand.
+    fn note_hot_requester(&mut self, key: &ResourceTerminalRecordKeyV1) {
+        if let ResourceTerminalRecordKeyV1::Demand(id) = key
+            && let Some(demand) = self.demands.get(id)
+        {
+            self.undo.note_hot_requester(&demand.requester);
+        }
     }
 
     /// Whether the archive candidate `key` is attached.
@@ -1477,38 +1503,47 @@ impl ResourceState {
         use ResourceTerminalRecordKeyV1 as Key;
         match key {
             Key::Outcome(id) => {
-                self.outcomes.remove(id);
+                self.undo.outcomes.remove(&mut self.outcomes, id);
             }
             Key::Demand(id) => {
-                if let Some(demand) = self.demands.remove(id) {
+                if let Some(demand) = self.undo.demands.remove(&mut self.demands, id) {
                     self.settling.forget_demand(&demand);
                 }
-                self.reservation_by_demand.remove(id);
+                self.undo
+                    .reservation_by_demand
+                    .remove(&mut self.reservation_by_demand, id);
             }
             Key::Reservation(id) => {
-                if let Some(reservation) = self.reservations.remove(id)
-                    && let Some(ids) = self.reservation_by_demand.get_mut(&reservation.demand)
+                if let Some(reservation) = self.undo.reservations.remove(&mut self.reservations, id)
+                    && let Some(ids) = self
+                        .undo
+                        .reservation_by_demand
+                        .get_mut(&mut self.reservation_by_demand, &reservation.demand)
                 {
                     ids.remove(id);
                     if ids.is_empty() {
-                        self.reservation_by_demand.remove(&reservation.demand);
+                        self.undo
+                            .reservation_by_demand
+                            .remove(&mut self.reservation_by_demand, &reservation.demand);
                     }
                 }
             }
             Key::AllocationLeg(id) => {
-                self.allocation_legs.remove(id);
+                self.undo
+                    .allocation_legs
+                    .remove(&mut self.allocation_legs, id);
             }
             Key::Consumption(id) => {
-                self.consumptions.remove(id);
+                self.undo.consumptions.remove(&mut self.consumptions, id);
             }
             Key::Fulfillment(id) => {
-                self.fulfillments.remove(id);
+                self.undo.fulfillments.remove(&mut self.fulfillments, id);
             }
             Key::Loss(id) => {
-                self.losses.remove(id);
+                self.undo.losses.remove(&mut self.losses, id);
             }
             Key::Transfer(id) => {
-                self.transfers.remove(id);
+                self.undo.transfers.remove(&mut self.transfers, id);
             }
             Key::ExternalCompletionParticipant(id) => {
                 self.external_completion_participants
@@ -1546,40 +1581,65 @@ impl ResourceState {
             )
         };
         if self
+            .undo
             .terminal_archive_candidates
-            .insert(entry.sequence, entry.key.clone())
+            .insert(
+                &mut self.terminal_archive_candidates,
+                entry.sequence,
+                entry.key.clone(),
+            )
             .is_some()
         {
             return Err(duplicate());
         }
         let replaced = match entry.payload {
             Payload::Outcome(value) => self
+                .undo
                 .outcomes
-                .insert(value.operation_key.clone(), value)
+                .insert(&mut self.outcomes, value.operation_key.clone(), value)
                 .is_some(),
             Payload::Demand(value) => {
                 self.settling.note_demand(&value);
-                self.demands.insert(value.id.clone(), value).is_some()
+                self.undo
+                    .demands
+                    .insert(&mut self.demands, value.id.clone(), value)
+                    .is_some()
             }
             Payload::Reservation(value) => {
-                self.reservation_by_demand
-                    .entry(value.demand.clone())
-                    .or_default()
+                self.undo
+                    .reservation_by_demand
+                    .entry_or_default(&mut self.reservation_by_demand, value.demand.clone())
                     .insert(value.id.clone());
-                self.reservations.insert(value.id.clone(), value).is_some()
+                self.undo
+                    .reservations
+                    .insert(&mut self.reservations, value.id.clone(), value)
+                    .is_some()
             }
             Payload::AllocationLeg(value) => self
+                .undo
                 .allocation_legs
-                .insert(value.id.clone(), value)
+                .insert(&mut self.allocation_legs, value.id.clone(), value)
                 .is_some(),
-            Payload::Consumption(value) => {
-                self.consumptions.insert(value.id.clone(), value).is_some()
-            }
-            Payload::Fulfillment(value) => {
-                self.fulfillments.insert(value.id.clone(), value).is_some()
-            }
-            Payload::Loss(value) => self.losses.insert(value.id.clone(), value).is_some(),
-            Payload::Transfer(value) => self.transfers.insert(value.id.clone(), value).is_some(),
+            Payload::Consumption(value) => self
+                .undo
+                .consumptions
+                .insert(&mut self.consumptions, value.id.clone(), value)
+                .is_some(),
+            Payload::Fulfillment(value) => self
+                .undo
+                .fulfillments
+                .insert(&mut self.fulfillments, value.id.clone(), value)
+                .is_some(),
+            Payload::Loss(value) => self
+                .undo
+                .losses
+                .insert(&mut self.losses, value.id.clone(), value)
+                .is_some(),
+            Payload::Transfer(value) => self
+                .undo
+                .transfers
+                .insert(&mut self.transfers, value.id.clone(), value)
+                .is_some(),
             Payload::ExternalCompletionParticipant(value) => self
                 .external_completion_participants
                 .terminal_grants
@@ -1676,12 +1736,15 @@ impl ResourceState {
             ));
         }
         let replaced = match entry.payload {
-            ResourceLivePayloadV1::Account(value) => {
-                self.accounts.insert(value.id.clone(), value).is_some()
-            }
+            ResourceLivePayloadV1::Account(value) => self
+                .undo
+                .accounts
+                .insert(&mut self.accounts, value.id.clone(), value)
+                .is_some(),
             ResourceLivePayloadV1::AccessGrant(value) => self
+                .undo
                 .access_grants
-                .insert(value.grant.grant_id.clone(), value)
+                .insert(&mut self.access_grants, value.grant.grant_id.clone(), value)
                 .is_some(),
             ResourceLivePayloadV1::Definition(value) => {
                 self.definitions.insert(value.id.clone(), value).is_some()
@@ -1695,8 +1758,9 @@ impl ResourceState {
                         "resource custodian index lists no account".to_owned(),
                     ));
                 }
-                self.custodian_accounts
-                    .insert(value.holder, value.accounts)
+                self.undo
+                    .custodian_accounts
+                    .insert(&mut self.custodian_accounts, value.holder, value.accounts)
                     .is_some()
             }
             ResourceLivePayloadV1::Partition(value) => {
@@ -1733,9 +1797,11 @@ impl ResourceState {
     /// reservations are records of their own and stay, and so does the
     /// ledger.
     fn take_attached_hot_terminal(&mut self, entry: &ResourceHotTerminalEntryV1) {
-        self.terminal_archive_candidates.remove(&entry.sequence);
+        self.undo
+            .terminal_archive_candidates
+            .remove(&mut self.terminal_archive_candidates, &entry.sequence);
         if let ResourceTerminalRecordKeyV1::Demand(id) = &entry.key {
-            if let Some(demand) = self.demands.remove(id) {
+            if let Some(demand) = self.undo.demands.remove(&mut self.demands, id) {
                 self.settling.forget_demand(&demand);
             }
         } else {
@@ -1749,10 +1815,10 @@ impl ResourceState {
     fn take_attached_live(&mut self, key: &ResourceLiveRecordKeyV1) {
         match key {
             ResourceLiveRecordKeyV1::Account(id) => {
-                self.accounts.remove(id);
+                self.undo.accounts.remove(&mut self.accounts, id);
             }
             ResourceLiveRecordKeyV1::AccessGrant(id) => {
-                self.access_grants.remove(id);
+                self.undo.access_grants.remove(&mut self.access_grants, id);
             }
             ResourceLiveRecordKeyV1::Definition(id) => {
                 self.definitions.remove(id);
@@ -1761,7 +1827,9 @@ impl ResourceState {
                 self.units.remove(id);
             }
             ResourceLiveRecordKeyV1::Custodian(holder) => {
-                self.custodian_accounts.remove(holder);
+                self.undo
+                    .custodian_accounts
+                    .remove(&mut self.custodian_accounts, holder);
             }
             ResourceLiveRecordKeyV1::Partition(key) => {
                 if let Ok(index) = self
@@ -1791,6 +1859,10 @@ impl ResourceState {
         ),
         ResourceError,
     > {
+        debug_assert!(
+            !self.undo.is_active(),
+            "G-144: a root is split outside an operation"
+        );
         let mut entries = Vec::with_capacity(self.terminal_archive_candidates.len());
         for (sequence, key) in &self.terminal_archive_candidates {
             entries.push(self.hot_terminal_entry(*sequence, key)?);
@@ -1880,9 +1952,10 @@ impl ResourceState {
     }
 
     /// Bytes the root occupies persisted: its live root encoded, every hot
-    /// terminal entry, and every live entry. This is what `max_state_bytes`
-    /// bounds.
-    pub(crate) fn encoded_root_bytes(&self) -> Result<usize, ResourceError> {
+    /// terminal entry, and every live entry, counted on a split copy of the
+    /// whole state. [`Self::encoded_root_bytes`] counts the same number
+    /// without the copy on the fast path, and this one everywhere else.
+    pub(crate) fn encoded_root_bytes_by_copy(&self) -> Result<usize, ResourceError> {
         let (live, _, _) = self.clone().split_parts()?;
         // The live root encodes as its state does.
         let head = serde_json::to_vec(&live)
@@ -2196,6 +2269,10 @@ fn graft_live_root(
     old: &ResourceState,
     new: ResourceState,
 ) -> Result<ResourceState, CanwuError> {
+    debug_assert!(
+        !whole.undo.is_active() && !new.undo.is_active(),
+        "G-144: a live root is grafted outside an operation"
+    );
     let ResourceState {
         format_version,
         state_revision,
@@ -2243,6 +2320,7 @@ fn graft_live_root(
         custodian_accounts: _,
         partition_probes,
         settling: _,
+        undo: _,
         archive_horizon,
     } = new;
     let crate::RunBudgetRevisionV1 {
@@ -3249,6 +3327,10 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
     /// Records waiting for archive room stay in the live root.
     pub(crate) fn seal(&mut self) -> Result<(), CanwuError> {
         let state = &mut self.state;
+        debug_assert!(
+            !state.undo.is_active(),
+            "G-144: records are moved aside outside an operation"
+        );
         let mut entries = Vec::with_capacity(state.terminal_archive_candidates.len());
         for (sequence, key) in &state.terminal_archive_candidates {
             entries.push(
@@ -3264,6 +3346,12 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
                 .checked_add(size)
                 .ok_or_else(|| resource_canwu_error(crate::ResourceError::Overflow))?;
             state.detach_hot_terminal(&entry.key);
+            // Through the log's method, which notes the candidate for the
+            // running byte count.
+            state
+                .undo
+                .terminal_archive_candidates
+                .remove(&mut state.terminal_archive_candidates, &entry.sequence);
             if self.held.insert(entry.key.clone(), (entry, size)).is_some() {
                 return Err(invalid(
                     "a resource hot terminal record was moved aside twice",
@@ -3272,7 +3360,10 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
             #[cfg(test)]
             crate::settle::switch::count(|counts| counts.seals += 1);
         }
-        state.terminal_archive_candidates.clear();
+        debug_assert!(
+            state.terminal_archive_candidates.is_empty(),
+            "every candidate is moved aside"
+        );
         state.hot_terminal.bytes = bytes;
         Ok(())
     }
@@ -3667,6 +3758,9 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
                         .ok_or_else(|| invalid("resource hot terminal reservation is malformed"))?;
                     demands.insert(demand);
                 }
+                if let Some(requester) = &requester {
+                    self.state.undo.note_hot_requester(requester);
+                }
                 let facts = HotTerminalFacts {
                     requester: requester.as_ref(),
                     floor_policy: policy.as_ref(),
@@ -3683,9 +3777,10 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
                     .ok_or_else(|| invalid("resource hot terminal ledger bytes are short"))?;
                 self.archived.insert(key.clone(), bucket);
             }
-            self.state
-                .terminal_archive_candidates
-                .retain(|_, candidate| !selected.contains(candidate));
+            self.state.undo.terminal_archive_candidates.retain(
+                &mut self.state.terminal_archive_candidates,
+                |_, candidate| !selected.contains(candidate),
+            );
             // A commit may archive part of a demand's closure: the demand,
             // still hot, is rewritten with the reservations it keeps.
             let kept = demands
@@ -3745,6 +3840,10 @@ impl<'s, S: HotTerminalSource<'s>> ResourceRootWork<'s, S> {
     /// `invalid_boundary`, an engine invariant, instead of writing over it.
     pub(crate) fn persist(&mut self, summary: &str) -> Result<Vec<BoundaryDirective>, CanwuError> {
         self.state.partition_probes.check_resolved()?;
+        debug_assert!(
+            !self.state.undo.is_active(),
+            "G-144: a root is persisted outside an operation"
+        );
         let empty = ResourceState::empty(self.state.limits).map_err(resource_canwu_error)?;
         let state = std::mem::replace(&mut self.state, empty);
         let (live, entries, live_entries) = state.split_parts().map_err(resource_canwu_error)?;

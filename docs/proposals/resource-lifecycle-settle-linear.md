@@ -5,8 +5,9 @@ below): Step 1, 2a and the requester index (2c in this text), with review
 r1's fixes, CM Design's fallback conditions, and review r2's fixes (per-run
 fallback diagnostics, Fix 2). Step 3 lands with W1. 2b (the persistent maps)
 is not built: CM Design set it aside because the downstream reads the root's
-fields directly, and G-144 (0.34.0) reaches the same end with an undo log and
-a running byte count instead.
+fields directly, and G-144 reaches the same end with an undo log and a running
+byte count instead. G-144 is built for 0.34.0, with G-145 (the base
+settlement's scans) beside it; both are in `resource-operation-undo-log.md`.
 
 ## Build (2026-12-18)
 
@@ -19,7 +20,8 @@ letter:
   operation, whole validation at the boundary's end), and the requester index
   (2c here).
 - **Not built:** the persistent maps (2b here). G-144 removes the same costs
-  another way, with an undo log and a running byte count.
+  another way, with an undo log and a running byte count (built for 0.34.0,
+  `resource-operation-undo-log.md`).
 - **Step 3, the window cache, lands with W1** (the scope caches of the
   resource archive, `resource-archive-horizon.md` §6), which adds the
   per-scope cache mechanism it shares. As built it differs from the Step 3
@@ -29,12 +31,19 @@ letter:
   view, not for one handler call; and the view reads window objects through
   the provider directly, never through the run's object cache.
 
-Without 2b each operation still copies the live root for rollback and
-encodes it for the byte cap, so the accepted arm keeps a term in the open
+Without 2b each operation of 0.33.0 still copies the live root for rollback
+and encodes it for the byte cap, so its accepted arm keeps a term in the open
 demands D per pass. Measured on a quiet machine (`resource-settle-bench`,
 median of 5), accepted passes went from 1.22 s to 0.63 s at 512 and from
-19.9 s to 10.1 s at 2,048. CM Design's accepted targets (about 45 ms at 512
-passes, 200 ms at 2,048) are G-144's.
+19.9 s to 10.1 s at 2,048. CM Design's targets for the accepted arm (about
+45 ms at 512 passes, 200 ms at 2,048) passed to G-144. G-144's profile then
+showed that what still grew faster than the passes lay in the base settlement,
+not in the copy or the encode, so CM Design closed G-144 on its own scope and
+filed the base settlement as G-145. The 0.34.0 candidate met both targets in the same quiet session.
+Accepted passes settled 13.0× faster than 0.33.0 at 512 passes and 51.6×
+faster at 2,048, above the 8× and 25× targets. Settlement time grew 4.21×
+between those sizes, below the 4.8× ceiling for G-145. The 0.34.0 entry of
+`docs/versioning.md` has the full figures.
 
 Details settled in the build and its first fix (review r1, CM Design's
 fallback ruling of 2026-12-18):
@@ -108,7 +117,9 @@ fallback ruling of 2026-12-18):
   release build takes.
 - **The requester index sits in the state,** so each operation's rollback copy
   and byte count copy it: two copies of D ids an operation, small beside what
-  those copies already cost in the accepted arm.
+  those copies already cost in the accepted arm. (That is 0.33.0. Since G-144,
+  in 0.34.0, the fast path takes neither copy, and a take-back restores the
+  index from the demands it restores; `resource-operation-undo-log.md`.)
 
 ## Problem
 

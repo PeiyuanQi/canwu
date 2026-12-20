@@ -1591,6 +1591,11 @@ pub struct ResourceState {
     /// (G-142). Never persisted; see [`crate::settle`].
     #[serde(skip)]
     pub(crate) settling: crate::settle::BoundarySettling,
+    /// The undo log of the operation this state is settling (G-144). Never
+    /// persisted, equal to any other, and empty in every clone; see
+    /// [`crate::undo`].
+    #[serde(skip)]
+    pub(crate) undo: crate::undo::OperationUndo,
     /// The archive horizon's state (G-140): absent until the first archive
     /// commit applied under [`ResourceLimitsV1::archive_horizon`], and always
     /// absent without that limit. Omitted from the canonical encoding while

@@ -259,6 +259,7 @@ for diagnostic in diagnostics.recent() {
 - What a run records depends only on its input and the build (a debug and a release build can record a different detail), so an exact replay in the same build records the same diagnostics again.
 
 `canwu-resource` uses a diagnostic to report its [settlement fallback](/en/architecture/resources-production/#many-operations-in-one-boundary).
+Since 0.34.0 it uses a second one, described in the same section, to count the times it found its tally of active reservations wrong.
 
 ## Where extension systems run
 
