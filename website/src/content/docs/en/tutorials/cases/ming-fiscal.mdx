@@ -70,12 +70,38 @@ hash on every run of the same Canwu version. `frames=6` counts settled boundarie
 action, one for the adapter's evidence record, and one for the receipt. The
 trace goes to `artifacts/traces/ming-fiscal-reference/<fixture>/` in the
 workspace: `manifest.json`, plus one JSON line per boundary in `steps.jsonl`.
-In the last Hongwu line, the scope's book under `fiscal.state.ledgers` and the
-minister's report under `fiscal.projections` hold the result (trimmed):
+In the sixth and final Hongwu line, the scope's book stores the assessment
+quantity and the amount collected. The minister's report stores estimated
+ranges. The excerpt below keeps the original nesting and IDs.
 
-```text
-"totals":{...:{"assessed":100,"remission_granted":0,"collected":70,...,"outstanding":30}}
-"<cycle>:0000:0":{...,"assessed":{"minimum":100,"maximum":109},"collected":{"minimum":70,"maximum":71},"outstanding":{"minimum":30,"maximum":31}}
+```json
+{
+  "fiscal": {
+    "state": {
+      "ledgers": {
+        "scope.lower-yangzi.grain": {
+          "books": {
+            "founding_reconstruction.starter.hongwu-1391": {
+              "assessments": {"starter.hongwu-1391.assessment": {"quantity": 100}},
+              "settled": {"starter.hongwu-1391.assessment": {"collected": 70}}
+            }
+          }
+        }
+      }
+    },
+    "projections": {
+      "observer.revenue-minister": {
+        "facts": {
+          "founding_reconstruction.starter.hongwu-1391:0:0": {
+            "assessed": {"minimum": 100, "maximum": 109},
+            "collected": {"minimum": 70, "maximum": 71},
+            "outstanding": {"minimum": 30, "maximum": 31}
+          }
+        }
+      }
+    }
+  }
+}
 ```
 
 `fiscal.counts` beside them counts what the fiscal records hold: books,
@@ -252,7 +278,11 @@ the boundary.
 
 ### 6. Read the book totals and the report
 
-The scope's book now shows 100 assessed, 70 collected, and 30 outstanding.
+The book stores 100 as the assessment quantity and 70 as the collected amount
+for that assessment in `settled`. With no remission in this run, the cycle
+total derives 30 outstanding as 100 − 70. The book has no stored `totals`
+object or literal outstanding amount.
+
 When a boundary changes a book an observer can see, `FiscalPlugin` publishes
 that observer's report as knowledge records held by the observer: one summary
 record, and the parts of 16 scope rows whose rows changed. The minister's
@@ -272,7 +302,8 @@ let minimum = value / bucket_width * bucket_width;
 ```
 
 `magnitude` is the largest power of ten at or below the value. At 850 per
-mille, 100 gets width 10 (100-109) and 70 gets the minimum width 2 (70-71).
+mille, 100 gets width 10 (100–109), and 70 and 30 get the minimum width 2
+(70–71 and 30–31).
 The trace reads each observer's report back from its holder:
 `collect_projections` in `trace.rs` calls
 `fiscal_reports_of_holder(canwu, &binding.knowledge_holder)`, the trusted-host
