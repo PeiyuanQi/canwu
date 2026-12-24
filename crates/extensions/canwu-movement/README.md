@@ -85,7 +85,8 @@ otherwise). Operations are:
   or operator has replaced the booking.
 - `Cancel`: cancel an execution whose subject is not travelling.
 - `OfferPool`: offer or revise a `TransportCapacityPoolV1` held by the acting
-  holder.
+  holder. A pool retires by itself after its window ended (see "Retention and
+  limits").
 
 Application systems report incidents with the `movement_incident_v1` plugin
 ingress (`MovementIncidentV1`), citing an exact version of a declared record
@@ -153,8 +154,8 @@ at nodes keeps its endpoint, and its bytes, as before.
 
 ## Settlement
 
-- Phase 7, `movement_lifecycle_apply_v1`: applies admitted operations and
-  incidents in admission order, runs one allocation pass per pool, applies due
+- Phase 7, `movement_lifecycle_apply_v1`: retires ended capacity pools that
+  no kept booking names, applies admitted operations and incidents in admission order, runs one allocation pass per pool, applies due
   legs, retires closed executions, and prunes expired outcomes.
 - Phase 8, `movement_lifecycle_validate_v1`: validates the candidate runtime.
 - Phase 13, `movement_report_publish_v1`: publishes changed reports.
@@ -226,17 +227,44 @@ delay has passed, and in any case once `max_report_delay_minutes` (the bound
 on a remote observer's delay) has passed since it closed. Retirement removes the execution, its order,
 report heads, and outcomes from the runtime (its bookings left when it
 closed); the order and execution
-identities stay reserved and consumed pool capacity stays counted. Reports
+identities stay reserved and consumed pool capacity stays counted for as long
+as its pool is kept. Reports
 already published remain in holders' knowledge, and the domain-record history
 keeps every earlier runtime version. Outcomes that no live execution needs are
 pruned after `outcome_retention_minutes`, which bounds how long an exact retry
 of such an operation stays a no-op.
 
+A capacity pool retires at the first lifecycle settlement more than
+`outcome_retention_minutes` (7 days) after its window ended, before that
+boundary's operations, unless a kept booking still names it, such as one the
+leg under way consumed. A booking that holds a pool past the 7 days earns it
+no further wait: the pool goes at the next settlement after the booking
+closes, possibly at the same instant. Its counters and its
+`retired_consumption` leave with it, so `pools_per_runtime` (256) bounds the
+pools kept at once, not the pools a run offers over its life. To keep a pool,
+its custodian revises the window before the pool retires; to end one early,
+the custodian revises the window to an earlier end.
+
+A retired pool's identity is never used again. It stays in
+`MovementState::retired_pools`, which only grows, so take a new identity for
+each pool and offer no more of them than needed. An `OfferPool` that names a
+retired pool is a recorded `Conflict` rejection, whoever sends it. That covers
+a custodian extending a pool too late: after a lapse, a standing pool needs a
+new identity. An offer under an unused identity whose window ended more than 7
+days ago is applied and its pool then retires, which uses the identity up;
+moving a pool's window end that far back does the same.
+
+A `RequestBooking` or `RevokeBooking` that names a retired pool is a recorded
+`NotFound` rejection. A rejected request adds no booking, so the rejection
+does not stop its leg from departing without that capacity. A lost booking the
+request was meant to replace stays, and the leg then fails with
+`capacity_unavailable`.
+
 `MovementLimitsV1::CURRENT` bounds payload size, labels, planned times,
 subjects, observers, legs, revisions, handoffs, the bookings an execution keeps
 at once (64, however many it books over its life), reports per boundary, and
 the orders, pools, kept bookings (16,384), and operation outcomes one runtime
-holds, with per-owner order and per-holder outcome quotas and headroom
+holds at once, with per-owner order and per-holder outcome quotas and headroom
 reserved for incidents. A request past either booking bound is a recorded
 `LimitExceeded` rejection; a replacement takes its original's place. When the budget
 is spent, commands are refused at admission and an operation that still

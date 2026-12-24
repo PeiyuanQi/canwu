@@ -25,8 +25,8 @@ use crate::projection::committed_fiscal_catalog;
 use crate::records::{
     FiscalArchiveRecord, FiscalJurisdictionRecord, FiscalLedgerRecord, FiscalObserverRecord,
     FiscalOfficeRecord, FiscalRecordKind, FiscalReportQueueRecord, FiscalRootRecord,
-    FiscalSettledRecord, OBSERVER_HOLDER_ROLE, ROOT_CATALOG_ROLE, audit_fiscal_record_set,
-    fiscal_archive_reference,
+    FiscalSettledRecord, OBSERVER_HOLDER_ROLE, ROOT_CATALOG_ROLE, Watch,
+    audit_fiscal_record_set_watched, fiscal_archive_reference,
 };
 use crate::report::{fiscal_report_knowledge_schema, materialize_reports};
 use crate::settle::{
@@ -43,10 +43,11 @@ use canwu_api::{
     DomainReferenceSchema, DomainReferenceTargetKind, EntityRef, ErrorCode, IngressClass,
     IngressId, IngressPayload, IngressReceipt, Issuer, KnowledgeHolderRef, KnowledgeRetention,
     KnowledgeWriteGrant, PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD, PayloadSchema, PersonId,
-    PluginActionDescriptor, PluginArchiveObjectProvider, PluginArchiveRetention,
-    PluginIngressDescriptor, PluginIngressPermit, PluginIngressRequest, PluginRegistrar, SimTime,
-    SimulationPlugin, SimulationView, StateKey, StateVisibility, SystemCadence, SystemDirective,
-    canonical_hash, payload_required_evidence_continuation_property_v1,
+    PluginActionDescriptor, PluginActivationContext, PluginArchiveObjectProvider,
+    PluginArchiveRetention, PluginIngressDescriptor, PluginIngressPermit, PluginIngressRequest,
+    PluginRegistrar, SimTime, SimulationPlugin, SimulationView, StateKey, StateVisibility,
+    SystemCadence, SystemDirective, canonical_hash,
+    payload_required_evidence_continuation_property_v1,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -354,27 +355,13 @@ fn sorted(mut keys: Vec<StateKey>) -> Vec<StateKey> {
     keys
 }
 
-impl SimulationPlugin for FiscalPlugin {
-    fn name(&self) -> &'static str {
-        PLUGIN_NAME
-    }
-
-    fn version(&self) -> &'static str {
-        PLUGIN_VERSION
-    }
-
-    fn semantic_hash(&self) -> &'static str {
-        SEMANTIC_HASH
-    }
-
-    /// Checks the fiscal records a run is created or restored with: the
-    /// catalog validates, the records assemble to a state that validates,
-    /// every invariant across records holds, and the records are exactly
-    /// that state's partition ([`audit_fiscal_record_set`]); each ledger,
-    /// office, and jurisdiction fits its byte budget; and the kinds the state
-    /// approves as execution evidence and cites as authority bases are ones
-    /// the plugin was configured to read. It is `O(fiscal records)`.
-    fn validate_activation(&self, records: &[DomainRecord]) -> Result<(), CanwuError> {
+impl FiscalPlugin {
+    /// The checks of `validate_activation`.
+    fn check_activation_records(
+        &self,
+        records: &[DomainRecord],
+        watch: &mut Watch<'_>,
+    ) -> Result<(), CanwuError> {
         let fiscal: Vec<&DomainRecord> = records
             .iter()
             .filter(|record| is_fiscal_record_kind(&record.reference.kind))
@@ -392,7 +379,7 @@ impl SimulationPlugin for FiscalPlugin {
             }
             return Ok(());
         }
-        let state = audit_fiscal_record_set(fiscal.iter().copied())?;
+        let state = audit_fiscal_record_set_watched(fiscal.iter().copied(), watch)?;
         // Every record a settled run writes stays within its budget for
         // good: settlement holds a record's bytes, with an office's room for
         // archive commits, to its budget less the ring reserve, and what it
@@ -402,6 +389,7 @@ impl SimulationPlugin for FiscalPlugin {
         // record that could not keep that promise: one whose bytes besides
         // its ring, with half the reserve, pass its budget.
         for record in &fiscal {
+            watch.tick()?;
             let kind = &record.reference.kind;
             let (budget, room) = if kind.matches_type::<FiscalLedgerRecord>()
                 || kind.matches_type::<FiscalSettledRecord>()
@@ -464,6 +452,40 @@ impl SimulationPlugin for FiscalPlugin {
             ));
         }
         Ok(())
+    }
+}
+
+impl SimulationPlugin for FiscalPlugin {
+    fn name(&self) -> &'static str {
+        PLUGIN_NAME
+    }
+
+    fn version(&self) -> &'static str {
+        PLUGIN_VERSION
+    }
+
+    fn semantic_hash(&self) -> &'static str {
+        SEMANTIC_HASH
+    }
+
+    /// Checks the fiscal records a run is created or restored with: the
+    /// catalog validates, the records assemble to a state that validates,
+    /// every invariant across records holds, and the records are exactly
+    /// that state's partition ([`crate::audit_fiscal_record_set`]); each ledger,
+    /// office, and jurisdiction fits its byte budget; and the kinds the state
+    /// approves as execution evidence and cites as authority bases are ones
+    /// the plugin was configured to read. It is `O(fiscal records)`.
+    fn validate_activation(&self, records: &[DomainRecord]) -> Result<(), CanwuError> {
+        self.check_activation_records(records, &mut Watch::never())
+    }
+
+    /// [`Self::validate_activation`], which a cancelled restore ends early.
+    fn validate_activation_in(
+        &self,
+        records: &[DomainRecord],
+        context: &PluginActivationContext<'_>,
+    ) -> Result<(), CanwuError> {
+        self.check_activation_records(records, &mut Watch::activation(context))
     }
 
     fn register(&self, registrar: &mut PluginRegistrar<'_>) -> Result<(), CanwuError> {

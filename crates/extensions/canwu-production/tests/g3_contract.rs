@@ -12,24 +12,24 @@ use canwu_api::{
 };
 use canwu_production::*;
 use canwu_resource::{
-    AllocationLegStatus, CompletionCapacityGrantId, CompletionCapacityGrantV1,
-    CompletionCapacityPartitionV1, CompletionCapacityRecipeV1, CompletionGrantStateV1,
-    CompletionLeaseAcquisitionId, CompletionLockedTargetV1, CompletionPolicyClassV1,
-    ConsumeExternalCompletionParticipantGrantV1, ConsumptionStatus, EligibilityEnvelopeV1,
-    GrantCompletionCapacityV1, MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE, PrepareCompletionCapacityV1,
-    PrepareExternalCompletionParticipantGrantV1, RequestCompletionLeaseV1,
-    RequestExternalCompletionParticipantGrantV1, ResourceAccount, ResourceAccountId,
-    ResourceAllocationLeg, ResourceAllocationLegId, ResourceAllocationLegVersionV1,
-    ResourceArchiveRetentionHandleV1, ResourceArchiveRetentionPhaseV1, ResourceArchiveStore,
-    ResourceCompletionOperationV1, ResourceConsumption, ResourceConsumptionId,
-    ResourceConsumptionVersionV1, ResourceDefinitionId, ResourceDefinitionRevision,
-    ResourceDefinitionRevisionId, ResourceDemandId, ResourceIngressSkipReasonV1,
-    ResourceIngressSkipV1, ResourceLimitsV1, ResourceOperationKey, ResourceOperationKind,
-    ResourceOperationOutcome, ResourceOperationOutcomeId, ResourceOperationOutcomeVersionV1,
-    ResourceOperationRequestV1, ResourceOperationStatus, ResourcePlugin, ResourceQualityId,
-    ResourceReportGrantId, ResourceReportGrantV1, ResourceReservationId, ResourceRevision,
-    ResourceRuntimeRecord, ResourceScopeId, ResourceState, ResourceTieBreakKey,
-    ResourceUnitRevision, ResourceUnitRevisionId, RunBudgetRevisionV1,
+    AllocationLegStatus, CompleteExternalCompletionParticipantGrantV1, CompletionCapacityGrantId,
+    CompletionCapacityGrantV1, CompletionCapacityPartitionV1, CompletionCapacityRecipeV1,
+    CompletionGrantStateV1, CompletionLeaseAcquisitionId, CompletionLockedTargetV1,
+    CompletionPolicyClassV1, ConsumeExternalCompletionParticipantGrantV1, ConsumptionStatus,
+    EligibilityEnvelopeV1, GrantCompletionCapacityV1, MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
+    PrepareCompletionCapacityV1, PrepareExternalCompletionParticipantGrantV1,
+    RequestCompletionLeaseV1, RequestExternalCompletionParticipantGrantV1, ResourceAccount,
+    ResourceAccountId, ResourceAllocationLeg, ResourceAllocationLegId,
+    ResourceAllocationLegVersionV1, ResourceArchiveRetentionHandleV1,
+    ResourceArchiveRetentionPhaseV1, ResourceArchiveStore, ResourceCompletionOperationV1,
+    ResourceConsumption, ResourceConsumptionId, ResourceConsumptionVersionV1, ResourceDefinitionId,
+    ResourceDefinitionRevision, ResourceDefinitionRevisionId, ResourceDemandId,
+    ResourceIngressSkipReasonV1, ResourceIngressSkipV1, ResourceLimitsV1, ResourceOperationKey,
+    ResourceOperationKind, ResourceOperationOutcome, ResourceOperationOutcomeId,
+    ResourceOperationOutcomeVersionV1, ResourceOperationRequestV1, ResourceOperationStatus,
+    ResourcePlugin, ResourceQualityId, ResourceReportGrantId, ResourceReportGrantV1,
+    ResourceReservationId, ResourceRevision, ResourceRuntimeRecord, ResourceScopeId, ResourceState,
+    ResourceTieBreakKey, ResourceUnitRevision, ResourceUnitRevisionId, RunBudgetRevisionV1,
     enqueue_resource_completion_operation,
 };
 use std::{
@@ -7450,6 +7450,1136 @@ fn a_completion_whose_report_grant_has_no_head_archives_its_participant_and_stay
     );
 }
 
+/// Settles one boundary at the run's current time.
+fn settle_here(canwu: &mut Canwu, label: &str) {
+    let at = canwu.time();
+    canwu
+        .settle_boundary(BoundaryRequest::at(at))
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+}
+
+/// The whole resource root `canwu` holds.
+fn whole_resource_state(canwu: &Canwu) -> ResourceState {
+    canwu_resource::resource_state(canwu)
+        .expect("resource state query")
+        .expect("resource state")
+        .1
+}
+
+/// Restores `canwu` from its snapshot and replays its journal, each with
+/// every restore check, and compares both with the run.
+fn assert_exact_restore_and_replay(
+    canwu: &Canwu,
+    plugins: &[&dyn canwu_api::SimulationPlugin],
+    store: &TestProductionArchiveStore,
+    label: &str,
+) {
+    let snapshot = canwu.snapshot_json().expect("snapshot");
+    let restored = from_production_snapshot_json_with_archives(
+        &snapshot,
+        plugins,
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    )
+    .unwrap_or_else(|error| panic!("{label} restores: {error}"));
+    assert_eq!(
+        restored.snapshot_json().expect("restored snapshot"),
+        snapshot,
+        "{label}"
+    );
+    let replayed = replay_production_from_journal_with_archives(
+        plugins,
+        &canwu.replay_journal(),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    )
+    .unwrap_or_else(|error| panic!("{label} replays: {error}"));
+    assert_eq!(
+        replayed.snapshot_json().expect("replayed snapshot"),
+        snapshot,
+        "{label}"
+    );
+}
+
+/// Queues one batch command with each named operation under its operation ID.
+/// The batch names no expected revision, so each item is judged by the root
+/// as it stands when it settles, and a rejected item is recorded.
+fn enqueue_production_batch(
+    canwu: &mut Canwu,
+    holder: &KnowledgeHolderRef,
+    request_id: u64,
+    items: Vec<(&str, ProductionOperation)>,
+) {
+    let batch = ProductionBatchEnvelopeV1 {
+        holder: holder.clone(),
+        scope: None,
+        expected_runtime_revision: None,
+        items: items
+            .into_iter()
+            .map(|(operation_id, operation)| ProductionBatchItemV1 {
+                operation_id: ProductionOperationOutcomeId::new(operation_id)
+                    .expect("operation ID"),
+                operation,
+            })
+            .collect(),
+    };
+    // Each command already waiting for this boundary settles first and
+    // advances the revision by one.
+    let waiting = canwu
+        .pending_ingress()
+        .filter(|record| matches!(&record.payload, canwu_api::IngressPayload::Command { .. }))
+        .count();
+    let revision = canwu.revision() + u64::try_from(waiting).expect("waiting commands");
+    canwu
+        .enqueue_command(
+            canwu.time(),
+            0,
+            CommandRequest::new(
+                CommandRequestId::new(request_id),
+                revision,
+                CommandEnvelope::new(
+                    Issuer::Actor(PersonId::new(1)),
+                    Command::Plugin {
+                        plugin: canwu_production::PLUGIN_NAME.to_owned(),
+                        command: PRODUCTION_BATCH_COMMAND.to_owned(),
+                        payload: serde_json::to_value(batch).expect("batch payload"),
+                    },
+                )
+                .at_time(canwu.time()),
+            ),
+        )
+        .expect("tracked batch command");
+}
+
+/// The completion step the host application may send itself for `execution`.
+fn host_completion(execution: &ProductionExecution) -> ResourceCompletionOperationV1 {
+    ResourceCompletionOperationV1::CompleteExternalParticipant(
+        CompleteExternalCompletionParticipantGrantV1 {
+            acquisition: execution.completion_certificate.acquisition.clone(),
+            operation_key: execution.completion_certificate.operation_key.clone(),
+        },
+    )
+}
+
+/// Asserts that the completion lease of an ended `execution` closed on both
+/// sides and closed once: the lease is released and the execution is on the
+/// archive list, no unit, lock, open participant, or reserved report is
+/// left, and each participant recorded one completion.
+fn assert_lease_closed_once(canwu: &Canwu, execution: &ProductionExecutionId, label: &str) {
+    let production = production_state(canwu);
+    let ended = &production.executions[execution];
+    let acquisition = &ended.completion_certificate.acquisition;
+    assert_eq!(
+        production.completion_acquisitions[acquisition].state,
+        canwu_resource::CompletionLeaseAcquisitionStateV1::Released,
+        "{label}"
+    );
+    assert!(production.archive_due_index.contains(execution), "{label}");
+    assert_eq!(production.completion_reserved_units, 0, "{label}");
+    assert!(production.completion_target_locks.is_empty(), "{label}");
+    let completed = production
+        .completion_receipts
+        .values()
+        .filter(|receipt| {
+            receipt.acquisition == *acquisition
+                && receipt.action == canwu_resource::CompletionLeaseReceiptActionV1::Completed
+        })
+        .count();
+    assert_eq!(completed, 2, "{label}: one completion per participant");
+    let resources = whole_resource_state(canwu);
+    let participants = &resources.external_completion_participants;
+    assert_eq!(
+        participants
+            .participant(acquisition)
+            .map(|participant| participant.grant.state),
+        Some(CompletionGrantStateV1::Completed),
+        "{label}"
+    );
+    assert!(participants.grants.is_empty(), "{label}");
+    assert!(participants.target_locks.is_empty(), "{label}");
+    assert_eq!(participants.reserved_units, 0, "{label}");
+    assert!(
+        resources.completion_report_reservations.is_empty(),
+        "{label}"
+    );
+}
+
+/// Downstream gap G-164: cancelling a running execution completes its
+/// resource participant, which frees the holder's open lease, its units, its
+/// locks, and its reserved report. The lease then closes and the execution
+/// archives. No output is credited. Every boundary on the way restores and
+/// replays, and a run sealed after each of them stays the same run.
+#[test]
+fn a_cancelled_running_execution_closes_its_lease_and_archives() {
+    let RestorableCompletionFixture {
+        live:
+            LiveCompletionFixture {
+                production,
+                resource,
+                holder,
+                execution,
+                acquisition,
+                ..
+            },
+        store,
+        records,
+    } = restorable_live_completion_fixture();
+    let order = production.executions[&execution].work_order.clone();
+    let mut scenario = scenario_with_production(production);
+    scenario
+        .domain_records
+        .extend(resource.into_records().expect("resource output root"));
+    scenario.domain_records.extend(records);
+    let production_plugin = ProductionPlugin;
+    let resource_plugin = ResourcePlugin::default();
+    let technology_plugin = canwu_technology::TechnologyPlugin;
+    let plugins: [&dyn canwu_api::SimulationPlugin; 3] =
+        [&production_plugin, &resource_plugin, &technology_plugin];
+    let mut canwu = Canwu::new_with_plugins(264, scenario, &plugins).expect("running execution");
+    canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+    let running = whole_resource_state(&canwu);
+    assert!(
+        running
+            .external_completion_participants
+            .grants
+            .contains_key(&acquisition)
+            && running.external_completion_participants.reserved_units > 0
+            && !running
+                .external_completion_participants
+                .target_locks
+                .is_empty()
+            && running
+                .completion_report_reservations
+                .contains_key(&acquisition),
+        "the running execution holds a lease, units, locks, and a report"
+    );
+
+    let at = SimTime::from_minutes(30);
+    canwu
+        .settle_boundary(BoundaryRequest::at(at))
+        .expect("advance to the cancel");
+    enqueue_tracked_production_operation(
+        &mut canwu,
+        &holder,
+        1,
+        "production:live-completion:cancel",
+        ProductionOperation::CancelWorkOrder { work_order: order },
+    );
+    let mut sealed = canwu.fork().into_compacted().expect("compact run");
+    let mut waited_for_the_resource_participant = false;
+    // The command, the cancel, the participant's completion, and its
+    // acknowledgement each settle in their own boundary.
+    for boundary in 0..4 {
+        settle_here(&mut canwu, "cancel boundary");
+        sealed
+            .settle_boundary(BoundaryRequest::at(at))
+            .unwrap_or_else(|error| panic!("sealed cancel boundary {boundary}: {error}"));
+        assert_eq!(
+            sealed.checkpoint_hash(),
+            canwu.checkpoint_hash(),
+            "boundary {boundary}"
+        );
+        sealed.seal_evidence().expect("the settled history seals");
+        assert_exact_restore_and_replay(
+            &canwu,
+            &plugins,
+            &store,
+            &format!("cancel boundary {boundary}"),
+        );
+        let state = production_state(&canwu);
+        if state.executions[&execution].lifecycle == WorkOrderLifecycle::Cancelled
+            && state.completion_acquisitions[&acquisition].state
+                == canwu_resource::CompletionLeaseAcquisitionStateV1::Activated
+        {
+            waited_for_the_resource_participant = true;
+            assert!(
+                state.archive_due_index.is_empty(),
+                "a cancelled execution with an open lease cannot archive yet"
+            );
+        }
+    }
+    assert!(waited_for_the_resource_participant);
+    assert_lease_closed_once(&canwu, &execution, "cancelled execution");
+    let resources = whole_resource_state(&canwu);
+    assert!(
+        production_state(&canwu).executions[&execution]
+            .output_requests
+            .iter()
+            .all(|output| resources.accounts[&output.account].balance == 0)
+            && resources.conservation.admitted_production == 0,
+        "a cancelled execution credits nothing"
+    );
+
+    let prepared = production_state(&canwu)
+        .prepare_production_archive(1, &store)
+        .expect("the cancelled execution prepares for the archive");
+    enqueue_production_archive(&mut canwu, &prepared, &store)
+        .expect("enqueue the production archive");
+    settle_here(&mut canwu, "production archive boundary");
+    let archived = production_state(&canwu);
+    assert!(archived.executions.is_empty());
+    assert_eq!(archived.archive.archived_execution_count, 1);
+    validate_production_archive(&store, &archived).expect("archive head validates");
+    assert_exact_restore_and_replay(&canwu, &plugins, &store, "archived cancel");
+}
+
+/// Downstream gap G-164: a host application on 0.33.0 completes the resource
+/// participant of a cancelled execution itself. Whether that completion
+/// settles before the cancel, in the boundary after it with production's
+/// own, or later, the lease closes once and the execution archives.
+#[test]
+fn a_host_completion_around_a_cancel_closes_the_lease_once() {
+    // The number of boundaries the cancel settles before the host sends its
+    // completion; `None` sends it, and settles it, before the cancel.
+    for sent_after in [None, Some(1), Some(2), Some(3), Some(4)] {
+        let label = format!("host completion sent after {sent_after:?}");
+        let LiveCompletionFixture {
+            production,
+            resource,
+            holder,
+            execution,
+            ..
+        } = live_completion_fixture();
+        let running = production.executions[&execution].clone();
+        let mut scenario = scenario_with_production(production);
+        scenario
+            .domain_records
+            .extend(resource.into_records().expect("resource output root"));
+        let production_plugin = ProductionPlugin;
+        let resource_plugin = ResourcePlugin::default();
+        let store = TestProductionArchiveStore::default();
+        let mut canwu =
+            Canwu::new_with_plugins(265, scenario, &[&production_plugin, &resource_plugin])
+                .expect("running execution");
+        canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+        let at = SimTime::from_minutes(30);
+        canwu
+            .settle_boundary(BoundaryRequest::at(at))
+            .expect("advance to the cancel");
+        if sent_after.is_none() {
+            enqueue_resource_completion_operation(&mut canwu, at, &host_completion(&running))
+                .expect("host completion before the cancel");
+            // The completion settles, and production refuses its
+            // acknowledgement: the execution still runs.
+            for _ in 0..3 {
+                settle_here(&mut canwu, &label);
+            }
+            let state = production_state(&canwu);
+            assert_eq!(
+                state.executions[&execution].lifecycle,
+                WorkOrderLifecycle::Running
+            );
+            assert!(
+                whole_resource_state(&canwu)
+                    .external_completion_participants
+                    .grants
+                    .is_empty()
+            );
+        }
+        enqueue_production_batch(
+            &mut canwu,
+            &holder,
+            1,
+            vec![(
+                "production:live-completion:cancel",
+                ProductionOperation::CancelWorkOrder {
+                    work_order: running.work_order.clone(),
+                },
+            )],
+        );
+        for boundary in 1..=8 {
+            settle_here(&mut canwu, &label);
+            if sent_after == Some(boundary) {
+                enqueue_resource_completion_operation(&mut canwu, at, &host_completion(&running))
+                    .expect("host completion after the cancel");
+            }
+        }
+        assert_eq!(
+            production_state(&canwu).executions[&execution].lifecycle,
+            WorkOrderLifecycle::Cancelled,
+            "{label}"
+        );
+        assert_lease_closed_once(&canwu, &execution, &label);
+        let prepared = production_state(&canwu)
+            .prepare_production_archive(1, &store)
+            .unwrap_or_else(|error| panic!("{label} prepares for the archive: {error}"));
+        enqueue_production_archive(&mut canwu, &prepared, &store).expect("enqueue the archive");
+        settle_here(&mut canwu, &label);
+        assert_eq!(
+            production_state(&canwu).archive.archived_execution_count,
+            1,
+            "{label}"
+        );
+    }
+}
+
+/// Downstream gap G-164: a cancel that settles in any boundary of a
+/// completion, that of the completion, the output credit, its
+/// acknowledgement, or a later one, is a recorded rejection. The output is
+/// credited once and the lease closes once.
+#[test]
+fn a_cancel_in_any_boundary_of_a_completion_is_rejected() {
+    for sent_after in 0..=7 {
+        let label = format!("cancel sent {sent_after} boundaries after the completion");
+        let LiveCompletionFixture {
+            production,
+            resource,
+            holder,
+            execution,
+            ..
+        } = live_completion_fixture();
+        let order = production.executions[&execution].work_order.clone();
+        let mut scenario = scenario_with_production(production);
+        scenario
+            .domain_records
+            .extend(resource.into_records().expect("resource output root"));
+        let production_plugin = ProductionPlugin;
+        let resource_plugin = ResourcePlugin::default();
+        let store = TestProductionArchiveStore::default();
+        let mut canwu =
+            Canwu::new_with_plugins(266, scenario, &[&production_plugin, &resource_plugin])
+                .expect("running execution");
+        canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+        complete_live_execution(&mut canwu, &holder, &execution, SimTime::from_minutes(30));
+        for boundary in 0..12 {
+            if boundary == sent_after {
+                enqueue_production_batch(
+                    &mut canwu,
+                    &holder,
+                    3,
+                    vec![(
+                        "production:live-completion:cancel",
+                        ProductionOperation::CancelWorkOrder {
+                            work_order: order.clone(),
+                        },
+                    )],
+                );
+            }
+            settle_here(&mut canwu, &label);
+        }
+        let state = production_state(&canwu);
+        let settled = &state.executions[&execution];
+        assert_eq!(settled.lifecycle, WorkOrderLifecycle::Settled, "{label}");
+        let cancel = &state.operation_outcomes[&ProductionOperationOutcomeId::new(
+            "production:live-completion:cancel",
+        )
+        .expect("operation ID")];
+        assert_eq!(
+            cancel.disposition,
+            ProductionOperationDisposition::Rejected,
+            "{label}"
+        );
+        let resources = whole_resource_state(&canwu);
+        for output in &settled.output_requests {
+            assert_eq!(
+                resources.accounts[&output.account].balance, output.quantity,
+                "{label}"
+            );
+        }
+        assert_lease_closed_once(&canwu, &execution, &label);
+        state
+            .prepare_production_archive(1, &store)
+            .unwrap_or_else(|error| panic!("{label} prepares for the archive: {error}"));
+    }
+}
+
+/// Downstream gap G-164: a root carried into a new run lists for the archive
+/// only ended executions whose lease is released. The host finishes any
+/// other: with one `CompleteExternalParticipant` while the resource
+/// participant is consumed, or, when it completed before the root was
+/// carried, with one `AcknowledgeParticipantCompleted`, because the same
+/// completion sent again brings no acknowledgement.
+#[test]
+fn a_carried_cancelled_execution_archives_once_its_lease_closes() {
+    for completed_before in [false, true] {
+        let label = format!("participant completed before the carry: {completed_before}");
+        let LiveCompletionFixture {
+            mut production,
+            mut resource,
+            holder,
+            execution,
+            acquisition,
+            ..
+        } = live_completion_fixture();
+        let running = production.executions[&execution].clone();
+        production
+            .apply_operation(
+                &command(
+                    &production,
+                    &holder,
+                    "production:live-completion:cancel",
+                    ProductionOperation::CancelWorkOrder {
+                        work_order: running.work_order.clone(),
+                    },
+                ),
+                SimTime::EPOCH,
+            )
+            .expect("cancel the running execution");
+        if completed_before {
+            let completed = resource
+                .apply_operation(&ResourceOperationRequestV1::Completion(host_completion(
+                    &running,
+                )))
+                .expect("complete the participant");
+            assert_eq!(completed.status, ResourceOperationStatus::Applied);
+        }
+        let mut scenario = scenario_with_production(production);
+        scenario
+            .domain_records
+            .extend(resource.into_records().expect("resource output root"));
+        let production_plugin = ProductionPlugin;
+        let resource_plugin = ResourcePlugin::default();
+        let store = TestProductionArchiveStore::default();
+        let mut canwu =
+            Canwu::new_with_plugins(267, scenario, &[&production_plugin, &resource_plugin])
+                .expect("carried run");
+        canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+        assert!(
+            production_state(&canwu).archive_due_index.is_empty(),
+            "{label}: the open lease keeps the execution off the archive list"
+        );
+        if completed_before {
+            enqueue_production_completion_operation(
+                &mut canwu,
+                SimTime::EPOCH,
+                &ProductionCompletionIngressV1::AcknowledgeParticipantCompleted {
+                    acquisition,
+                    participant: canwu_resource::PLUGIN_NAME.to_owned(),
+                },
+            )
+            .expect("host acknowledgement");
+        } else {
+            enqueue_resource_completion_operation(
+                &mut canwu,
+                SimTime::EPOCH,
+                &host_completion(&running),
+            )
+            .expect("host completion");
+        }
+        for _ in 0..3 {
+            settle_here(&mut canwu, &label);
+        }
+        assert_lease_closed_once(&canwu, &execution, &label);
+        production_state(&canwu)
+            .prepare_production_archive(1, &store)
+            .unwrap_or_else(|error| panic!("{label} prepares for the archive: {error}"));
+    }
+}
+
+/// A live run in which one holder starts and cancels numbered jobs: an
+/// input-free process, one authorized work order and one output account per
+/// job, and a run budget that holds every job's completion units at once, so
+/// that only the bound on a holder's open leases limits it.
+struct NumberedJobs {
+    canwu: Canwu,
+    store: TestProductionArchiveStore,
+    holder: KnowledgeHolderRef,
+    facility: FacilityAssetId,
+    process: ProcessRevision,
+    technology: TechnologyEvidenceBinding,
+    recipe: CompletionCapacityRecipeV1,
+    /// The last command request ID used.
+    request_id: u64,
+}
+
+impl NumberedJobs {
+    fn new(seed: u64, count: usize) -> Self {
+        let (mut production, holder, _, facility) = base_state();
+        let process_id =
+            ProcessRevisionId::new("production:household-process:v1").expect("process ID");
+        {
+            let process = production.processes.get_mut(&process_id).expect("process");
+            process.requirements.clear();
+            process.inputs.clear();
+        }
+        let process = production.processes[&process_id].clone();
+        production.observer_grants.clear();
+        let asset = production.facilities.get_mut(&facility).expect("facility");
+        asset.capacity.insert("bench".to_owned(), 2);
+        let site = asset.site.clone();
+        for job in 0..count {
+            let order = Self::order(job);
+            for (id, operation) in [
+                (
+                    format!("production:numbered:create-{job:02}"),
+                    ProductionOperation::CreateWorkOrder {
+                        work_order: work_order(order.as_str(), &holder, &process_id, &site),
+                    },
+                ),
+                (
+                    format!("production:numbered:authorize-{job:02}"),
+                    ProductionOperation::AuthorizeWorkOrder { work_order: order },
+                ),
+            ] {
+                production
+                    .apply_operation(
+                        &command(&production, &holder, &id, operation),
+                        SimTime::EPOCH,
+                    )
+                    .expect("prepare a numbered work order");
+            }
+        }
+        let recipe = CompletionCapacityRecipeV1 {
+            receipts: MAX_COMPLETION_RECEIPTS_PER_LIFECYCLE,
+            mutations: 4,
+            reports_per_holder: 1,
+            holders: 1,
+            bytes: 4_096,
+        };
+        let units = recipe.canonical_units().expect("recipe units");
+        let budget = RunBudgetRevisionV1 {
+            revision: ResourceRevision::INITIAL,
+            total_completion_units: units
+                .saturating_mul(u64::try_from(count).expect("job count") + 1),
+            shared_pending_slots: 0,
+            partitions: vec![CompletionCapacityPartitionV1 {
+                authority: holder.clone(),
+                operation_namespace: PRODUCTION_COMPLETION_OPERATION_NAMESPACE.to_owned(),
+                guaranteed_units: units,
+                reserved_pending_slots: 2,
+                maximum_burst_units: units,
+                request_token_capacity: 2,
+                request_token_refill_minutes: 1,
+                reacquire_cooldown_minutes: 1,
+                root_acquisition_cap_per_sim_time: 2,
+                guaranteed_max_wait_boundaries: 4,
+            }],
+            semantic_digest: String::new(),
+        }
+        .seal()
+        .expect("run budget");
+        production.production_run_budget = Some(budget.clone());
+        let mut resource = ResourceState::empty(ResourceLimitsV1::canonical()).expect("resource");
+        resource
+            .install_run_budget(budget)
+            .expect("resource run budget");
+        resource
+            .install_report_grant(ResourceReportGrantV1 {
+                id: ResourceReportGrantId::new("resource:numbered-report")
+                    .expect("report grant ID"),
+                holder: holder.clone(),
+                scope: ResourceScopeId::new("resource:numbered-report-scope")
+                    .expect("report scope ID"),
+                accounts: BTreeSet::new(),
+                demands: BTreeSet::new(),
+                include_transfer_details: false,
+                confidence_per_mille: 1_000,
+                cadence_minutes: 60,
+                delay_minutes: 0,
+            })
+            .expect("completion report grant");
+        resource.report_dirty_grants.clear();
+        let output = &process.outputs[0];
+        resource
+            .install_unit(ResourceUnitRevision {
+                id: output.unit.clone(),
+                revision: ResourceRevision::INITIAL,
+                symbol: "u".to_owned(),
+                scale_numerator: 1,
+                scale_denominator: 1,
+                semantic_digest: format!("{:064x}", 1),
+            })
+            .expect("output unit");
+        resource
+            .install_definition(ResourceDefinitionRevision {
+                id: output.resource.clone(),
+                resource: ResourceDefinitionId::new("resource:numbered-definition")
+                    .expect("definition ID"),
+                revision: ResourceRevision::INITIAL,
+                canonical_unit: output.unit.clone(),
+                quality: ResourceQualityId::new("resource:numbered-quality").expect("quality"),
+                scope: ResourceScopeId::new("resource:numbered-scope").expect("scope"),
+                effective_from: SimTime::EPOCH,
+                effective_until: None,
+                process_suitability: BTreeSet::new(),
+                semantic_digest: format!("{:064x}", 100),
+            })
+            .expect("output definition");
+        for job in 0..count {
+            let id = Self::account(job);
+            resource.accounts.insert(
+                id.clone(),
+                ResourceAccount {
+                    id,
+                    revision: resource_revision(),
+                    custodian: holder.clone(),
+                    resource_revision: output.resource.clone(),
+                    unit_revision: output.unit.clone(),
+                    balance: 0,
+                    capacity: None,
+                    protected_floor_policy: None,
+                    closed: false,
+                    place_scope: None,
+                },
+            );
+        }
+        resource.refresh_custodian_index();
+        let (technology, records) = restorable_project_technology(&holder);
+        let mut scenario = scenario_with_production(production);
+        scenario
+            .domain_records
+            .extend(resource.into_records().expect("resource root"));
+        scenario.domain_records.extend(records);
+        let store = TestProductionArchiveStore::default();
+        let mut canwu = Canwu::new_with_plugins(
+            seed,
+            scenario,
+            &[
+                &ProductionPlugin,
+                &ResourcePlugin::default(),
+                &canwu_technology::TechnologyPlugin,
+            ],
+        )
+        .expect("numbered-job run");
+        canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+        Self {
+            canwu,
+            store,
+            holder,
+            facility,
+            process,
+            technology,
+            recipe,
+            request_id: 0,
+        }
+    }
+
+    fn order(job: usize) -> WorkOrderId {
+        WorkOrderId::new(format!("production:order:numbered-{job:02}")).expect("work order ID")
+    }
+
+    fn execution(job: usize) -> ProductionExecutionId {
+        ProductionExecutionId::new(format!("production:execution:numbered-{job:02}"))
+            .expect("execution ID")
+    }
+
+    fn account(job: usize) -> ResourceAccountId {
+        ResourceAccountId::new(format!("resource:numbered-account:{job:02}")).expect("account ID")
+    }
+
+    /// Settles one boundary `minutes` after the epoch.
+    fn advance_to(&mut self, minutes: usize) {
+        let at = SimTime::from_minutes(i64::try_from(minutes).expect("minutes"));
+        self.canwu
+            .settle_boundary(BoundaryRequest::at(at))
+            .expect("advance the numbered-job run");
+    }
+
+    /// Applies one tracked production command.
+    fn apply(&mut self, operation_id: &str, operation: ProductionOperation) {
+        self.request_id += 1;
+        enqueue_tracked_production_operation(
+            &mut self.canwu,
+            &self.holder,
+            self.request_id,
+            operation_id,
+            operation,
+        );
+        settle_here(&mut self.canwu, operation_id);
+        settle_here(&mut self.canwu, operation_id);
+        let state = production_state(&self.canwu);
+        let outcome = &state.operation_outcomes
+            [&ProductionOperationOutcomeId::new(operation_id).expect("operation ID")];
+        assert_eq!(
+            outcome.disposition,
+            ProductionOperationDisposition::Applied,
+            "{operation_id}: {:?}",
+            outcome.rejection_message
+        );
+    }
+
+    /// Takes a completion lease for `job` and starts it, at the run's
+    /// current time.
+    fn start(&mut self, job: usize) {
+        let suffix = format!("numbered-{job:02}");
+        let at = self.canwu.time();
+        let operation_key =
+            ResourceOperationKey::new(format!("resource:production-output:{suffix}"))
+                .expect("output operation key");
+        self.request_id += 1;
+        let (certificate, production_grant, resource_grant) = coordinate_completion(
+            &mut self.canwu,
+            &self.holder,
+            &Self::account(job),
+            &operation_key,
+            &self.recipe,
+            &suffix,
+            self.request_id,
+        );
+        let output = self.process.outputs[0].clone();
+        let site = production_state(&self.canwu).facilities[&self.facility]
+            .site
+            .clone();
+        let allocation =
+            ProductionCapacityAllocationId::new(format!("production:allocation:{suffix}"))
+                .expect("allocation ID");
+        let start = ProductionOperation::StartExecution {
+            execution: ProductionExecution {
+                id: Self::execution(job),
+                work_order: Self::order(job),
+                process: self.process.id.clone(),
+                site,
+                facility: self.facility.clone(),
+                allocations: vec![allocation.clone()],
+                lifecycle: WorkOrderLifecycle::Running,
+                started_at: at,
+                completed_at: None,
+                evidence: Vec::new(),
+                technology: self.technology.clone(),
+                inputs: Vec::new(),
+                output_requests: vec![ProductionOutputSettlementRequest {
+                    operation_key,
+                    account: Self::account(job),
+                    expected_account_revision: resource_revision(),
+                    resource: output.resource,
+                    unit: output.unit,
+                    quantity: output.quantity,
+                }],
+                output_outcomes: Vec::new(),
+                output_source: None,
+                output_ack_digest: None,
+                completion_certificate: certificate,
+                production_completion_grant: production_grant,
+                resource_completion_grant: resource_grant,
+                realized_output_per_mille: None,
+                realization_evidence: None,
+                output_settled_at: None,
+            },
+            allocations: vec![ProductionCapacityAllocation {
+                id: allocation,
+                facility: self.facility.clone(),
+                facility_generation: 1,
+                capability: "bench".to_owned(),
+                start: at,
+                end: at
+                    .checked_add(canwu_api::SimDuration::minutes(60))
+                    .expect("allocation end"),
+                quantity: 1,
+                work_order: Self::order(job),
+                execution: Self::execution(job),
+                operation_key: format!("production:capacity:{suffix}"),
+                state: CapacityAllocationState::Reserved,
+            }],
+        };
+        self.apply(&format!("production:numbered:start-{job:02}"), start);
+    }
+
+    /// Archives every ended job, checks that `running` is the only one left,
+    /// and that the run restores and replays.
+    fn archive_ended(&mut self, ended: usize, running: &[ProductionExecutionId]) {
+        let prepared = production_state(&self.canwu)
+            .prepare_production_archive(ended, &self.store)
+            .expect("the cancelled jobs prepare for the archive");
+        enqueue_production_archive(&mut self.canwu, &prepared, &self.store)
+            .expect("enqueue the production archive");
+        settle_here(&mut self.canwu, "production archive boundary");
+        let archived = production_state(&self.canwu);
+        assert!(archived.executions.keys().eq(running));
+        assert_eq!(
+            archived.archive.archived_execution_count,
+            u64::try_from(ended).expect("ended jobs")
+        );
+        assert_exact_restore_and_replay(
+            &self.canwu,
+            &[
+                &ProductionPlugin,
+                &ResourcePlugin::default(),
+                &canwu_technology::TechnologyPlugin,
+            ],
+            &self.store,
+            "archived cancels",
+        );
+    }
+}
+
+/// Downstream gap G-164: a holder may have
+/// [`canwu_resource::MAX_PENDING_LEASE_ACQUISITIONS_PER_AUTHORITY`] open
+/// resource participants. A holder that starts and cancels one job after
+/// another, one more than that, holds none of their leases and starts the
+/// next. Before, each cancel kept its lease and the seventeenth job got
+/// none.
+#[test]
+fn a_holder_that_cancels_seventeen_running_jobs_starts_an_eighteenth() {
+    let cancelled = canwu_resource::MAX_PENDING_LEASE_ACQUISITIONS_PER_AUTHORITY + 1;
+    let mut jobs = NumberedJobs::new(268, cancelled + 1);
+    for job in 0..cancelled {
+        jobs.advance_to(job);
+        jobs.start(job);
+        jobs.apply(
+            &format!("production:numbered:cancel-{job:02}"),
+            ProductionOperation::CancelWorkOrder {
+                work_order: NumberedJobs::order(job),
+            },
+        );
+        for _ in 0..2 {
+            settle_here(&mut jobs.canwu, "participant completion");
+        }
+        assert_lease_closed_once(
+            &jobs.canwu,
+            &NumberedJobs::execution(job),
+            &format!("cancelled job {job}"),
+        );
+    }
+    jobs.advance_to(cancelled);
+    jobs.start(cancelled);
+    let last = NumberedJobs::execution(cancelled);
+    assert_eq!(
+        production_state(&jobs.canwu).executions[&last].lifecycle,
+        WorkOrderLifecycle::Running
+    );
+    assert_eq!(
+        whole_resource_state(&jobs.canwu)
+            .external_completion_participants
+            .grants
+            .len(),
+        1,
+        "only the running job holds a lease"
+    );
+    jobs.archive_ended(cancelled, &[last]);
+}
+
+/// Downstream gap G-164: a batch that cancels two running jobs completes
+/// both resource participants, and both leases close.
+#[test]
+fn one_batch_cancels_two_running_jobs_and_closes_both_leases() {
+    let mut jobs = NumberedJobs::new(269, 2);
+    for job in 0..2 {
+        jobs.advance_to(job);
+        jobs.start(job);
+    }
+    assert_eq!(
+        whole_resource_state(&jobs.canwu)
+            .external_completion_participants
+            .grants
+            .len(),
+        2
+    );
+    jobs.request_id += 1;
+    enqueue_production_batch(
+        &mut jobs.canwu,
+        &jobs.holder,
+        jobs.request_id,
+        vec![
+            (
+                "production:numbered:cancel-00",
+                ProductionOperation::CancelWorkOrder {
+                    work_order: NumberedJobs::order(0),
+                },
+            ),
+            (
+                "production:numbered:cancel-01",
+                ProductionOperation::CancelWorkOrder {
+                    work_order: NumberedJobs::order(1),
+                },
+            ),
+        ],
+    );
+    for _ in 0..4 {
+        settle_here(&mut jobs.canwu, "batch cancel");
+    }
+    for job in 0..2 {
+        assert_lease_closed_once(
+            &jobs.canwu,
+            &NumberedJobs::execution(job),
+            &format!("batch-cancelled job {job}"),
+        );
+    }
+    jobs.archive_ended(2, &[]);
+}
+
+/// Records two operations that name work after it ended: one minute later
+/// `late`, which the root rejects, and a minute after that an abort of the
+/// work's released lease `acquisition`, which applies and changes nothing.
+/// Then archives the work with both outcomes.
+fn archive_with_late_operations(
+    canwu: &mut Canwu,
+    store: &TestProductionArchiveStore,
+    holder: &KnowledgeHolderRef,
+    acquisition: &CompletionLeaseAcquisitionId,
+    late: ProductionOperation,
+) -> ProductionArchiveBlobV1 {
+    let ended_at = canwu.time();
+    let abort = ProductionOperation::AbortCompletionLease {
+        request: canwu_resource::AbortCompletionLeaseV1 {
+            acquisition: acquisition.clone(),
+            expected_revision: production_state(canwu).completion_acquisitions[acquisition]
+                .revision,
+            holder: holder.clone(),
+        },
+    };
+    for (minutes, request_id, operation_id, operation, disposition) in [
+        (
+            1,
+            11,
+            "production:late:rejected",
+            late,
+            ProductionOperationDisposition::Rejected,
+        ),
+        (
+            2,
+            12,
+            "production:late:abort",
+            abort,
+            ProductionOperationDisposition::Applied,
+        ),
+    ] {
+        let at = ended_at
+            .checked_add(canwu_api::SimDuration::minutes(minutes))
+            .expect("a later minute");
+        canwu
+            .settle_boundary(BoundaryRequest::at(at))
+            .expect("advance past the end");
+        enqueue_production_batch(canwu, holder, request_id, vec![(operation_id, operation)]);
+        settle_here(canwu, operation_id);
+        settle_here(canwu, operation_id);
+        let state = production_state(canwu);
+        let outcome = &state.operation_outcomes
+            [&ProductionOperationOutcomeId::new(operation_id).expect("operation ID")];
+        assert_eq!(outcome.disposition, disposition, "{operation_id}");
+        assert_eq!(outcome.settled_at, at, "{operation_id}");
+    }
+    let prepared = production_state(canwu)
+        .prepare_production_archive(1, store)
+        .expect("the ended work prepares for the archive");
+    enqueue_production_archive(canwu, &prepared, store).expect("enqueue the production archive");
+    settle_here(canwu, "production archive boundary");
+    let archived = production_state(canwu);
+    assert!(
+        !archived
+            .operation_outcomes
+            .keys()
+            .any(|id| id.as_str().starts_with("production:late:")),
+        "the late outcomes leave the root with the work they name"
+    );
+    validate_production_archive(store, &archived).expect("archive head validates");
+    prepared.blob
+}
+
+/// Whether `outcomes` hold both operations of
+/// [`archive_with_late_operations`], each settled after `ended_at`.
+fn holds_late_operations(outcomes: &[ProductionOperationOutcome], ended_at: SimTime) -> bool {
+    ["production:late:rejected", "production:late:abort"]
+        .iter()
+        .all(|id| {
+            outcomes
+                .iter()
+                .any(|outcome| outcome.id.as_str() == *id && outcome.settled_at > ended_at)
+        })
+}
+
+/// Downstream gap G-164: an execution archives although operations that name
+/// it, a rejected cancel and an abort of its lease, settled after it ended.
+/// Before, one such outcome kept the execution, and every commit that
+/// selected it, from the archive.
+#[test]
+fn an_execution_archives_with_operations_settled_after_its_end() {
+    let LiveCompletionFixture {
+        production,
+        resource,
+        holder,
+        execution,
+        acquisition,
+        ..
+    } = live_completion_fixture();
+    let order = production.executions[&execution].work_order.clone();
+    let mut scenario = scenario_with_production(production);
+    scenario
+        .domain_records
+        .extend(resource.into_records().expect("resource output root"));
+    let production_plugin = ProductionPlugin;
+    let resource_plugin = ResourcePlugin::default();
+    let plugins: [&dyn canwu_api::SimulationPlugin; 2] = [&production_plugin, &resource_plugin];
+    let store = TestProductionArchiveStore::default();
+    let mut canwu = Canwu::new_with_plugins(270, scenario, &plugins).expect("running execution");
+    canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+    complete_live_execution(&mut canwu, &holder, &execution, SimTime::from_minutes(30));
+    for _ in 0..12 {
+        settle_here(&mut canwu, "live completion boundary");
+    }
+    assert_lease_closed_once(&canwu, &execution, "settled execution");
+
+    let blob = archive_with_late_operations(
+        &mut canwu,
+        &store,
+        &holder,
+        &acquisition,
+        ProductionOperation::CancelWorkOrder { work_order: order },
+    );
+    let record = &blob.records[0];
+    assert_eq!(record.execution_record.id, execution);
+    assert!(holds_late_operations(
+        &record.operation_outcomes,
+        record.terminal_at
+    ));
+    assert!(production_state(&canwu).executions.is_empty());
+    assert_exact_restore_and_replay(&canwu, &plugins, &store, "archived late operations");
+}
+
+/// Downstream gap G-164: as
+/// [`an_execution_archives_with_operations_settled_after_its_end`], for a
+/// completed facility project whose commissioning is accepted twice.
+#[test]
+fn a_facility_project_archives_with_operations_settled_after_its_end() {
+    let (mut state, holder, site_id, facility_id) = base_state();
+    state
+        .facilities
+        .get_mut(&facility_id)
+        .expect("facility")
+        .lifecycle = FacilityLifecycle::Planned;
+    let process_id = ProcessRevisionId::new("production:household-process:v1").expect("process");
+    let project = facility_project(
+        &mut state,
+        &holder,
+        &site_id,
+        &facility_id,
+        &process_id,
+        "late-operations",
+        FacilityProjectKind::Construction,
+        SimTime::EPOCH,
+    );
+    let project_id = project.id.clone();
+    let acquisition = project.completion_certificate.acquisition.clone();
+    advance_project_to_commissioning(&mut state, &holder, project);
+    let resource = resource_state_for_project(&state, &state.facility_projects[&project_id]);
+    let mut scenario = scenario_with_production(state);
+    scenario
+        .domain_records
+        .extend(resource.into_records().expect("resource project root"));
+    let production_plugin = ProductionPlugin;
+    let resource_plugin = ResourcePlugin::default();
+    let store = TestProductionArchiveStore::default();
+    let mut canwu = Canwu::new_with_plugins(271, scenario, &[&production_plugin, &resource_plugin])
+        .expect("commissioning project");
+    canwu.set_plugin_archive_object_provider(Arc::new(store.clone()));
+    let accept = ProductionOperation::AcceptFacilityCommissioning {
+        project: project_id.clone(),
+    };
+    enqueue_tracked_production_operation(
+        &mut canwu,
+        &holder,
+        1,
+        "production:late-operations:commission",
+        accept.clone(),
+    );
+    for _ in 0..8 {
+        settle_here(&mut canwu, "project completion boundary");
+    }
+    assert!(
+        production_state(&canwu)
+            .project_archive_due_index
+            .contains(&project_id)
+    );
+
+    let blob = archive_with_late_operations(&mut canwu, &store, &holder, &acquisition, accept);
+    let record = &blob.project_records[0];
+    assert_eq!(record.project.id, project_id);
+    assert!(holds_late_operations(
+        &record.operation_outcomes,
+        record.terminal_at
+    ));
+    assert!(production_state(&canwu).facility_projects.is_empty());
+}
+
 /// The canonical cross-plugin completion coordinator, driven one step per
 /// boundary by live ingress on a compact run, with a provider-recorded
 /// observation head among the steps (downstream gap G-77).
@@ -8590,21 +9720,25 @@ fn apply_compact_operation(
 }
 
 /// Drives the canonical completion coordinator, as in the real-ingress
-/// contract, until the resource participant is consumed and acknowledged.
-/// Returns the activation certificate and the two grant IDs.
-fn coordinate_sealed_evidence_completion(
+/// contract, until the resource participant is consumed and acknowledged, at
+/// the run's current time. `suffix` names the acquisition, its grants and its
+/// request. Returns the activation certificate and the two grant IDs.
+fn coordinate_completion(
     canwu: &mut Canwu,
     holder: &KnowledgeHolderRef,
     account: &ResourceAccountId,
     operation_key: &ResourceOperationKey,
     recipe: &CompletionCapacityRecipeV1,
+    suffix: &str,
+    request_id: u64,
 ) -> (
     canwu_resource::CompletionLeaseActivationCertificateV1,
     CompletionCapacityGrantId,
     CompletionCapacityGrantId,
 ) {
+    let at = canwu.time();
     let acquisition =
-        CompletionLeaseAcquisitionId::new("production:completion-acquisition:sealed-evidence")
+        CompletionLeaseAcquisitionId::new(format!("production:completion-acquisition:{suffix}"))
             .expect("acquisition");
     let eligibility = EligibilityEnvelopeV1::new(
         Vec::new(),
@@ -8617,15 +9751,15 @@ fn coordinate_sealed_evidence_completion(
     enqueue_tracked_production_operation(
         canwu,
         holder,
-        1,
-        "production:sealed-evidence:request-completion",
+        request_id,
+        &format!("production:{suffix}:request-completion"),
         ProductionOperation::RequestCompletionLease {
             request: RequestCompletionLeaseV1 {
                 id: acquisition.clone(),
                 operation_key: operation_key.clone(),
                 holder: holder.clone(),
                 operation_namespace: PRODUCTION_COMPLETION_OPERATION_NAMESPACE.to_owned(),
-                eligibility_time: SimTime::EPOCH,
+                eligibility_time: at,
                 eligibility_envelope: eligibility.clone(),
                 recipe: recipe.clone(),
                 expected_participants: BTreeSet::from([
@@ -8636,13 +9770,13 @@ fn coordinate_sealed_evidence_completion(
             },
         },
     );
-    settle_at_epoch(canwu, "completion command boundary");
-    settle_at_epoch(canwu, "completion request boundary");
+    settle_here(canwu, "completion command boundary");
+    settle_here(canwu, "completion request boundary");
     let production_grant =
-        CompletionCapacityGrantId::new("production:completion-grant:sealed-evidence")
+        CompletionCapacityGrantId::new(format!("production:completion-grant:{suffix}"))
             .expect("production grant");
     let resource_grant =
-        CompletionCapacityGrantId::new("resource:completion-grant:sealed-evidence")
+        CompletionCapacityGrantId::new(format!("resource:completion-grant:{suffix}"))
             .expect("resource grant");
     let participant_grant = |canwu: &Canwu| {
         canwu_resource::resource_state(canwu)
@@ -8658,7 +9792,7 @@ fn coordinate_sealed_evidence_completion(
     let boundary = next_boundary(canwu);
     enqueue_production_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ProductionCompletionIngressV1::GrantLocal(GrantCompletionCapacityV1 {
             grant_id: production_grant.clone(),
             acquisition: acquisition.clone(),
@@ -8671,7 +9805,7 @@ fn coordinate_sealed_evidence_completion(
         }),
     )
     .expect("production grant ingress");
-    settle_at_epoch(canwu, "production grant boundary");
+    settle_here(canwu, "production grant boundary");
     let coordinator_source = current_record_version(canwu, production_runtime_reference());
     let mut target_versions = vec![
         CompletionLockedTargetV1::ExternalRecord {
@@ -8686,7 +9820,7 @@ fn coordinate_sealed_evidence_completion(
     let boundary = next_boundary(canwu);
     enqueue_resource_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ResourceCompletionOperationV1::GrantExternalParticipant(
             RequestExternalCompletionParticipantGrantV1 {
                 coordinator_plugin: canwu_production::PLUGIN_NAME.to_owned(),
@@ -8696,7 +9830,7 @@ fn coordinate_sealed_evidence_completion(
                 operation_key: operation_key.clone(),
                 holder: holder.clone(),
                 operation_namespace: PRODUCTION_COMPLETION_OPERATION_NAMESPACE.to_owned(),
-                eligibility_time: SimTime::EPOCH,
+                eligibility_time: at,
                 eligibility_envelope_digest: eligibility.digest.clone(),
                 recipe: recipe.clone(),
                 policy_class: CompletionPolicyClassV1::Guaranteed,
@@ -8707,12 +9841,12 @@ fn coordinate_sealed_evidence_completion(
         ),
     )
     .expect("resource participant grant ingress");
-    settle_at_epoch(canwu, "resource participant grant boundary");
+    settle_here(canwu, "resource participant grant boundary");
     let resource_source =
         current_record_version(canwu, canwu_resource::resource_runtime_reference());
     enqueue_production_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ProductionCompletionIngressV1::AcknowledgeParticipantGrant {
             acquisition: acquisition.clone(),
             expected_acquisition_revision: ResourceRevision::new(2).expect("revision"),
@@ -8722,11 +9856,11 @@ fn coordinate_sealed_evidence_completion(
         },
     )
     .expect("resource grant acknowledgement ingress");
-    settle_at_epoch(canwu, "resource grant acknowledgement boundary");
+    settle_here(canwu, "resource grant acknowledgement boundary");
     let boundary = next_boundary(canwu);
     enqueue_production_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ProductionCompletionIngressV1::PrepareLocal(PrepareCompletionCapacityV1 {
             acquisition: acquisition.clone(),
             expected_acquisition_revision: ResourceRevision::new(3).expect("revision"),
@@ -8737,12 +9871,12 @@ fn coordinate_sealed_evidence_completion(
         }),
     )
     .expect("production prepare ingress");
-    settle_at_epoch(canwu, "production prepare boundary");
+    settle_here(canwu, "production prepare boundary");
     let coordinator_source = current_record_version(canwu, production_runtime_reference());
     let boundary = next_boundary(canwu);
     enqueue_resource_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ResourceCompletionOperationV1::PrepareExternalParticipant(
             PrepareExternalCompletionParticipantGrantV1 {
                 coordinator_source,
@@ -8754,12 +9888,12 @@ fn coordinate_sealed_evidence_completion(
         ),
     )
     .expect("resource prepare ingress");
-    settle_at_epoch(canwu, "resource prepare boundary");
+    settle_here(canwu, "resource prepare boundary");
     let resource_source =
         current_record_version(canwu, canwu_resource::resource_runtime_reference());
     enqueue_production_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ProductionCompletionIngressV1::AcknowledgeParticipantPrepared {
             acquisition: acquisition.clone(),
             expected_acquisition_revision: ResourceRevision::new(4).expect("revision"),
@@ -8769,11 +9903,11 @@ fn coordinate_sealed_evidence_completion(
         },
     )
     .expect("resource prepare acknowledgement ingress");
-    settle_at_epoch(canwu, "resource prepare acknowledgement boundary");
+    settle_here(canwu, "resource prepare acknowledgement boundary");
     let boundary = next_boundary(canwu);
     enqueue_production_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ProductionCompletionIngressV1::Activate {
             acquisition: acquisition.clone(),
             expected_acquisition_revision: ResourceRevision::new(5).expect("revision"),
@@ -8781,28 +9915,28 @@ fn coordinate_sealed_evidence_completion(
         },
     )
     .expect("activation ingress");
-    settle_at_epoch(canwu, "activation boundary");
+    settle_here(canwu, "activation boundary");
     let certificate =
         production_state(canwu).production_completion_certificates[&acquisition].clone();
     let coordinator_source = current_record_version(canwu, production_runtime_reference());
     enqueue_resource_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ResourceCompletionOperationV1::ConsumeExternalParticipant(
             ConsumeExternalCompletionParticipantGrantV1 {
                 coordinator_source,
                 certificate: certificate.clone(),
-                at: SimTime::EPOCH,
+                at,
             },
         ),
     )
     .expect("resource consume ingress");
-    settle_at_epoch(canwu, "resource consume boundary");
+    settle_here(canwu, "resource consume boundary");
     let resource_source =
         current_record_version(canwu, canwu_resource::resource_runtime_reference());
     enqueue_production_completion_operation(
         canwu,
-        SimTime::EPOCH,
+        at,
         &ProductionCompletionIngressV1::AcknowledgeParticipantConsumed {
             acquisition: acquisition.clone(),
             expected_acquisition_revision: ResourceRevision::new(6).expect("revision"),
@@ -8812,7 +9946,7 @@ fn coordinate_sealed_evidence_completion(
         },
     )
     .expect("resource consumption acknowledgement ingress");
-    settle_at_epoch(canwu, "resource consumption acknowledgement boundary");
+    settle_here(canwu, "resource consumption acknowledgement boundary");
     (certificate, production_grant, resource_grant)
 }
 
@@ -9038,12 +10172,14 @@ fn sealed_run_admits_only_current_production_evidence_and_replays_exactly() {
 
     let operation_key =
         ResourceOperationKey::new("resource:production-output:sealed-evidence").expect("key");
-    let (certificate, production_grant, resource_grant) = coordinate_sealed_evidence_completion(
+    let (certificate, production_grant, resource_grant) = coordinate_completion(
         &mut canwu,
         &holder,
         &account,
         &operation_key,
         &recipe,
+        "sealed-evidence",
+        1,
     );
     settle_at_epoch(&mut canwu, "drain before the first seal");
     let execution_id =

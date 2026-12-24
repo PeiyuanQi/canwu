@@ -1,4 +1,4 @@
-use crate::{PLUGIN_NAME, PLUGIN_NAMESPACE};
+use crate::{PLUGIN_NAME, PLUGIN_NAMESPACE, residue::work_order_ended};
 use canwu_api::{
     BoundaryId, CanwuError, CommandAttemptId, CommandRequestId, DecisionTicketId, DecisionTraceId,
     DomainRecord, DomainRecordClass, DomainRecordDraft, DomainRecordKind, DomainRecordLifecycle,
@@ -10,11 +10,11 @@ use canwu_api::{
 };
 use canwu_resource::{
     CompletionCapacityGrantV1, CompletionGrantStateV1, CompletionLeaseAcquisitionId,
-    CompletionLeaseActivationCertificateV1, ResourceAccountId, ResourceAllocationLegVersionV1,
-    ResourceConsumptionVersionV1, ResourceCreditRequestV1, ResourceCreditSourceV1,
-    ResourceDefinitionRevisionId, ResourceOperationKey, ResourceOperationKind,
-    ResourceOperationOutcome, ResourceOperationOutcomeVersionV1, ResourceOperationStatus,
-    ResourceRevision, ResourceUnitRevisionId, RunBudgetRevisionV1,
+    CompletionLeaseAcquisitionStateV1, CompletionLeaseActivationCertificateV1, ResourceAccountId,
+    ResourceAllocationLegVersionV1, ResourceConsumptionVersionV1, ResourceCreditRequestV1,
+    ResourceCreditSourceV1, ResourceDefinitionRevisionId, ResourceOperationKey,
+    ResourceOperationKind, ResourceOperationOutcome, ResourceOperationOutcomeVersionV1,
+    ResourceOperationStatus, ResourceRevision, ResourceUnitRevisionId, RunBudgetRevisionV1,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{
@@ -1086,6 +1086,8 @@ pub struct ProductionTerminalArchiveRecordV1 {
     /// Degraded-facility decision receipts the execution's outcomes cite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_receipts: Vec<ProductionDecisionReceiptV1>,
+    /// When the work ended. An operation outcome in this record may have
+    /// settled later.
     pub terminal_at: SimTime,
     pub canonical_digest: String,
 }
@@ -1101,6 +1103,8 @@ pub struct ProductionFacilityProjectArchiveRecordV1 {
     pub production_completion_grant: CompletionCapacityGrantV1,
     pub participant_grants: Vec<crate::ProductionCompletionParticipantGrantV1>,
     pub completion_receipts: Vec<canwu_resource::CompletionLeaseReceiptV1>,
+    /// When the work ended. An operation outcome in this record may have
+    /// settled later.
     pub terminal_at: SimTime,
     pub canonical_digest: String,
 }
@@ -1372,6 +1376,10 @@ pub enum ProductionOperation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         realization_evidence: Option<DomainRecordVersionRef>,
     },
+    /// Cancels a work order that has not finished its work. A running
+    /// execution is cancelled with it: no output is credited, its capacity is
+    /// released, and production completes the resource participant of its
+    /// completion lease, whose acknowledgement closes the lease.
     CancelWorkOrder {
         work_order: WorkOrderId,
     },
@@ -3932,8 +3940,10 @@ impl ProductionState {
             wip.recoverable_input_quantity = recoverable;
             wip.non_recoverable_waste_quantity = waste;
             wip.updated_at = now;
+            // The lease closes, and the execution joins the archive list, once
+            // the resource participant has completed too
+            // (`finalize_execution_resource_completion`).
             self.complete_production_completion_capacity(&production_grant, &acquisition)?;
-            self.archive_due_index.insert(execution_id.clone());
         }
         let order = self
             .work_orders
@@ -4305,7 +4315,8 @@ impl ProductionState {
     }
 
     /// Close the production-side mirror after the authoritative resource
-    /// participant reports terminal completion. Canonical runs invoke this
+    /// participant reports terminal completion, and list the ended (settled
+    /// or cancelled) execution for the archive. Canonical runs invoke this
     /// through the production completion ingress after resolving the exact
     /// resource runtime version and grant.
     pub fn finalize_execution_resource_completion(
@@ -4319,20 +4330,20 @@ impl ProductionState {
             .values()
             .filter(|execution| {
                 execution.completion_certificate.acquisition == *acquisition
-                    && execution.lifecycle == WorkOrderLifecycle::Settled
+                    && work_order_ended(execution.lifecycle)
                     && !self.archive_due_index.contains(&execution.id)
             })
             .map(|execution| execution.id.clone())
             .next()
             .ok_or_else(|| {
-                invalid("resource completion acknowledgement has no settled production execution")
+                invalid("resource completion acknowledgement has no ended production execution")
             })?;
         if self
             .executions
             .values()
             .filter(|execution| {
                 execution.completion_certificate.acquisition == *acquisition
-                    && execution.lifecycle == WorkOrderLifecycle::Settled
+                    && work_order_ended(execution.lifecycle)
                     && !self.archive_due_index.contains(&execution.id)
             })
             .count()
@@ -4349,7 +4360,7 @@ impl ProductionState {
             || resource_grant.state != CompletionGrantStateV1::Completed
         {
             return Err(invalid(
-                "completed resource participant grant differs from the settled production execution",
+                "completed resource participant grant differs from the ended production execution",
             ));
         }
         self.acknowledge_completed_participant(
@@ -4608,6 +4619,12 @@ impl ProductionState {
         Ok(())
     }
 
+    /// Rebuilds the indexes a root carried into a new run starts with.
+    ///
+    /// Only an ended execution whose completion lease is released is listed
+    /// for the archive, which refuses any other. One whose resource
+    /// participant still has to complete joins the list when that completion
+    /// is acknowledged.
     pub fn rebuild_runtime_indexes(&mut self) -> Result<(), CanwuError> {
         self.refresh_incident_due_index();
         self.observation_dirty_index.clear();
@@ -4624,12 +4641,13 @@ impl ProductionState {
             .executions
             .values()
             .filter(|execution| {
-                matches!(
-                    execution.lifecycle,
-                    WorkOrderLifecycle::Settled
-                        | WorkOrderLifecycle::Cancelled
-                        | WorkOrderLifecycle::Failed
-                )
+                work_order_ended(execution.lifecycle)
+                    && self
+                        .completion_acquisitions
+                        .get(&execution.completion_certificate.acquisition)
+                        .is_some_and(|acquisition| {
+                            acquisition.state == CompletionLeaseAcquisitionStateV1::Released
+                        })
             })
             .map(|execution| execution.id.clone())
             .collect();

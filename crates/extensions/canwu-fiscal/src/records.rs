@@ -25,7 +25,8 @@ use canwu_api::{
     DomainRecordLifecycle, DomainRecordRef, DomainRecordType, DomainRecordVersionSource,
     DomainReference, DomainReferenceTarget, DomainValueKindClass, EntityRef, EvidenceRef,
     KnowledgeHolderRef, PAYLOAD_REQUIRED_EVIDENCE_CONTINUATION_FIELD,
-    PayloadRequiredEvidenceContinuationV1, TypedDomainRecordRef, canonical_hash,
+    PayloadRequiredEvidenceContinuationV1, PluginActivationContext, TypedDomainRecordRef,
+    canonical_hash,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -653,6 +654,50 @@ pub(crate) fn queue_pages(state: &FiscalState) -> BTreeMap<String, FiscalReportQ
     pages
 }
 
+/// How many records an activation check reads between two looks at whether
+/// the host cancelled the restore that runs it.
+const RECORDS_PER_CANCEL_CHECK: u32 = 1_024;
+
+/// Lets a cancelled restore end the passes of the activation check. It never
+/// changes what they accept.
+pub(crate) struct Watch<'a> {
+    context: Option<&'a PluginActivationContext<'a>>,
+    left: u32,
+}
+
+impl<'a> Watch<'a> {
+    /// The watch of a caller outside an activation.
+    pub(crate) const fn never() -> Self {
+        Self {
+            context: None,
+            left: 0,
+        }
+    }
+
+    pub(crate) const fn activation(context: &'a PluginActivationContext<'a>) -> Self {
+        Self {
+            context: Some(context),
+            left: 0,
+        }
+    }
+
+    /// Checks for a cancel, between two passes over the whole state.
+    pub(crate) fn check(&self) -> Result<(), CanwuError> {
+        self.context
+            .map_or(Ok(()), PluginActivationContext::check_cancelled)
+    }
+
+    /// Counts one record, and checks for a cancel when a check is due.
+    pub(crate) fn tick(&mut self) -> Result<(), CanwuError> {
+        if self.left == 0 {
+            self.check()?;
+            self.left = RECORDS_PER_CANCEL_CHECK;
+        }
+        self.left -= 1;
+        Ok(())
+    }
+}
+
 fn record_of(draft: DomainRecordDraft) -> DomainRecord {
     DomainRecord {
         reference: draft.reference,
@@ -683,43 +728,65 @@ impl FiscalState {
         let at = self.root.historical_context.updated_at;
         self.recompute_derived(catalog, at)?;
         self.validate(catalog)?;
-        Ok(self.record_drafts()?.into_iter().map(record_of).collect())
+        Ok(self
+            .record_drafts(&mut Watch::never())?
+            .into_iter()
+            .map(record_of)
+            .collect())
     }
 
     /// The drafts of every record of the partition, without validating.
-    pub(crate) fn record_drafts(&self) -> Result<Vec<DomainRecordDraft>, CanwuError> {
-        let mut drafts = vec![
-            root_draft(&self.root)?,
-            archive_draft(&self.archive)?,
-            schedule_draft(&self.report_schedule)?,
-        ];
+    pub(crate) fn record_drafts(
+        &self,
+        watch: &mut Watch<'_>,
+    ) -> Result<Vec<DomainRecordDraft>, CanwuError> {
+        let mut drafts = Vec::new();
+        self.each_record_draft(watch, |draft| drafts.push(draft))?;
+        Ok(drafts)
+    }
+
+    /// Hands `each` the drafts of [`Self::record_drafts`], in its order, each
+    /// as it is built.
+    fn each_record_draft(
+        &self,
+        watch: &mut Watch<'_>,
+        mut each: impl FnMut(DomainRecordDraft),
+    ) -> Result<(), CanwuError> {
+        each(root_draft(&self.root)?);
+        each(archive_draft(&self.archive)?);
+        each(schedule_draft(&self.report_schedule)?);
         for office in self.offices.values() {
-            drafts.push(office_draft(office)?);
+            watch.tick()?;
+            each(office_draft(office)?);
         }
         for ledger in self.ledgers.values() {
-            drafts.push(ledger_draft(ledger)?);
+            watch.tick()?;
+            each(ledger_draft(ledger)?);
         }
         for jurisdiction in self.jurisdictions.values() {
-            drafts.push(jurisdiction_draft(jurisdiction)?);
+            watch.tick()?;
+            each(jurisdiction_draft(jurisdiction)?);
         }
         for observer in self.observers.values() {
-            drafts.push(observer_draft(observer)?);
+            watch.tick()?;
+            each(observer_draft(observer)?);
         }
         for (bucket, entries) in directory_buckets(self) {
-            drafts.push(directory_draft(&bucket, &entries)?);
+            each(directory_draft(&bucket, &entries)?);
         }
         for page in index_pages(self) {
-            drafts.push(index_draft(&page)?);
+            each(index_draft(&page)?);
         }
         for (page, entries) in queue_pages(self) {
-            drafts.push(queue_draft(&page, &entries)?);
+            each(queue_draft(&page, &entries)?);
         }
         for (id, bucket) in &self.settled {
+            watch.tick()?;
             if !bucket.entries.is_empty() {
-                drafts.push(settled_draft(id, bucket)?);
+                each(settled_draft(id, bucket)?);
             }
         }
-        Ok(drafts)
+        Ok(())
     }
 
     /// Assembles the state from its records: every fiscal record of a run,
@@ -728,6 +795,13 @@ impl FiscalState {
     /// it and that the records are exactly its partition.
     pub fn from_records<'a>(
         records: impl IntoIterator<Item = &'a DomainRecord>,
+    ) -> Result<Self, CanwuError> {
+        Self::from_records_watched(records, &mut Watch::never())
+    }
+
+    fn from_records_watched<'a>(
+        records: impl IntoIterator<Item = &'a DomainRecord>,
+        watch: &mut Watch<'_>,
     ) -> Result<Self, CanwuError> {
         let mut root = None;
         let mut archive = None;
@@ -739,6 +813,7 @@ impl FiscalState {
         let mut report_queue = BTreeMap::new();
         let mut settled = BTreeMap::new();
         for record in records {
+            watch.tick()?;
             if record.lifecycle != DomainRecordLifecycle::Active {
                 continue;
             }
@@ -821,6 +896,13 @@ impl FiscalState {
 pub fn audit_fiscal_record_set<'a>(
     records: impl IntoIterator<Item = &'a DomainRecord>,
 ) -> Result<FiscalState, CanwuError> {
+    audit_fiscal_record_set_watched(records, &mut Watch::never())
+}
+
+pub(crate) fn audit_fiscal_record_set_watched<'a>(
+    records: impl IntoIterator<Item = &'a DomainRecord>,
+    watch: &mut Watch<'_>,
+) -> Result<FiscalState, CanwuError> {
     let records: Vec<&DomainRecord> = records
         .into_iter()
         .filter(|record| {
@@ -834,17 +916,33 @@ pub fn audit_fiscal_record_set<'a>(
         .ok_or_else(|| invalid("the fiscal catalog record is missing"))?
         .decode_payload::<FiscalCatalogRecord>()?;
     catalog.validate()?;
-    let state = FiscalState::from_records(records.iter().copied())?;
-    state.validate(&catalog)?;
-    let mut expected: BTreeMap<DomainRecordRef, DomainRecordDraft> = state
-        .record_drafts()?
-        .into_iter()
-        .map(|mut draft| {
+    let state = FiscalState::from_records_watched(records.iter().copied(), watch)?;
+    state.validate_watched(&catalog, watch)?;
+    // Each draft of the partition is compared as it is built and then freed,
+    // so the check holds no second copy of the records. `compared` keeps the
+    // first record of each reference and whether its draft matched it, `None`
+    // while no draft names it. The records are judged only below, in the
+    // order given, so that of several faults the same one is always named.
+    let mut compared = BTreeMap::<&DomainRecordRef, (&DomainRecord, Option<bool>)>::new();
+    for &record in &records {
+        compared.entry(&record.reference).or_insert((record, None));
+    }
+    let mut missing: Option<DomainRecordRef> = None;
+    state.each_record_draft(watch, |mut draft| {
+        if let Some((record, matches)) = compared.get_mut(&draft.reference) {
             draft.references.sort();
-            (draft.reference.clone(), draft)
-        })
-        .collect();
+            let mut references = record.references.clone();
+            references.sort();
+            *matches = Some(draft.payload == record.payload && draft.references == references);
+        } else if missing
+            .as_ref()
+            .is_none_or(|least| draft.reference < *least)
+        {
+            missing = Some(draft.reference);
+        }
+    })?;
     for record in records {
+        watch.tick()?;
         if record.reference.kind.matches_type::<FiscalCatalogRecord>() {
             continue;
         }
@@ -854,10 +952,11 @@ pub fn audit_fiscal_record_set<'a>(
                 record.reference.kind
             )));
         }
-        if let Some(draft) = expected.remove(&record.reference) {
-            let mut references = record.references.clone();
-            references.sort();
-            if draft.payload != record.payload || draft.references != references {
+        if let Some(matches) = compared
+            .remove(&record.reference)
+            .and_then(|(_, matches)| matches)
+        {
+            if !matches {
                 return Err(invalid(format!(
                     "fiscal record {} differs from the partition of the state it belongs to",
                     record.reference
@@ -886,7 +985,7 @@ pub fn audit_fiscal_record_set<'a>(
             }
         }
     }
-    if let Some(missing) = expected.keys().next() {
+    if let Some(missing) = missing {
         return Err(invalid(format!("fiscal record {missing} is missing")));
     }
     Ok(state)

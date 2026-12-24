@@ -62,9 +62,12 @@
 //!
 //! **Its checks.** Debug builds compare the count with the split copy's
 //! after every operation of the fast path; every build compares the two once
-//! per boundary, after the end validation, and a difference fails the fast
-//! attempt, so the boundary settles again on the fallback, which records it
-//! (CM Design, `<CMD-4>`). A count dropped earlier in the boundary (a copy
+//! per boundary, after the end validation (or without one, when the boundary
+//! changed nothing), and a difference fails the fast attempt, so the
+//! boundary settles again on the fallback, which records it (CM Design,
+//! `<CMD-4>`). When the attempt fails before that end, they are compared
+//! just before the fallback, whose record names the difference (G-147). A
+//! count dropped earlier in the boundary (a copy
 //! put back after it was counted from the whole root) is compared just
 //! before the drop, and a count that fails where the copy counts differs
 //! too: the end of the boundary reports such a difference first (review r1,
@@ -1483,10 +1486,10 @@ impl ResourceState {
     }
 
     /// `<CMD-4>`: compares the running count, when the root keeps one, with
-    /// the split copy's count, once per boundary after the end validation,
-    /// in every build. A difference is an error, which fails the fast
-    /// attempt: the boundary settles again on the fallback, which records
-    /// it.
+    /// the split copy's count, once per boundary after the end validation
+    /// (or without one, when the boundary changed nothing), in every build.
+    /// A difference is an error, which fails the fast attempt: the boundary
+    /// settles again on the fallback, which records it.
     pub(crate) fn compare_running_root_bytes(&mut self) -> Result<(), ResourceError> {
         // A difference found when a count was dropped earlier in the
         // boundary comes first (review r1, N1).

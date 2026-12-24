@@ -8,7 +8,7 @@ outside the Canwu runtime.
 
 ## Current contract
 
-The workspace version is `0.34.0`. A live `SimulationSnapshot` has:
+The workspace version is `0.35.0`. A live `SimulationSnapshot` has:
 
 - snapshot format `9`;
 - commitment format `9`;
@@ -25,6 +25,702 @@ The workspace version is `0.34.0`. A live `SimulationSnapshot` has:
 Typed loading and strict JSON loading reject any other engine or contract
 version. Strict JSON loading also rejects unknown fields at every nested
 object and rejects a wire value whose canonical re-encoding changes shape.
+
+Version 0.35.0 is a pre-1.0 minor release with five packages, each described
+below under its own lead.
+Two are in `canwu-resource` and close the two limits 0.34.0 left on the
+checks of the resource lifecycle settle. Every build now compares the
+requester index with the demands once per boundary, the fallback no longer
+reads that index, and a difference is counted under a new plugin host
+diagnostic (downstream gap G-146).
+And a fast attempt that ends before the end of its boundary compares, because
+it failed or because the boundary changed nothing, now compares its
+reservation tally and its running byte count before they are dropped
+(downstream gap G-147).
+The third lets a movement capacity pool leave the runtime after its window,
+so a run is no longer limited to 256 pools over its whole life
+(`canwu-movement`: downstream gap G-149).
+The fourth is about the time a large continuation checkpoint takes to restore
+(downstream gap G-148). A measuring aid, behind a cargo feature that
+applications leave off, names each stage of a restore as the stage ends. A host
+can stop a running restore through a new function, which then returns a new
+error code. And every continuation restore does less repeated work: it reads
+its JSON without a value tree, copies less, and hashes less.
+The fifth frees the completion lease of a production execution that is
+cancelled while it runs, which 0.34.0 kept for good, and lets the production
+archive take an ended execution or facility project that a later operation
+names (`canwu-production`: downstream gap G-164).
+No format number moves in any of the five packages. Only `canwu-movement`
+(G-149) and `canwu-production` (G-164) move their semantic hashes. As with any
+version change, the engine version in every checkpoint hash changes,
+first-party plugins that take their plugin version from the crate version
+report a new one, and the exact engine-version check rejects 0.34.0 saves.
+G-146, G-147, and G-164 break no build against the supported API. G-149 adds
+one public field to `MovementState`. G-148 adds one function, one method, and
+one error code beside what exists and changes no signature (see "The
+source-incompatible changes" below). One refusal of a continuation restore
+changes its error (see "A changed refusal" under G-148). So pin `=0.35.0` and
+write fresh saves; nothing written by 0.34.0 loads.
+
+Four packages have a proposal under `docs/proposals`. The proposal, this entry,
+and the rustdoc of the changed items are the contract. G-164 has no proposal:
+its contract is this entry, the README of `canwu-production`, and the rustdoc
+of `PRODUCTION_SEMANTIC_HASH`.
+
+- The requester index is checked in every build, and the fallback reads none
+  (`canwu-resource`: downstream gap G-146; the paragraph "The requester index
+  is checked, and the fallback reads none" of
+  `resource-operation-undo-log.md`).
+- A fast attempt compares before its tally and count are dropped
+  (`canwu-resource`: downstream gap G-147; the paragraphs "An attempt that
+  fails before its end compares" and "A boundary that changes nothing" of
+  `resource-operation-undo-log.md`).
+- Movement capacity pools retire (`canwu-movement`: downstream gap G-149;
+  `movement-pool-retirement.md`).
+- Checkpoint restore (`canwu-sim`, `canwu-api`, `canwu-fiscal`, and the
+  performance harness: downstream gap G-148; `checkpoint-restore-cancel.md`).
+- A cancelled execution gives back its lease (`canwu-production`: downstream
+  gap G-164; no proposal).
+
+Formats and hashes. No format number moves. G-149 changes the `canwu-movement`
+row and G-164 the `canwu-production` row. G-148 changes the `ErrorCode` row and
+the cargo feature row. Each row says why:
+
+| Item | 0.34.0 | 0.35.0 | What changed |
+| --- | --- | --- | --- |
+| Snapshot, commitment, checkpoint/evidence-journal, paged-checkpoint, and continuation checkpoint formats | 9, 9, 6, 7, 5 | 9, 9, 6, 7, 5 | the engine version in every checkpoint hash changes, as with any version change; G-148 changes how a continuation checkpoint is read and checked, and nothing that is written |
+| Plugin descriptor (every plugin) | — | — | unchanged: no plugin registers a new system, schema, stream, ingress, or event; a plugin host diagnostic is not part of a descriptor |
+| `canwu-resource` plugin | version `0.34.0` (the crate version); `RESOURCE_STATE_FORMAT_VERSION` 10; `RESOURCE_SEMANTIC_HASH` `0bc05b80…f725` | version `0.35.0`; `RESOURCE_STATE_FORMAT_VERSION` 10; `RESOURCE_SEMANTIC_HASH` `0bc05b802c143b0c9e200a50039259cdc7b02f9a6ff3759a4404b56d9836f725` | no format number moves and the hash line is unchanged: the requester index is never persisted, hashed, or compared with another root's, and an index that equals the demands gives the fallback's scan the same candidates the index gave (G-146); the compares read and never write, and change no result (G-147) |
+| `canwu-production` plugin | version `0.34.0` (the crate version); `PRODUCTION_SEMANTIC_HASH` `3aee66c4…570d` | version `0.35.0`; `PRODUCTION_SEMANTIC_HASH` `d1f9ea1d580dcd5e774f053cdcab1aca1a760e47cd1738adcdccfaaf21919897` | a cancelled running execution completes its resource participant, and the archive takes an ended execution or facility project that a later operation names (G-164); no record, packet, or format number changes; the manifest moves its `canwu-resource` pin with the version |
+| `canwu-economy-reference` and `canwu-force-supply-reference` plugins | version `0.34.0` (the crate version); `ECONOMY_SEMANTIC_HASH` `c1b679b5…e508`; `FORCE_SUPPLY_SEMANTIC_HASH` `f0173595…8b31` | version `0.35.0`; both hashes unchanged | no code of these crates changes |
+| `canwu-movement` plugin | version `0.34.0` (the crate version); `MOVEMENT_SEMANTIC_HASH` `e9a010db…18b8` | version `0.35.0`; `MOVEMENT_SEMANTIC_HASH` `7515760763bd6c01b93912c26e54ca418ef5fa0467dd9716d0ed462e8a287ba0` | a pool retires after its window; the new record field `retired_pools` is left out while empty, so no format number moves (G-149) |
+| Resource archive blob format, and the lookup page and filter page encodings | blob format 1 | blob format 1 | unchanged |
+| `ResourceError` | — | — | no new variant |
+| `canwu-fiscal` plugin | version `0.8.0-experimental` (fixed) | version and semantic hash unchanged | its activation check reads the cancel flag and compares each record as it builds it (G-148); it reaches the same answers with the same messages |
+| `ErrorCode` | — | new variant `RestoreCancelled` (`restore_cancelled`) | returned by a cancelled restore, and by `PluginActivationContext::check_cancelled` inside one (G-148); `ErrorCode` is `#[non_exhaustive]`, so the variant breaks no build |
+| Cargo features of `canwu-sim` and `canwu-api` | no `restore-stages` | new feature `restore-stages`, off by default | a measuring aid for the performance harness, outside the supported API (G-148); applications never enable it |
+
+Plugin semantic hashes. No hash line changes for G-146, G-147, or G-148, so the
+0.32.0 values of `RESOURCE_SEMANTIC_HASH`, `ECONOMY_SEMANTIC_HASH`, and
+`FORCE_SUPPLY_SEMANTIC_HASH` stand. A host moves two semantic-hash pins: that
+of `canwu-movement` (G-149) and that of `canwu-production` (G-164). A semantic
+hash moves when handler behaviour changes. The requester index is a working
+copy of the demands' requesters, built for one boundary and never state. On
+every state whose index equals its demands, which is every state a correct
+engine reaches, the fallback's scan chooses the candidates the index chose, and
+the unit tests compare the fast path with the per-operation path byte for byte.
+The compares themselves read and never write. `canwu-fiscal`'s activation check
+reaches the same answers with the same messages (G-148), so its hash stays too.
+
+Plugin versions. A plugin whose version is its crate version reports `0.35.0`:
+`canwu-correspondence`, `canwu-culture` (both plugins),
+`canwu-history-research`, `canwu-information`, `canwu-law`, `canwu-movement`,
+`canwu-production`, `canwu-resource`, `canwu-society`, `canwu-technology`,
+`canwu-economy-reference` (the plugin and its evidence plugin), and
+`canwu-force-supply-reference`. The fixed versions do not move: `canwu-fiscal`
+`0.8.0-experimental`, `canwu-military` `0.31.0`, the Ming fiscal adapter `2`,
+and the reference world `1`. So every checkpoint hash of a run that registers
+a crate-versioned plugin changes, as at every release.
+
+**The requester index is checked in every build, and the fallback reads none
+(`canwu-resource`: downstream gap G-146).** The fast path chooses an
+allocation's candidates from the requester index that 0.33.0 builds for the
+boundary. Up to 0.34.0 only debug builds compared that index with the
+demands, and the fallback read an index too. So a fault of the index in a
+release build would have settled the wrong demands on both paths, with
+nothing recorded.
+
+- **The fallback scans.** Only the fast attempt builds and reads the index.
+  The fallback (the per-operation path), the public
+  `ResourceState::apply_operation`, and every other caller off the fast path
+  read the demands themselves, for their candidates as for the remainder, so
+  a fault of the index cannot reach them. A state that holds an index is
+  still scanned on every path but the fast attempt's.
+- **The compare, in every build.** Once per boundary the plugin compares the
+  index with the demands: after the boundary's last read of it, whether or
+  not the root changed, or just before the fallback when the attempt failed
+  earlier. Every indexed id must be a demand of the requester it is under,
+  and there must be as many ids as demands. A demand has one requester, so
+  that is one lookup a demand, and no second index is built.
+- **A difference falls back and is counted.** A difference ends the fast
+  attempt ("G-146: the requester index holds … of … demands and misses demand
+  `…`", or "G-146: the requester index lists demand `…` under a requester
+  whose demand the root does not hold"). The boundary settles again on the
+  per-operation path, which reads no index, and that result is the
+  boundary's. A tally that is wrong in the same attempt is still counted,
+  before the fallback.
+- **The diagnostic, the release's public addition in `canwu-resource`.**
+  `RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC` is the name
+  `canwu.resource.settle_index_mismatch.v1`, exported beside
+  `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`. Its rustdoc is the contract,
+  quoted here in full (links shown as code):
+
+  > The name of the plugin host diagnostic a fast attempt leaves when its
+  > requester index differs from the root's demands (G-146), beside the
+  > fallback (`RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`) the same attempt then
+  > takes, which reads no index: a JSON object of the boundary id, its time,
+  > and the difference. A quiet run has none; any one is a stop for review.
+  > Count them as `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC` says.
+  >
+  > **What it catches.** The fast path chooses an allocation's candidates
+  > from the index. Every build compares the index with the demands once per
+  > boundary: after the boundary's last read of it, or, when the attempt
+  > failed before that, just before the fallback. A difference that lasts
+  > until then is counted under this name, once. One that is gone by then is
+  > not, even when a pass read the index in between: a later write corrected
+  > it, or the demand it concerned left the root (a cancel, an expiry, an
+  > operation taken back). The debug builds' compare at every read catches
+  > that one.
+
+  The count is the run's own, like the fallback count and the tally mismatch
+  count: it is not saved, a new, restored, or forked run starts at 0, and it
+  is exact while `uncounted()` is 0.
+- **Unchanged.** Authoritative state, every persisted format, the semantic
+  hash, and, on every state whose index equals its demands, the recorded
+  results. What changes is the outcome of an engine fault: where 0.34.0's
+  release build could commit a boundary settled from a wrong index, 0.35.0
+  counts the difference and commits the per-operation result.
+- **Tests.** `a_requester_index_that_misses_a_demand_falls_back_and_is_counted`
+  takes the route a release build takes with one demand missing from the
+  index: one index mismatch, one fallback, and the same bytes as the
+  per-operation path. `a_wrong_index_is_counted_once_whatever_ends_the_attempt`,
+  `an_index_entry_that_no_demand_of_its_requester_backs_is_a_difference`, and
+  `a_boundary_that_changes_nothing_still_compares_its_index_tally_and_count`
+  cover the other cases.
+- **Measured cost of the compare.** CM Design's exit is at most 1 % of
+  0.34.0's accepted boundary: 0.48 ms at 512 demands and 2.0 ms at 2,048. In
+  a release build on the Windows development machine (2026-12-24), each
+  sample with a cold cache, the median of 31 samples was 0.15 ms at 512
+  demands (worst 0.19) and 0.52 ms at 2,048 (worst 0.66).
+  `the_index_compare_costs`, an ignored test that prints and asserts nothing
+  about time, measures it.
+- **Measured settlement time per boundary.** The exact `v0.34.0` tag against
+  0.35.0, with G-146 and G-147 in it, on the Windows development machine
+  (2026-12-24, 13:16 to 13:22 UTC; release builds, nothing else busy). Medians
+  of 15 samples each, five rounds of three, old and new in turn:
+
+  | Passes in one boundary | Accepted, 0.34.0 | Accepted, 0.35.0 | Rejected, 0.34.0 | Rejected, 0.35.0 |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 256 | 24.0 ms | 23.8 ms (-0.9 %) | 13.1 ms | 13.3 ms (+1.3 %) |
+  | 512 | 48.2 ms | 48.4 ms (+0.4 %) | 26.1 ms | 26.5 ms (+1.3 %) |
+  | 2,048 | 199.0 ms | 202.7 ms (+1.9 %) | 103.9 ms | 104.1 ms (+0.3 %) |
+
+  CM Design's limit for accepted passes is "no slower". It passes under CM
+  Design's rule that rounds which overlap count as noise: the five rounds at
+  2,048 gave +5.4, +2.8, +1.1, -0.8 and -3.0 %. The limit for rejected passes
+  is about 10 %. No sample of 0.35.0 had a fallback or a tally mismatch, as the
+  exit requires. The bench has no index mismatch count of its own, but every
+  index mismatch also falls back, so there was none.
+- **New API, `canwu-resource`.** `RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC`.
+
+**A fast attempt compares before its tally and count are dropped
+(`canwu-resource`: downstream gap G-147).** In 0.34.0 two kinds of fast
+attempt dropped a reservation tally and a running byte count without
+comparing them. One failed before the end of its boundary compared anything,
+on an operation's error or on the end validation, and the fallback dropped
+both with the attempt's root. The other settled a boundary that changed
+nothing, and returned before the end compares. A tally that had gone wrong
+in either left no trace of its own.
+
+- **A failed attempt compares before the fallback.** Before the fallback
+  settles the boundary again, the failed attempt's tally and running count
+  are compared while the root they read is still at hand, whatever ended the
+  attempt.
+- **A boundary that changes nothing compares too.** Its attempt now runs the
+  same end compares before its work is dropped. Such a tally or count may be
+  the reason an operation was refused for room. A boundary that settled no
+  operation keeps neither, and compares nothing.
+- **What that costs.** Only a boundary that changes nothing because the byte
+  cap refused an operation pays for both compares: a median of 1.22 ms at 512
+  demands and 4.25 ms at 2,048 (31 samples, release build, Windows
+  development machine, 2026-12-24), of about 4.5 and 17 ms for the whole
+  boundary. CM Design's limits for this case are 1.5 and 5 ms.
+- **A tally difference is counted** under
+  `canwu.resource.settle_tally_mismatch.v1`, once, beside the fallback.
+- **A running count difference of a failed attempt is named in the fallback's
+  record.** It is added to `ResourceSettleFallback::fast_attempt` after the
+  error that ended the attempt, separated by "; ": "…; G-144: the running
+  byte count (…) differs from the encoded root's (…), when the fast attempt
+  failed". It has no counter of its own (CM Design's ruling); the fallback
+  count covers it.
+- **A half-written root.** An operation that failed may have left the root
+  half written. The tally is compared with a read of the same reservations
+  either way. The running count is compared only when the root still encodes,
+  since a half-written root need not.
+- **Nothing is reported twice.** When the end of the boundary compared both
+  already, the fallback compares neither again. A difference kept at an
+  earlier drop of the same boundary comes first and is reported once.
+- **No false count.** An attempt that fails in the middle of an operation
+  with a right tally and a right count reports no difference.
+- **The tally diagnostic's rustdoc changes with it.** Its "What it catches"
+  now begins: "The tally is compared with a read of every reservation once
+  per boundary, at its end, whether or not the boundary changed anything, and
+  whenever it is dropped in the middle of the boundary (a whole other root
+  takes the root's place, or the tally fails where the read does not), or
+  dropped by the fallback with the root of an attempt that failed before its
+  end (an operation's error, or the end validation; G-147). So, in every
+  build, a difference that lasts until the tally is dropped or the boundary
+  ends is counted under this name, once, whatever ends the fast attempt." The
+  rest of the rustdoc is 0.34.0's.
+- **Unchanged.** Authoritative state, every persisted format, the semantic
+  hash, and the recorded results. The compares read and write only
+  diagnostics.
+- **Tests.** `a_wrong_tally_is_counted_when_the_attempt_fails_for_another_reason`
+  (the counter reads exactly 1, one fallback is recorded, and the record
+  names the broken invariant and then the byte count),
+  `an_attempt_that_fails_in_the_middle_of_an_operation_reports_no_difference`,
+  `a_wrong_tally_the_boundary_end_reported_is_not_counted_again_at_the_fallback`,
+  and `a_boundary_that_changes_nothing_still_compares_its_index_tally_and_count`.
+- **New API.** None.
+
+**Checkpoint restore (`canwu-sim`, `canwu-api`, `canwu-fiscal`, and the
+performance harness: downstream gap G-148).** One limit is missed: a cancelled
+restore can take longer than 2 s to return.
+The downstream restores every save through
+`CompactedCanwu::from_continuation_checkpoint_json_verified`, and filed that a
+large checkpoint takes tens of seconds to restore, which a host can time only
+as one call and cannot interrupt. On the reference Linux machine, with the
+stage print applied to 0.34.0 (2026-12-24), a checkpoint of 195 MB of JSON with
+67,991 domain records took 34.8 s and 28.9 s to restore (the medians of three
+restores in each of two runs), and the heap peaked at 3.36 GB. CM Design ruled
+three parts (2026-12-24): the stage print, the cancel, and the cut. Two more
+savings came as patches of their own. The paged restore is not part of the
+package.
+
+0.34.0 and 0.35.0 were compared on the Windows development machine
+(2026-12-24, 12:13 to 12:52 UTC), in release builds with the system allocator
+and nothing else busy. Both restored a checkpoint of 195,378,063 bytes from the
+same world as on the Linux machine (`fiscal-world-profile --preset world
+--held-cycles 4 --courts institution --cadence interval --rows restore`), and
+0.35.0 read its JSON the direct way. The figures of 0.35.0 below are from this
+one machine and this one world.
+
+- **The stage print.** `canwu-sim` has a new cargo feature, `restore-stages`,
+  which `canwu-api` forwards. It is a measuring aid for the performance
+  harness, off by default, outside the supported API, and applications never
+  enable it. With it a continuation restore tells an observer on its own thread
+  each stage as the stage ends: the stage's name, and the plugin it worked for
+  or an empty string. The harness installs the observer with
+  `observe_restore_stages`, which exists only with the feature and is hidden
+  from the rustdoc, and reads its own clock and heap counter. The engine reads
+  neither time nor memory, no decision reads the observer, and a restore gives
+  the same run with it and without it. Without the feature the marks are empty
+  functions.
+  - **The stage names say which way the JSON was read:** "json: decode the type
+    from the text" and "json: compare its encoding with the text" on the direct
+    path, "json: parse to a value tree" on the general one. A check that sees
+    the cancel flag marks "cancelled: a check saw the flag".
+  - **In the harness,** `fiscal-world-profile --rows restore`, built with
+    `--features restore-stages`, reports each stage's time, and in an
+    allocation-counting build each stage's heap peak and what it holds at its
+    end.
+  - **Figures of 0.35.0** (medians of three restores in each of two runs, and
+    one restore in the allocation-counting build). The named stages cover the
+    whole restore. The longest is `canwu-fiscal`'s own activation check: 2.13 s
+    and 1.54 s, and 2.21 s at the slowest. On 0.34.0 the same stage took 1.87 s
+    and 1.83 s, so no gain in time shows there. Decoding the JSON from the text
+    took 1.38 s in both runs and comparing its encoding 0.43 s; the four JSON
+    stages of 0.34.0 took 5.8 to 6.0 s together. The restored run holds 1.29 GB
+    of heap at the end (0.34.0: 1.26 GB), and freeing it took 1.3 s (0.34.0:
+    1.6 s).
+- **The cancel.**
+  `CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable` is
+  `from_continuation_checkpoint_json_verified` with a fourth argument, `cancel:
+  &AtomicBool`. `CompactedSimulation` in `canwu-sim` has the same function. The
+  host sets the flag to `true` from any thread.
+  - **What the restore does.** It checks the flag at each JSON element, at each
+    64 KiB it hashes or compares, and once every 1,024 items in its loops. Once
+    a check sees the flag it starts no other work, frees what it had built on
+    the calling thread, and returns `ErrorCode::RestoreCancelled`
+    (`restore_cancelled`: "the caller cancelled the restore; nothing was
+    restored"). Nothing is restored, the error says nothing about the
+    checkpoint, and the same restore can be started again.
+  - **Cancelled and damaged never mix.** The code comes back exactly when one
+    of the restore's own checks saw the flag, whatever the layers between made
+    of that check's error. When none did, a damaged checkpoint keeps its own
+    code and message. A cancelled restore never looks damaged, even when the
+    host clears the flag meanwhile. When the flag is set as the restore ends,
+    either result may come back.
+  - **The host owns the flag and the thread.** The restore never clears the
+    flag, so the host sets it back to `false` before the next restore. The
+    engine starts no thread: the host decides on which thread it restores, and
+    the call returns some time after the work has stopped, because freeing a
+    large run takes time too.
+  - **Plugins.** `PluginActivationContext::check_cancelled` fails with
+    `RestoreCancelled` once the host has asked the restore that activates the
+    plugin to stop, and always succeeds outside a cancellable restore.
+    `SimulationPlugin` does not change. A plugin that never calls it only
+    delays the end of a cancelled restore. Its answer depends on the host and
+    not on the run, so a plugin must not decide anything else by it.
+    `canwu-fiscal` calls it once every 1,024 records; no other first-party
+    plugin calls it.
+  - **Limits (CM Design) and figures.** Measured on the Windows development
+    machine (2026-12-24, 13:27 to 13:42 UTC) with the checkpoint above, read the
+    direct way. The flag was set at 80 points spread over the whole restore
+    (`fiscal-world-profile --rows restore-cancel --cancel-points 80`), and all
+    80 restores returned `RestoreCancelled`.
+    - **All work stops within 1 s of the flag: met.** It took at most 0.26 s.
+      For a flag set between two of the points the upper bound is 0.39 s.
+    - **The call returns within 2 s with its memory freed: missed.** It took up
+      to 2.31 s, and the upper bound between the points is 2.69 s. Two of the 80
+      points were over 2 s, both in `canwu-fiscal`'s own activation check. In
+      the slowest, the work had stopped after 0.7 ms, and the rest was freeing
+      memory. CM Design accepted the miss for 0.35.0 on 2026-12-24. The freeing
+      does not change in 0.35.0. G-155, for a later version, has the exit that a
+      cancelled restore returns within 2 s on this machine.
+    - **The checks slow a restore nobody cancels by at most 1 %: about 0.11 %,
+      an estimate.** It is calculated from the 24.2 million checks made while
+      the JSON is decoded, at 0.47 ns each, and is not a measured difference.
+- **The cut.** Every continuation restore takes it, with or without a flag: all
+  of them run one path. Each cut removes repeated work and none removes a
+  check. By the review's reading, 0.35.0 accepts no checkpoint that 0.34.0
+  refuses and refuses none that 0.34.0 accepts.
+  - **The JSON is read straight into the type.** 0.34.0 parsed the text to a
+    value tree, decoded the type from the tree, and compared the two to find
+    unknown fields. 0.35.0 decodes from the text, encodes the value again, and
+    compares that encoding with the text byte for byte. Equal bytes prove that
+    the text holds nothing the type dropped. On any difference or error the
+    path of 0.34.0 runs in full, so indented or reordered text still restores,
+    and every refusal keeps its code and its message.
+    `ContinuationCheckpoint::from_json` reads the same way.
+  - **The input is hashed once.** The comparison with the stored hash and the
+    comparison with the checkpoint's own hash use the same value. Both refusals
+    keep their messages and their order.
+  - **Checks read the checkpoint in place.** The scenario, the header, and the
+    domain records were each copied to be checked. The initial scenario is also
+    hashed in place when it is in canonical order, which every snapshot
+    requires.
+  - **The record store is built once.** The knowledge check builds it, and the
+    runtime takes it. Nothing changes a record in between.
+  - **The checkpoint hash is computed once, after the last plugin.** 0.34.0
+    computed it before the first plugin and again after each one.
+    `register_plugin` outside a restore still refreshes the hash.
+  - **The final check copies no state.** It hashes the continuation checkpoint
+    the restored run would write, and reads the large parts from the run, never
+    from the input.
+  - **Exit (CM Design).** The median restore takes at most 65 % of 0.34.0's
+    time on the same machine, load, and session, and the heap peaks at 2.5 GB
+    or less. Both are met. Two runs of each version, in turn, gave medians of
+    21.81 s and 21.78 s on 0.34.0 and 9.11 s and 9.05 s on 0.35.0: 41.6 % of
+    0.34.0's time. The slowest single restore took 21.99 s and 10.55 s. The heap
+    of one restore peaked at 2.31 GB above its start, where 0.34.0 peaked at
+    3.36 GB, as on the Linux machine. The peak of 0.35.0 lies in
+    `canwu-fiscal`'s own activation check.
+- **Two more savings, each a patch of its own.**
+  - **The evidence search.** A checkpoint, a seal, and a restore find the
+    initial-scenario record of a current record through the scenario's index.
+    0.34.0 scanned every initial record for each. The index answers only after
+    the record it names was compared by reference and version, and every other
+    case runs the full search of 0.34.0. So the answer is the same for any
+    index, and a sound run never starts the full search.
+  - **Fiscal's activation check.** It compares each expected record as it
+    builds it and then frees it, so it no longer holds a second copy of the
+    fiscal records. The records refused, the messages, and the fault named
+    first are unchanged.
+  - **Figures.** The stage "round trip: find the evidence it needs" took 0.37 s,
+    and 0.62 s on 0.34.0. In the stage "plugin: its own activation check" of
+    `canwu-fiscal` the heap peaked at 2.31 GB, of which 1.94 GB was held when
+    the stage began; on 0.34.0 it peaked at 2.75 GB, from 1.91 GB. Both savings
+    are in the build that gave the restore times and the heap peak above, and
+    nothing was measured without them.
+- **A changed refusal.** The order of a continuation restore is now: the stored
+  continuation hash, the checkpoint's own hash, the state checks, each plugin
+  (its registration, its record check, and its own activation check), then the
+  checkpoint hash, then the round trip. In 0.34.0 the checkpoint hash came
+  before the first plugin.
+  - **A checkpoint that fails both a plugin's check and the checkpoint-hash
+    check now reports the plugin's error,** with the plugin's code: for example
+    `PluginManifestMismatch`, or the error of the plugin's own activation
+    check. 0.34.0 reported `InvalidSnapshot`, "continuation state and journal
+    frontiers do not reproduce the checkpoint hash". The checkpoint is refused
+    either way.
+  - **The message of the checkpoint-hash refusal is longer:** "continuation
+    state and journal frontiers do not reproduce the checkpoint hash after the
+    plugins were registered". Its code is still `InvalidSnapshot`.
+  - **A sound checkpoint restored with one plugin too many,** while
+    registration is still open, is now refused with that message. 0.34.0
+    refused it with "continuation checkpoint is not the closure of the state it
+    restores". The code is `InvalidSnapshot` in both.
+  - **Unchanged:** a checkpoint that does not match the stored continuation
+    hash, or its own hash, is still refused first, before any plugin is asked.
+  - **One message is gone** from the continuation restore: "snapshot contains
+    duplicate domain record references". It could not be reached, because the
+    order check before it already refuses two equal references.
+- **Unchanged.** Every persisted format, every hash that is written, the
+  semantic hashes, and the run a restore gives. G-148 changes how a checkpoint
+  is read and checked, and nothing a checkpoint holds. In the four months of the
+  world above, which holds neither production nor movement, 0.34.0 and 0.35.0
+  wrote the same checkpoints, seals, and archive while both builds still carried
+  version 0.34.0.
+- **Tests.** In `canwu-sim`, `runtime/tests/restore_cancel.rs`:
+  `a_cancel_seen_by_any_check_ends_the_restore`,
+  `a_flag_that_stays_clear_changes_nothing`,
+  `the_host_flag_stops_a_restore_before_it_starts_and_inside_a_plugin`,
+  `a_damaged_checkpoint_keeps_its_own_error`,
+  `a_plugin_refuses_before_the_checkpoint_hash_is_compared`,
+  `the_last_check_reads_every_large_part_from_the_restored_run`,
+  `the_scenario_order_check_answers_as_ordering_a_copy_does`, and
+  `the_direct_reading_of_the_text_accepts_and_refuses_what_the_general_one_does`.
+  For the evidence search:
+  `the_index_finds_the_initial_records_the_full_search_finds` and
+  `checkpoints_and_seals_are_the_same_bytes_as_with_the_full_search`. In
+  `canwu-fiscal`:
+  `a_cancelled_restore_stops_inside_the_fiscal_activation_check` and
+  `the_audit_refuses_each_fault_and_names_the_first`. These twelve pass in
+  the full workspace suite, and so do the existing damaged-checkpoint tests,
+  whose assertions are unchanged.
+- **New API.**
+  `CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable`, and
+  the same function on `CompactedSimulation` in `canwu-sim`;
+  `PluginActivationContext::check_cancelled`; `ErrorCode::RestoreCancelled`.
+  The cargo feature `restore-stages` and `observe_restore_stages` behind it are
+  a measuring aid and not part of the supported API. Design:
+  `docs/proposals/checkpoint-restore-cancel.md`.
+
+**Movement capacity pools retire (`canwu-movement`: downstream gap G-149,
+engine finding E-42).** Up to 0.34.0 every capacity pool ever
+offered counted against `pools_per_runtime` (256) for the life of the run.
+Nothing removed a pool, so the 257th offer of a run was a recorded
+`limit_exceeded` rejection, for good.
+
+- **Retirement.** A pool that no kept booking names leaves the runtime at the
+  first lifecycle settlement more than 7 days after its window ended, so 256
+  bounds the pools kept at once, not over a run's life. The 7 days are the
+  plugin's outcome retention (`outcome_retention_minutes`), which now covers
+  pools too. The retirement runs before that boundary's operations.
+- **A retired identity is never used again.** An offer that names it is a
+  `Conflict`, a custodian's late extension included, and the conflict is
+  decided before the pool limit. A booking request or a revocation that
+  names it is `NotFound`.
+- **A late booking request** is therefore rejected and leaves no booking, so
+  the rejection does not stop its leg from departing without the capacity. A
+  lost booking it was meant to replace stays, and the leg then fails. A host
+  must read the outcome.
+- **Formats and hashes.** New field `MovementState::retired_pools`
+  (`BTreeSet<String>`), left out while empty, so a record's bytes are
+  unchanged until a pool retires. New `MOVEMENT_SEMANTIC_HASH`
+  `7515760763bd6c01b93912c26e54ca418ef5fa0467dd9716d0ed462e8a287ba0`, BLAKE3
+  of the line `canwu-movement plugin semantic hash 0.35.0: a capacity pool
+  that no kept booking names leaves the runtime at the first lifecycle
+  settlement more than the outcome retention after its window ended, before
+  that boundary's operations; its identity stays reserved for the life of
+  the run, and an offer of a retired identity is a conflict, decided before
+  the pool limit` (one line, one space after each comma, colon, and
+  semicolon). The report schema hash is unchanged, and no format number
+  moves.
+- **The source-incompatible change.** An exhaustive `MovementState { .. }`
+  literal outside the crate needs the new field. No new operation, error
+  code, event, or limit. `pools_per_runtime`, `outcome_retention_minutes`,
+  and `OfferPool` keep their types and values with the new meaning above.
+- **Upgrade notes.** Move any pin of `MOVEMENT_SEMANTIC_HASH`. Read the
+  outcome of every booking request. Never offer a pool under an identity a
+  retired pool had. Code that reads a pool more than 7 days after its window
+  ended must take its figures from elsewhere, because the pool is gone.
+- **Known limits.** The set of retired identities never shrinks: about 2,600
+  identities and some 90 KB over 100 years at 26 pools a year, and about
+  24,000 identities and 0.8 MB at 20 pools a month (both estimated at 33
+  bytes an identity, not measured). A pool whose window ends far in the
+  future and whose custodian has died stays: nobody can shorten it. No test
+  covers a pool freed by something that closes its last booking in the same
+  boundary as the command that needs the room.
+- **Tests and design.** `a_pool_retires_after_its_window_unless_a_kept_booking_names_it`,
+  `a_run_offers_more_pools_than_it_keeps_at_once` (1,024 pools), and
+  `a_root_keeps_retired_identities_apart_from_live_ones`, in
+  `tests/movement_pool_retirement.rs`. Design:
+  `docs/proposals/movement-pool-retirement.md`.
+
+**A cancelled execution gives back its lease (`canwu-production`: downstream
+gap G-164).** Up to 0.34.0, `CancelWorkOrder` on a work order whose execution
+was running left the execution's resource participant open for good. Each one
+held one of the holder's 16 open leases and one of the run's 1,024, its units,
+its locks, and its report reservation. After 16 such cancels the holder got no
+new lease, and every production archive commit that selected the execution
+failed.
+
+- **The cancel.** It now completes the execution's resource participant, for
+  a single command and for a batch item. That frees all of the above. The
+  execution joins the archive list once the completion is acknowledged.
+- **What the holder sees.** No output is credited. The reserved report is
+  still published, as after a finished execution; it contains what the
+  holder's report grant allows and does not say that the work was cancelled.
+- **Without room in the resource root,** the completion is retried for 2,047
+  minutes and then dropped with a `RESOURCE_INGRESS_SKIPPED_EVENT`. Until it
+  settles, the lease stays open and the execution stays off the archive list.
+- **Restore** now accepts a cancelled execution whose participant has
+  completed, which 0.34.0 refused.
+- **A root carried into a new run** lists for the archive only ended
+  executions whose lease is released.
+- **The archive** takes an ended execution or facility project although an
+  operation that names it settled after its end, such as a rejected cancel in
+  a batch or an abort of its released lease. Before, one such outcome failed
+  every commit that selected the record. `terminal_at` stays the end of the
+  work, so an archived outcome's `settled_at` may be later.
+- **Formats and hashes.** New `PRODUCTION_SEMANTIC_HASH`
+  `d1f9ea1d580dcd5e774f053cdcab1aca1a760e47cd1738adcdccfaaf21919897`, BLAKE3
+  of the line in the constant's rustdoc. No record, packet type, public
+  function, or format number changes. Two error texts now say "ended" where
+  they said "settled".
+- **Upgrade notes.** Move any pin of `PRODUCTION_SEMANTIC_HASH`. A host sends
+  no `CompleteExternalParticipant` after a cancel; one it still sends changes
+  nothing. For an open cancelled execution in a carried root, or after the
+  drop above, it sends one: `CompleteExternalParticipant`, or
+  `AcknowledgeParticipantCompleted` if the participant had completed already.
+  It never sends the first for work that has not ended: before the participant
+  is consumed, the rejection uses up the step's one key and the participant
+  stays open for good; once it is sent while the work runs, a save taken
+  before that work ends can't be restored.
+- **Known limit.** Production closes its own lease only if it was told of the
+  consumption (`AcknowledgeParticipantConsumed`), as for a finished execution.
+  Otherwise the resource side is freed, and the production lease stays open
+  (downstream gap G-162, planned for 0.36.0).
+
+The source-incompatible changes:
+
+- None in the supported API for G-146, G-147, and G-164: no public item is
+  removed, no trait gains a required method, no enum gains a variant, and no
+  supported struct gains a field. One constant is added.
+- G-149 adds the public field `MovementState::retired_pools`, so an exhaustive
+  `MovementState { .. }` literal outside the crate needs it.
+- None for G-148. It adds beside what exists: one function on `CompactedCanwu`
+  (and on `CompactedSimulation` in `canwu-sim`), one method on
+  `PluginActivationContext`, and one `ErrorCode` variant. No existing function
+  changes its signature, `SimulationPlugin` gains no method,
+  `PluginActivationContext` has no public field, `ErrorCode` is
+  `#[non_exhaustive]`, and `canwu-fiscal` changes no public signature. A host
+  that reads the error of a refused continuation restore reads "A changed
+  refusal" above: that is a change of behaviour, not of source.
+
+Upgrade notes:
+
+- **Pin `=0.35.0`** for `canwu-api` and every extension, and write fresh saves
+  with 0.35.0. There is no migration: the exact engine-version check refuses
+  every 0.34.0 save, and a run that registers a crate-versioned plugin would
+  also be refused by that plugin's version. Keep the 0.34.0 engine to read
+  0.34.0 data. Move the pins of `MOVEMENT_SEMANTIC_HASH` and
+  `PRODUCTION_SEMANTIC_HASH`, if you hold them; no other semantic-hash pin
+  moves.
+- Keep reading `resource_settle_fallback_count(run.plugin_host_diagnostics())`,
+  `run.plugin_host_diagnostics().uncounted()`, and the tally mismatch count,
+  as since 0.34.0. All three are 0 on valid input, and any of them above 0
+  is an engine fault to report.
+- Read the index mismatch count too:
+  `run.plugin_host_diagnostics().count(canwu_resource::PLUGIN_NAME,
+  canwu_resource::RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC)`. A quiet run
+  has none, and any one is an engine fault to report. Like the other counts
+  it is not saved and a fork or a restored run starts with none, so a host
+  that checks a whole session reads it before dropping or replacing a run,
+  reads each fork's, and adds them up.
+- A boundary that raises the index mismatch count or the tally mismatch count
+  raises the fallback count too. The tally mismatch count and the fallback
+  count can now rise where 0.34.0 counted nothing: in an attempt that failed
+  for another reason, and in a boundary that changed nothing.
+- A fallback's `fast_attempt` text can now carry a second clause after "; ":
+  the running byte count's difference. A host that shows or stores the text
+  needs no change; a host that compares it with a fixed string does.
+- **The shorter restore needs no change.** Every continuation restore takes it.
+  Pass the JSON exactly as `ContinuationCheckpoint::to_json` wrote it. Text in
+  another form (indented or reordered, say) still restores, but through the
+  general path of 0.34.0, which builds a value tree.
+- **To cancel a restore,** call
+  `CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable` with
+  an `AtomicBool`, on a thread the host can wait for. Set the flag to `true`
+  from another thread, expect `ErrorCode::RestoreCancelled` (or the restored
+  run, when the flag was set just as the restore ended), and set the flag back
+  to `false` before the next restore. The call returns some time after its
+  work has stopped, because it frees what it had built.
+- **A plugin of your own with a long activation check** calls
+  `PluginActivationContext::check_cancelled` every few thousand records and
+  returns its error. It decides nothing else by it.
+- **If you read the error of a refused continuation restore,** see "A changed
+  refusal" under G-148: a checkpoint that a plugin refuses and whose checkpoint
+  hash is wrong as well now reports the plugin's error, and one message is
+  longer.
+- **Leave `restore-stages` off** in every application build. To see the stages
+  of a restore, build the performance harness with `--features restore-stages`
+  and run `fiscal-world-profile --rows restore`.
+
+Known limits:
+
+- **An incident can stop a letter (`canwu-correspondence`: downstream gap
+  G-160, planned for 0.36.0; as in 0.34.0).** When an incident settles in the
+  same boundary as the letter's own next step, that step is dropped. Unless
+  the incident itself moves the letter on, nothing schedules the step again,
+  and the letter stays where it is, with no error and no event. Until then,
+  send no incident for the minute of a letter's own step: look in
+  `pending_ingress()` for a correspondence packet of that operation key, which
+  start and recovery packets carry inside `request`.
+- **A save between two boundaries of one minute can fail to load
+  (`canwu-production`: downstream gap G-168, planned for 0.36.0; as in
+  0.34.0).** When a facility project completes, its resource participant
+  completes one boundary before production is told, in the same minute.
+  Production's restore check refuses a save taken in between. Save only when
+  no boundary is due at the present minute: nothing in `pending_ingress()` is
+  due by then, and no scheduled work is. When `advance_canonical` returns
+  without an error, the run is in that state. A host that calls
+  `step_canonical` or `settle_boundary` instead calls
+  `advance_canonical(SimDuration::ZERO)` before it saves, which settles
+  whatever is still due at the present minute.
+- **What the index compare catches** (the proposal's words): "a difference
+  that is gone before the compare isn't caught, even when a pass read the
+  index in between: a later write of the same boundary corrected it, or the
+  demand it concerned left the root (a cancel, an expiry, an operation taken
+  back). Only the debug builds' compare at every read catches it." A release
+  build compares once per boundary.
+- **The running count of a half-written root.** When the fast attempt fails
+  in the middle of an operation, the running count is compared only if the
+  root still encodes. A count that is wrong on a root that does not encode is
+  not named in the fallback's record; the boundary still falls back.
+- **The cost of the index compare is measured by hand,** in a release build,
+  by an ignored test that asserts nothing about time. No test fails if the
+  compare becomes slower.
+- **Checkpoint restore: a large one still takes seconds.** The 195 MB
+  checkpoint above took about 9 s and 2.31 GB of heap on the Windows development
+  machine. That meets the exits of 65 % and 2.5 GB there; the figures cover no
+  other machine, no other world, and no game's save. A cancelled restore of it
+  took up to 2.31 s to return, over the limit of 2 s. CM Design accepted that
+  for 0.35.0 and left the rest to G-155.
+  - **Some stretches have no check.** Freeing what was built is the longest: it
+    took nearly all of the 2.31 s of the slowest cancelled restore. Freeing a
+    finished run takes less: 1.3 s on the Windows development machine (1.6 s on
+    0.34.0, and 1.2 to 1.5 s on 0.34.0 on the reference Linux machine). The
+    others are single copies, what a decode does after its last element (the
+    knowledge ledger builds its indexes there, longer with more knowledge), and
+    putting the runtime together. The proposal lists each with an estimate from
+    0.34.0's stages. On 0.35.0 none of them is measured by itself; at the 80
+    points all work had stopped within 0.26 s, with an upper bound of 0.39 s
+    between them. No test can find a missing check.
+  - **Text the engine did not write is outside the targets.** Indented or
+    reordered JSON takes the general path, which checks the flag only between
+    its steps and builds the value tree. The longest such step took about 2.7 s
+    for the checkpoint above on 0.34.0, on the reference machine. This path is
+    slower, and no figure of 0.35.0 covers it. Nothing tells a host which path
+    its text took; only the stage names of a `restore-stages` build do.
+  - **A plugin's own activation check runs to its end** unless the plugin calls
+    `check_cancelled`. Of the first-party plugins only `canwu-fiscal` does.
+  - **A plugin can return `RestoreCancelled` by itself,** with the flag clear,
+    and the restore passes it on. Only a plugin that runs a cancellable restore
+    of its own inside its check could.
+  - **Only one restore function takes a flag.** The restore from a typed
+    `ContinuationCheckpoint`, the snapshot loaders, and the paged restore have
+    no cancel. The paged restore is not measured and not changed.
+  - **What a plugin receives at activation is unchanged:** a copy of its
+    records. That copy and the rest of `canwu-fiscal`'s own check are filed as
+    G-155, not in this release.
+  - **The full evidence search can still run:** once just before a refusal, and
+    for each affected record of a snapshot whose `initial_scenario` a host
+    edited in place. It then costs what it cost in 0.34.0.
+- **Two copies stay** on the resource fast path, as in 0.34.0: a production
+  output batch copies the root once for the batch, and the demand-expiry
+  sweep once for the sweep.
+- **Production still copies its root for each operation.** It is filed as
+  G-143, not in this release.
+- The known limits of 0.34.0 stand, except two that this release answers:
+  "The fallback's candidate choice reads the requester index" (G-146), and
+  "A tally still wrong when the fast attempt fails for another reason is
+  neither compared nor counted" with the uncounted tally difference and the
+  two untested hunks listed beside it (G-147: the compare before the fallback
+  takes the place of those hunks, and the proposal no longer lists them as
+  untested).
 
 Version 0.34.0 is a pre-1.0 minor release with three packages, each described
 below under its own lead, all in `canwu-resource`.

@@ -13,6 +13,11 @@
 //!   the root one demand per pass (D = N); `--demands fixed:<n>` gives it
 //!   `n` demands whatever N is (N must not exceed `n`).
 //!
+//! A third arm runs only when asked for (`--arm refused`): one accepted pass
+//! on a root of N demands whose byte cap leaves no room for it, so the
+//! boundary changes nothing. It is the boundary that compares its tally and
+//! its byte count without having changed the root (G-147).
+//!
 //! With `--history archive` (the default), the rejected arm settles on a
 //! root with archive history, as the boundary arm of the G-140 owed
 //! measurements (`resource-owed-profile`) did, on which CM Design based its
@@ -38,7 +43,9 @@
 //! keeps at zero. Beside them it reports the run's G-145 reservation tally
 //! mismatches (`"tally_mismatches"`, per sample and summed per size), which
 //! a quiet bench keeps at zero as well. Either count above zero is a stop:
-//! the bin warns, and fails after its report. Every line of the tally count
+//! the bin warns, and fails after its report. A requester index mismatch
+//! (G-146) has no count of its own here: each one also falls back, so zero
+//! fallbacks means zero index mismatches. Every line of the tally count
 //! is marked `g145-strip`. To build the bin against 0.33.0, which has no
 //! tally, delete those lines (`sed /g145-strip/d`); against 0.32.0, which
 //! has neither count, delete every line that contains `fallbacks` as well
@@ -93,6 +100,8 @@ const MINUTES_A_DAY: i64 = 24 * 60;
 enum Arm {
     Rejected,
     Accepted,
+    /// One pass refused at the byte cap, on a root of the size's demands.
+    Refused,
 }
 
 impl Arm {
@@ -100,6 +109,7 @@ impl Arm {
         match self {
             Self::Rejected => "rejected",
             Self::Accepted => "accepted",
+            Self::Refused => "refused",
         }
     }
 }
@@ -170,6 +180,7 @@ fn options() -> BenchResult<Options> {
                 options.arms = match value()?.as_str() {
                     "rejected" => vec![Arm::Rejected],
                     "accepted" => vec![Arm::Accepted],
+                    "refused" => vec![Arm::Refused],
                     "both" => vec![Arm::Rejected, Arm::Accepted],
                     other => return Err(format!("unsupported arm: {other}").into()),
                 };
@@ -395,6 +406,15 @@ fn with_demands(mut state: ResourceState, count: usize) -> BenchResult<ResourceS
     Ok(state)
 }
 
+/// `state` with its byte cap at its own size and a little more. An operation
+/// must also leave the maintenance reserve of the cap free, so none that
+/// grows the root fits.
+fn without_room(mut state: ResourceState) -> BenchResult<ResourceState> {
+    state.limits.max_state_bytes = serde_json::to_vec(&state)?.len() + 1_024;
+    state.limits.validate()?;
+    Ok(state)
+}
+
 /// A run of `state` at the epoch, with `people` accepted requesters among
 /// its entities.
 fn run_of(state: ResourceState, people: usize) -> BenchResult<Canwu> {
@@ -502,7 +522,7 @@ fn sample(
     for (index, key) in keys.iter().enumerate() {
         let (requester, expected) = match arm {
             Arm::Rejected => (rejecter.clone(), revision),
-            Arm::Accepted => (accepted_requester(index), revision + index as u64),
+            Arm::Accepted | Arm::Refused => (accepted_requester(index), revision + index as u64),
         };
         enqueue_resource_allocation(
             &mut fork,
@@ -570,20 +590,27 @@ fn measure_arm(arm: Arm, options: &Options, warnings: &mut Vec<String>) -> Bench
             with_demands(opening_state()?, count)?,
             count.max(largest),
         )?),
-        (Arm::Accepted, Demands::PerPass) => None,
+        (Arm::Accepted, Demands::PerPass) | (Arm::Refused, _) => None,
     };
     let archive_history = !history.is_null();
     let mut sizes = Vec::new();
-    for &passes in &options.sizes {
+    for &size in &options.sizes {
+        // The refused arm's size is its root's demands; it settles one pass.
+        let passes = if arm == Arm::Refused { 1 } else { size };
         let own;
         let run = match &shared {
             Some(run) => run,
             None => {
-                own = run_of(with_demands(opening_state()?, passes)?, passes)?;
+                let state = with_demands(opening_state()?, size)?;
+                own = if arm == Arm::Refused {
+                    run_of(without_room(state)?, size)?
+                } else {
+                    run_of(state, size)?
+                };
                 &own
             }
         };
-        eprintln!("  {} at {passes} passes", arm.label());
+        eprintln!("  {} at size {size}, {passes} passes", arm.label());
         sample(run, arm, &rejecter, passes, &format!("warmup:{passes}"))?;
         let mut list = Vec::with_capacity(options.samples);
         for round in 0..options.samples {
@@ -597,18 +624,19 @@ fn measure_arm(arm: Arm, options: &Options, warnings: &mut Vec<String>) -> Bench
         }
         // Every pass settles as its arm says, or the figure measures
         // something else (a skip is fast and meaningless).
-        let (expected_applied, expected_rejected) = match arm {
-            Arm::Rejected => (0, passes),
-            Arm::Accepted => (passes, 0),
+        let (expected_applied, expected_rejected, expected_unsettled) = match arm {
+            Arm::Rejected => (0, passes, 0),
+            Arm::Accepted => (passes, 0, 0),
+            Arm::Refused => (0, 0, passes),
         };
         if list.iter().any(|sample| {
             sample.applied != expected_applied
                 || sample.rejected != expected_rejected
-                || sample.unsettled != 0
+                || sample.unsettled != expected_unsettled
         }) {
             warnings.push(format!(
-                "{} at {passes} passes: (applied, rejected, unsettled) {:?}, expected \
-                 ({expected_applied}, {expected_rejected}, 0) each",
+                "{} at size {size}: (applied, rejected, unsettled) {:?}, expected \
+                 ({expected_applied}, {expected_rejected}, {expected_unsettled}) each",
                 arm.label(),
                 list.iter()
                     .map(|sample| (sample.applied, sample.rejected, sample.unsettled))
@@ -628,6 +656,7 @@ fn measure_arm(arm: Arm, options: &Options, warnings: &mut Vec<String>) -> Bench
         warnings.extend(tally_seen.then(|| format!("{passes}: tally mismatches {tally:?}"))); // g145-strip
         sizes.push(json!({
             "passes": passes,
+            "size": size,
             "settle_boundary": spread(&settle),
             "fallbacks": list.iter().map(|sample| sample.fallbacks).sum::<u64>(),
             "tally_mismatches": tally.iter().sum::<u64>(), // g145-strip
@@ -655,6 +684,7 @@ fn measure_arm(arm: Arm, options: &Options, warnings: &mut Vec<String>) -> Bench
         "demands": match arm {
             Arm::Rejected => "none".to_owned(),
             Arm::Accepted => options.demands.label(),
+            Arm::Refused => "per-size".to_owned(),
         },
         "archive_history": archive_history,
         "history": history,

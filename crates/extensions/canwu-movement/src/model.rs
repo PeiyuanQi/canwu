@@ -44,6 +44,8 @@ pub struct MovementLimitsV1 {
     pub orders_per_runtime: usize,
     /// Orders one owner may hold before they retire.
     pub orders_per_owner: usize,
+    /// Capacity pools the runtime keeps at once, not over its life: a pool
+    /// retires after its window ended ([`MovementOperation::OfferPool`]).
     pub pools_per_runtime: usize,
     /// Longest delay a remote observer grant may carry; a closed execution
     /// retires at the latest this long after it closes.
@@ -55,7 +57,9 @@ pub struct MovementLimitsV1 {
     pub incident_outcome_headroom: usize,
     /// Commands one holder may have outcomes for at a time.
     pub operation_outcomes_per_holder: usize,
-    /// Outcomes that no live execution needs are pruned after this long.
+    /// Outcomes that no live execution needs are pruned after this long, and
+    /// a capacity pool that no kept booking names may retire once this long
+    /// has passed since its window ended.
     pub outcome_retention_minutes: i64,
 }
 
@@ -318,6 +322,20 @@ pub enum MovementOperation {
         outcome: ReconciliationOutcome,
     },
     /// Offer or revise a capacity pool held by the acting holder.
+    ///
+    /// A pool retires by itself at the first lifecycle settlement more than
+    /// [`MovementLimitsV1::outcome_retention_minutes`] after its window
+    /// ended, once no kept booking names it. A booking that holds it past
+    /// that time earns it no further wait: it then retires at the next
+    /// settlement after the booking closes, possibly at the same instant.
+    /// Its custodian ends it early by revising the window to an earlier end.
+    ///
+    /// A retired pool's identity is never used again: an offer that names it
+    /// is rejected as [`MovementErrorCode::Conflict`], a late extension by
+    /// its custodian included, and a booking request or a revocation as
+    /// [`MovementErrorCode::NotFound`]. An offer whose window ended longer
+    /// ago than the retention is applied, and its pool then retires, which
+    /// uses the identity up.
     OfferPool(MovementPoolOfferV1),
 }
 
@@ -691,9 +709,15 @@ pub struct MovementState {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub retired_executions: BTreeSet<TransportExecutionId>,
     /// Pool capacity consumed by bookings that have left the runtime: closed
-    /// when their leg arrived or failed, or retired with their execution.
+    /// when their leg arrived or failed, or retired with their execution. A
+    /// pool's entry leaves with the pool.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired_consumption: BTreeMap<String, u64>,
+    /// Identities of retired pools, which are never reused, so a pool
+    /// identity and revision, as allocation evidence cites them, name one
+    /// pool state of the run. The set only grows.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_pools: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -845,6 +869,7 @@ impl MovementState {
                 .executions
                 .keys()
                 .any(|id| self.retired_executions.contains(id))
+            || self.pools.keys().any(|id| self.retired_pools.contains(id))
             || self
                 .retired_consumption
                 .keys()
@@ -852,6 +877,18 @@ impl MovementState {
         {
             return Err(MovementError::state(
                 "retired identities cannot be live and retired consumption names a pool",
+            ));
+        }
+        // The rule `TransportCapacityPoolV1::validate` sets for a live pool's
+        // identity, which bounds no length: an initial record may hold a
+        // longer identity than an offer may name, and that pool retires too.
+        if self
+            .retired_pools
+            .iter()
+            .any(|id| !is_label(id, usize::MAX))
+        {
+            return Err(MovementError::state(
+                "a retired pool identity must be canonical",
             ));
         }
         self.validate_bookings()?;

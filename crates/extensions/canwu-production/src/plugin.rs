@@ -60,7 +60,17 @@ const INCIDENT_COMMIT_AUDIT_SYSTEM: &str = "production_incident_commit_audit_v1"
 const OUTPUT_DISPATCH_SYSTEM: &str = "production_output_dispatch_v1";
 const REPORT_SYSTEM: &str = "production_holder_report_publish_v1";
 const PRODUCTION_REPORT_KNOWLEDGE: &str = "holder_report";
-/// BLAKE3, lowercase hex, of `canwu-production 0.31.0 semantics: an archive
+/// BLAKE3, lowercase hex, of `canwu-production 0.35.0 semantics: a cancelled
+/// running execution completes its resource participant, its completion lease
+/// is released and it is listed for the archive once that completion is
+/// acknowledged, a participant completed before the cancel is acknowledged
+/// with the cancel, restore accepts a cancelled execution whose participant
+/// has completed, and a root carried into a new run lists for the archive only
+/// ended executions whose lease is released; the archive takes an ended
+/// execution or facility project although an operation that names it settled
+/// after its end` (one line, one space after each comma, colon and semicolon;
+/// G-164).
+/// 0.31.0 hashed `canwu-production 0.31.0 semantics: an archive
 /// horizon commit moves the archive base, archive walks stop at the base,
 /// applied archive commits are stamped while the horizon limit is set, it
 /// pins the archived resource records its executions and projects read for
@@ -84,7 +94,7 @@ const PRODUCTION_REPORT_KNOWLEDGE: &str = "holder_report";
 /// and damaged facilities, expansion projects raise an operational facility's
 /// capacity`.
 pub const PRODUCTION_SEMANTIC_HASH: &str =
-    "3aee66c497f9ab6486a98965c9a2ef4ab0d805c8a30a3c12fd747672f96d570d";
+    "d1f9ea1d580dcd5e774f053cdcab1aca1a760e47cd1738adcdccfaaf21919897";
 const REPORT_SCHEMA_HASH: &str = "2e84d66c85841a251a94aa15fa4fd477d29136ed31c8434c5dd61dc92156fdf8";
 static PRODUCTION_ARCHIVE_COMMIT_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
 static PRODUCTION_ARCHIVE_ACK_PERMIT: OnceLock<PluginIngressPermit> = OnceLock::new();
@@ -1235,22 +1245,7 @@ fn settle_packet(
                 root.state = candidate;
                 root.applied(packet.ingress);
                 root.directives
-                    .push(BoundaryDirective::SchedulePluginIngress {
-                    target_plugin: canwu_resource::PLUGIN_NAME.to_owned(),
-                    after: SimDuration::ZERO,
-                    packet_type: canwu_resource::RESOURCE_COMPLETION_INGRESS.to_owned(),
-                    priority: 0,
-                    payload: serde_json::to_value(
-                        canwu_resource::ResourceCompletionOperationV1::CompleteExternalParticipant(
-                            canwu_resource::CompleteExternalCompletionParticipantGrantV1 {
-                                acquisition: completion.0,
-                                operation_key: completion.1,
-                            },
-                        ),
-                    )
-                    .map_err(|error| encode_error(&error))?,
-                    affected: Vec::new(),
-                });
+                    .push(complete_resource_participant(completion.0, completion.1)?);
                 root.directives.push(BoundaryDirective::Emit {
                     event_type: "canwu.production.output_settled.v1".to_owned(),
                     summary: format!(
@@ -1456,23 +1451,15 @@ fn settle_operation(
                     .facility_projects
                     .get(project)
                     .ok_or_else(|| invalid("accepted facility project disappeared"))?;
-                root.directives
-                    .push(BoundaryDirective::SchedulePluginIngress {
-                    target_plugin: canwu_resource::PLUGIN_NAME.to_owned(),
-                    after: SimDuration::ZERO,
-                    packet_type: canwu_resource::RESOURCE_COMPLETION_INGRESS.to_owned(),
-                    priority: 0,
-                    payload: serde_json::to_value(
-                        canwu_resource::ResourceCompletionOperationV1::CompleteExternalParticipant(
-                            canwu_resource::CompleteExternalCompletionParticipantGrantV1 {
-                                acquisition: project.completion_certificate.acquisition.clone(),
-                                operation_key: project.operation_key.clone(),
-                            },
-                        ),
-                    )
-                    .map_err(|error| encode_error(&error))?,
-                    affected: Vec::new(),
-                });
+                let directive = complete_resource_participant(
+                    project.completion_certificate.acquisition.clone(),
+                    project.operation_key.clone(),
+                )?;
+                root.directives.push(directive);
+            }
+            if let crate::ProductionOperation::CancelWorkOrder { work_order } = &envelope.operation
+            {
+                end_cancelled_completion(view, context, root, work_order)?;
             }
             return Ok(Settled::Recorded(ProductionOperationDisposition::Applied));
         }
@@ -1497,6 +1484,81 @@ fn settle_operation(
         }
         Err(error) => Err(error),
     }
+}
+
+/// The packet that completes the resource participant of `acquisition` once
+/// its production work has ended.
+fn complete_resource_participant(
+    acquisition: canwu_resource::CompletionLeaseAcquisitionId,
+    operation_key: canwu_resource::ResourceOperationKey,
+) -> Result<BoundaryDirective, CanwuError> {
+    Ok(BoundaryDirective::SchedulePluginIngress {
+        target_plugin: canwu_resource::PLUGIN_NAME.to_owned(),
+        after: SimDuration::ZERO,
+        packet_type: canwu_resource::RESOURCE_COMPLETION_INGRESS.to_owned(),
+        priority: 0,
+        payload: serde_json::to_value(
+            canwu_resource::ResourceCompletionOperationV1::CompleteExternalParticipant(
+                canwu_resource::CompleteExternalCompletionParticipantGrantV1 {
+                    acquisition,
+                    operation_key,
+                },
+            ),
+        )
+        .map_err(|error| encode_error(&error))?,
+        affected: Vec::new(),
+    })
+}
+
+/// Ends the resource side of the completion lease of a work order cancelled
+/// while its execution ran: the participant's completion frees the lease
+/// slot, the units, the locks, and the reservation of its report, and its
+/// acknowledgement closes the lease and lists the execution for the archive.
+///
+/// A participant the host application completed before the cancel is
+/// acknowledged here: the same completion sent again settles nothing and
+/// brings no acknowledgement.
+fn end_cancelled_completion(
+    view: &SimulationView<'_>,
+    context: &BoundaryContext,
+    root: &mut RootSettlement,
+    work_order: &crate::WorkOrderId,
+) -> Result<(), CanwuError> {
+    let Some(certificate) = root
+        .state
+        .work_orders
+        .get(work_order)
+        .and_then(|order| order.execution.as_ref())
+        .and_then(|execution| root.state.executions.get(execution))
+        .map(|execution| &execution.completion_certificate)
+    else {
+        return Ok(());
+    };
+    let acquisition = certificate.acquisition.clone();
+    let operation_key = certificate.operation_key.clone();
+    let Some(participant) =
+        canwu_resource::external_completion_participant_in_view(view, &acquisition)?
+    else {
+        return Ok(());
+    };
+    if participant.grant.state != canwu_resource::CompletionGrantStateV1::Completed {
+        root.directives
+            .push(complete_resource_participant(acquisition, operation_key)?);
+        return Ok(());
+    }
+    let acknowledged = crate::ProductionCompletionIngressV1::AcknowledgeParticipantCompleted {
+        acquisition,
+        participant: canwu_resource::PLUGIN_NAME.to_owned(),
+    };
+    match settle_completion_step(view, context, &root.state, &acknowledged) {
+        Ok(candidate) => root.state = candidate,
+        // The cancel stands; the lease stays open, with a trace.
+        Err(error) if !fails_boundary(&error) => {
+            root.refuse(PRODUCTION_COMPLETION_INGRESS, &error);
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 /// Refused item IDs a batch summary lists before it only counts the rest.

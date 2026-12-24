@@ -239,7 +239,11 @@ impl Simulation {
         }
         let normalized = journal;
         let scenario = normalized.initial_scenario.clone();
-        manifest::validate(&normalized.run_manifest, Some(&scenario))?;
+        manifest::validate(
+            &normalized.run_manifest,
+            Some(&scenario),
+            &super::RestoreCancel::never(),
+        )?;
         let expected_manifest_hash = manifest::hash(&normalized.run_manifest)?;
         if normalized.run_manifest_hash != expected_manifest_hash {
             return Err(CanwuError::new(

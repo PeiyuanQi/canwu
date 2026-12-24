@@ -1,4 +1,6 @@
 use super::records::RecordChangeEncodings;
+use super::restore_cancel::RestoreCancel;
+use super::scenario::CommittedScenario;
 use super::{
     ArtifactManifest, BOUNDARY_STATE_HASH_V1_PREFIX, BoundaryChange, BoundaryEmission, BoundaryId,
     BoundaryIngressGeneration, BoundaryRecord, BoundaryStateHashFormat, COMMITMENT_FORMAT_VERSION,
@@ -7,8 +9,8 @@ use super::{
     IngressId, IngressRecord, JournalCommitmentRoots, KnowledgeSnapshot, PluginComponentRecord,
     PluginDescriptor, RandomDrawId, RandomDrawRecord, RandomStreamState, ReservationAllocation,
     ReservationOfferRecord, ReservationRequestRecord, RunConfigurationSnapshot, RunManifest,
-    RuntimeDomainCommitmentRoots, STATE_REVISION_FORMAT_VERSION, Scenario, ScheduledRecord,
-    SchemaRegistry, SimEvent, SimTime, SimulationSnapshot, SystemCadence, WorldSnapshot,
+    RuntimeDomainCommitmentRoots, STATE_REVISION_FORMAT_VERSION, ScheduledRecord, SchemaRegistry,
+    SimEvent, SimTime, SimulationSnapshot, SystemCadence, WorldSnapshot,
     boundary_state_hash_format, command_attempt_id_slice_is_empty, command_attempt_slice_is_empty,
     component_key, domain_record_slice_is_empty, ingress_record_slice_is_empty, invalid_snapshot,
     invalid_snapshot_error, is_one_u64, is_zero_u64, maintenance_change_slice_is_empty, manifest,
@@ -47,7 +49,7 @@ pub(super) struct StateHashMaterial<'a> {
     pub(super) run_manifest_hash: &'a str,
     pub(super) initial_time: SimTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) initial_scenario: Option<&'a Scenario>,
+    pub(super) initial_scenario: Option<CommittedScenario<'a>>,
     pub(super) now: SimTime,
     pub(super) plugin_registration_closed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,7 +199,7 @@ struct IdentityCommitmentMaterial<'a> {
     run_manifest_hash: &'a str,
     initial_time: SimTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    initial_scenario: Option<&'a Scenario>,
+    initial_scenario: Option<&'a CommittedScenario<'a>>,
     authority_root_seed: u64,
     plugin_descriptors: String,
     schema: &'a SchemaRegistry,
@@ -286,15 +288,6 @@ pub(super) fn committed_entities<'a>(
 ) -> Option<&'a [EntityRef]> {
     (!entities.is_empty() && entities != super::scenario::legacy_entities(world))
         .then_some(entities)
-}
-
-pub(super) fn committed_initial_scenario(scenario: Option<&Scenario>) -> Option<Scenario> {
-    scenario.cloned().map(|mut scenario| {
-        if scenario.entities == super::scenario::legacy_entities(&scenario.world) {
-            scenario.entities.clear();
-        }
-        scenario
-    })
 }
 
 pub(super) fn world_commitment_root(
@@ -478,12 +471,13 @@ pub(super) fn identity_commitment_root(
     run_manifest: &RunManifest,
     run_manifest_hash: &str,
     initial_time: SimTime,
-    initial_scenario: Option<&Scenario>,
+    initial_scenario: Option<&CommittedScenario<'_>>,
     authority_root_seed: u64,
     plugin_descriptors: &[PluginDescriptor],
     schema: &SchemaRegistry,
+    cancel: &RestoreCancel<'_>,
 ) -> Result<String, CanwuError> {
-    canonical_hash(
+    canonical_hash_watched(
         "canwu.commitment.identity.v1",
         &IdentityCommitmentMaterial {
             engine_version,
@@ -500,6 +494,7 @@ pub(super) fn identity_commitment_root(
             )?,
             schema,
         },
+        cancel,
     )
 }
 
@@ -585,10 +580,11 @@ fn commitment_roots(
         material.run_manifest,
         material.run_manifest_hash,
         material.initial_time,
-        material.initial_scenario,
+        material.initial_scenario.as_ref(),
         material.authority_root_seed,
         material.plugin_descriptors,
         material.schema,
+        &RestoreCancel::never(),
     )?;
     let control = canonical_hash(
         "canwu.commitment.control.v1",
@@ -712,7 +708,6 @@ pub(super) fn snapshot_state_hash(snapshot: &SimulationSnapshot) -> Result<Strin
     })?;
     let (authoritative_manifest, authoritative_manifest_hash) =
         authoritative_run_identity(run_manifest, &snapshot.run_manifest_hash, run_configuration)?;
-    let initial_scenario = committed_initial_scenario(snapshot.initial_scenario.as_ref());
     let transition_manifests: Vec<_> = snapshot.pending_transition_manifests.iter().collect();
     let plugin_components: Vec<_> = snapshot.plugin_components.iter().collect();
     state_hash(&StateHashMaterial {
@@ -721,7 +716,10 @@ pub(super) fn snapshot_state_hash(snapshot: &SimulationSnapshot) -> Result<Strin
         run_manifest: &authoritative_manifest,
         run_manifest_hash: &authoritative_manifest_hash,
         initial_time: snapshot.initial_time,
-        initial_scenario: initial_scenario.as_ref(),
+        initial_scenario: snapshot
+            .initial_scenario
+            .as_ref()
+            .map(CommittedScenario::of),
         now: snapshot.now,
         plugin_registration_closed: snapshot.plugin_registration_closed,
         entities: committed_entities(&snapshot.entities, &snapshot.world),
@@ -804,7 +802,6 @@ pub(super) fn snapshot_commitment_roots(
     })?;
     let (authoritative_manifest, authoritative_manifest_hash) =
         authoritative_run_identity(run_manifest, &snapshot.run_manifest_hash, run_configuration)?;
-    let initial_scenario = committed_initial_scenario(snapshot.initial_scenario.as_ref());
     let transition_manifests: Vec<_> = snapshot.pending_transition_manifests.iter().collect();
     let plugin_components: Vec<_> = snapshot.plugin_components.iter().collect();
     commitment_roots(
@@ -814,7 +811,10 @@ pub(super) fn snapshot_commitment_roots(
             run_manifest: &authoritative_manifest,
             run_manifest_hash: &authoritative_manifest_hash,
             initial_time: snapshot.initial_time,
-            initial_scenario: initial_scenario.as_ref(),
+            initial_scenario: snapshot
+                .initial_scenario
+                .as_ref()
+                .map(CommittedScenario::of),
             now: snapshot.now,
             plugin_registration_closed: snapshot.plugin_registration_closed,
             entities: committed_entities(&snapshot.entities, &snapshot.world),
@@ -1378,16 +1378,48 @@ pub fn canonical_hash<T: Serialize + ?Sized>(
     domain: &str,
     value: &T,
 ) -> Result<String, CanwuError> {
+    hash_json(domain, value, &mut [0_u8; HASH_WRITER_BUFFER_BYTES], None)
+}
+
+/// [`canonical_hash`] of a value that may take seconds to encode, for a
+/// restore: it checks `cancel` before it starts and each time its buffer is
+/// full. The hashed bytes, and so the hash, are the same; the larger buffer
+/// lets BLAKE3 compress more chunks at once.
+pub(crate) fn canonical_hash_watched<T: Serialize + ?Sized>(
+    domain: &str,
+    value: &T,
+    cancel: &RestoreCancel<'_>,
+) -> Result<String, CanwuError> {
+    cancel.check()?;
+    let hash = hash_json(
+        domain,
+        value,
+        &mut vec![0_u8; WATCHED_HASH_BUFFER_BYTES],
+        Some(cancel),
+    );
+    if cancel.seen() {
+        cancel.check()?;
+    }
+    hash
+}
+
+fn hash_json<T: Serialize + ?Sized>(
+    domain: &str,
+    value: &T,
+    buffer: &mut [u8],
+    cancel: Option<&RestoreCancel<'_>>,
+) -> Result<String, CanwuError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain.as_bytes());
     hasher.update(&[0]);
-    // The JSON streams into the hash through a stack buffer, so a commitment
+    // The JSON streams into the hash through a small buffer, so a commitment
     // over a large value does not first copy the whole encoding into memory.
     // The hashed bytes are exactly those `serde_json::to_vec` would produce.
     let mut writer = HashWriter {
         hasher,
-        buffer: [0; HASH_WRITER_BUFFER_BYTES],
+        buffer,
         len: 0,
+        cancel,
     };
     serde_json::to_writer(&mut writer, value).map_err(|error| {
         CanwuError::new(
@@ -1399,27 +1431,35 @@ pub fn canonical_hash<T: Serialize + ?Sized>(
 }
 
 const HASH_WRITER_BUFFER_BYTES: usize = 4_096;
+/// The buffer of [`canonical_hash_watched`], and the bytes between two checks
+/// of its token.
+const WATCHED_HASH_BUFFER_BYTES: usize = 64 * 1_024;
 
 /// Feeds serialized bytes into a BLAKE3 hasher in buffer-sized updates.
-struct HashWriter {
+struct HashWriter<'a> {
     hasher: blake3::Hasher,
-    buffer: [u8; HASH_WRITER_BUFFER_BYTES],
+    buffer: &'a mut [u8],
     len: usize,
+    /// Checked at each update.
+    cancel: Option<&'a RestoreCancel<'a>>,
 }
 
-impl HashWriter {
+impl HashWriter<'_> {
     fn finish(mut self) -> blake3::Hash {
         self.hasher.update(&self.buffer[..self.len]);
         self.hasher.finalize()
     }
 }
 
-impl std::io::Write for HashWriter {
+impl std::io::Write for HashWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.len + bytes.len() > HASH_WRITER_BUFFER_BYTES {
+        if self.len + bytes.len() > self.buffer.len() {
+            if self.cancel.is_some_and(RestoreCancel::asked) {
+                return Err(std::io::ErrorKind::Other.into());
+            }
             self.hasher.update(&self.buffer[..self.len]);
             self.len = 0;
-            if bytes.len() >= HASH_WRITER_BUFFER_BYTES {
+            if bytes.len() >= self.buffer.len() {
                 self.hasher.update(bytes);
                 return Ok(bytes.len());
             }

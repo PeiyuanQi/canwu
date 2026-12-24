@@ -6,6 +6,8 @@
 //! and the indexes the run keeps instead of its history, so a run restored
 //! from it continues exactly as the uninterrupted run does.
 
+use super::persistence::StateMaterial;
+use super::restore_cancel::RestoreCancel;
 use super::{
     BoundaryId, BoundaryRecord, BoundarySummary, CanwuError, CauseRef, CommandAttemptId,
     CommandAttemptRecord, CommandId, CommandOutcome, CommandRecord, CommandRequestId,
@@ -143,8 +145,10 @@ impl Simulation {
     pub(super) fn continuation_needs(
         &self,
         dependencies: &[EvidenceDependency],
+        cancel: &RestoreCancel<'_>,
     ) -> Result<ContinuationNeeds, CanwuError> {
         let mut needs = ContinuationNeeds::default();
+        let mut pace = cancel.pace();
         let add_cause = |needs: &mut ContinuationNeeds, cause: &CauseRef| match cause {
             CauseRef::Command(id) => {
                 needs.records.insert(EvidenceRef::Command(*id));
@@ -188,6 +192,7 @@ impl Simulation {
         // K3 and F: declared dependencies, each of which must exist.
         let context = super::validation::RuntimeValidationContext::new(&self.state);
         for dependency in dependencies {
+            pace.tick()?;
             if super::validation::resolve_evidence_reference(&context, &dependency.reference)
                 == super::validation::EvidenceAvailability::Missing
             {
@@ -297,7 +302,9 @@ impl Simulation {
         &self,
         needs: &ContinuationNeeds,
         cut: &EvidenceCursor,
+        cancel: &RestoreCancel<'_>,
     ) -> Result<PinnedEvidence, CanwuError> {
+        let mut pace = cancel.pace();
         let evidence = &self.state.evidence;
         let mut pins = PinnedEvidence::default();
         let below = |id: u64, count: u64| id != 0 && id <= count;
@@ -307,6 +314,7 @@ impl Simulation {
             ))
         };
         for reference in &needs.records {
+            pace.tick()?;
             match reference {
                 EvidenceRef::Event(id) if below(id.get(), cut.event_count) => {
                     let record = evidence
@@ -351,12 +359,14 @@ impl Simulation {
             }
         }
         for version in &needs.version_bodies {
+            pace.tick()?;
             let body = super::retained_domain_record_version_body(&self.state, version)
                 .ok_or_else(|| missing(&EvidenceRef::DomainRecordVersion(version.clone())))?;
             pins.record_versions
                 .insert(version.clone(), Arc::new(body.clone()));
         }
         for version in &needs.memberships {
+            pace.tick()?;
             if needs.version_bodies.contains(version) {
                 continue;
             }
@@ -628,10 +638,21 @@ pub struct EvidenceRelease {
     pub end: EvidenceCursor,
 }
 
+/// The checkpoint hash and the commitment roots a continuation checkpoint
+/// states for its state. They stay beside the restored runtime, so that they
+/// can never pass for the ones it computes.
+pub(super) struct CarriedCheckpointHash {
+    hash: String,
+    roots: Option<super::CommitmentRoots>,
+}
+
+/// What the continuation hash covers. `S` is the state: a checkpoint's own
+/// [`SimulationSnapshot`], or the [`StateMaterial`] of the run it is derived
+/// from, which has the same encoding.
 #[derive(Serialize)]
-struct ContinuationMaterial<'a> {
+struct ContinuationMaterial<'a, S> {
     format_version: u32,
-    state: &'a SimulationSnapshot,
+    state: &'a S,
     journal_end: &'a EvidenceCursor,
     settled_cut: &'a EvidenceCursor,
     boundary_head: &'a Option<String>,
@@ -661,11 +682,27 @@ const fn no_record_changes(changes: &&[DomainRecordChangeEntry]) -> bool {
 impl ContinuationCheckpoint {
     /// Recomputes the continuation hash over every field but itself.
     pub fn compute_continuation_hash(&self) -> Result<String, CanwuError> {
-        super::canonical_hash(
+        self.compute_continuation_hash_watched(&RestoreCancel::never())
+    }
+
+    pub(super) fn compute_continuation_hash_watched(
+        &self,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<String, CanwuError> {
+        self.hash_with_state(&self.state, cancel)
+    }
+
+    /// The continuation hash of this checkpoint if `state` were its state.
+    fn hash_with_state<S: Serialize>(
+        &self,
+        state: &S,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<String, CanwuError> {
+        super::hashing::canonical_hash_watched(
             CONTINUATION_CHECKPOINT_DOMAIN,
             &ContinuationMaterial {
                 format_version: self.format_version,
-                state: &self.state,
+                state,
                 journal_end: &self.journal_end,
                 settled_cut: &self.settled_cut,
                 boundary_head: &self.boundary_head,
@@ -684,6 +721,7 @@ impl ContinuationCheckpoint {
                 settled_boundaries: &self.settled_boundaries,
                 record_changes: &self.record_changes,
             },
+            cancel,
         )
     }
 
@@ -700,7 +738,14 @@ impl ContinuationCheckpoint {
     /// Decodes a checkpoint from JSON, refusing unknown fields and
     /// non-canonical encodings.
     pub fn from_json(json: &str) -> Result<Self, CanwuError> {
-        super::deserialize_current_json(json, "continuation checkpoint")
+        Self::from_json_watched(json, &RestoreCancel::never())
+    }
+
+    pub(super) fn from_json_watched(
+        json: &str,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<Self, CanwuError> {
+        super::watched_json::decode(json, "continuation checkpoint", cancel)
     }
 }
 
@@ -789,12 +834,40 @@ impl Simulation {
     /// when a seal would: a declared dependency names evidence that no
     /// longer exists or can no longer be read.
     pub fn continuation_checkpoint(&self) -> Result<(ContinuationCheckpoint, String), CanwuError> {
+        let mut checkpoint = self.continuation_frame(&RestoreCancel::never())?;
+        self.add_paged_payloads(&mut checkpoint.state);
+        checkpoint.state.initial_scenario = self.bound_initial_scenario().cloned();
+        let hash = checkpoint.compute_continuation_hash()?;
+        checkpoint.continuation_hash.clone_from(&hash);
+        Ok((checkpoint, hash))
+    }
+
+    /// The hash of the continuation checkpoint this run would write, over
+    /// what the run holds, without building the checkpoint's state.
+    fn derived_continuation_hash(&self, cancel: &RestoreCancel<'_>) -> Result<String, CanwuError> {
+        let frame = self.continuation_frame(cancel)?;
+        super::restore_stages::ended("round trip: copy the small parts");
+        let hash = frame.hash_with_state(&StateMaterial::of(&frame.state, self), cancel)?;
+        super::restore_stages::ended("round trip: hash the restored run");
+        Ok(hash)
+    }
+
+    /// The continuation checkpoint of the current state without its hash and
+    /// without the parts of its state that [`StateMaterial`] reads from the
+    /// run: the initial scenario, the knowledge, the plugin components, the
+    /// domain records, and the decisions.
+    fn continuation_frame(
+        &self,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<ContinuationCheckpoint, CanwuError> {
         self.ensure_runtime_ready()?;
         let cut = self.settled_cut()?;
         let journal_end = self.evidence_cursor()?;
-        let dependencies = self.evidence_dependencies()?;
-        let needs = self.continuation_needs(&dependencies)?;
-        let pins = self.closure_pins(&needs, &cut)?;
+        let dependencies = self.evidence_dependencies_watched(cancel)?;
+        let needs = self.continuation_needs(&dependencies, cancel)?;
+        let pins = self.closure_pins(&needs, &cut, cancel)?;
+        cancel.check()?;
+        super::restore_stages::ended("round trip: find the evidence it needs");
         let evidence = &self.state.evidence;
         let below = |count: u64, archived: u64| {
             usize::try_from(count - archived).map_err(|_| {
@@ -1014,9 +1087,10 @@ impl Simulation {
             .collect();
         pending_ingress.sort_unstable();
 
-        let mut checkpoint = ContinuationCheckpoint {
+        super::restore_stages::ended("round trip: tables and pins");
+        Ok(ContinuationCheckpoint {
             format_version: CONTINUATION_CHECKPOINT_FORMAT_VERSION,
-            state: self.checkpoint_state(),
+            state: self.checkpoint_state_frame(),
             journal_end,
             settled_cut: cut,
             boundary_head: evidence.boundary_head_hash().map(str::to_owned),
@@ -1054,10 +1128,7 @@ impl Simulation {
                 .collect(),
             record_changes: self.state.scheduler.record_changes.entries(),
             continuation_hash: String::new(),
-        };
-        let hash = checkpoint.compute_continuation_hash()?;
-        checkpoint.continuation_hash.clone_from(&hash);
-        Ok((checkpoint, hash))
+        })
     }
 }
 
@@ -1131,7 +1202,13 @@ fn check_journal_cut(
 impl ContinuationCheckpoint {
     /// Steps 1 to 3 of a restore: versions, integrity, and the shape and
     /// bounds of every part, before anything is built from it.
-    fn check_shape(&self) -> Result<(), CanwuError> {
+    /// `material_hash` is the hash of this checkpoint's material when the
+    /// caller has computed it.
+    fn check_shape(
+        &self,
+        material_hash: Option<String>,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<(), CanwuError> {
         let state = &self.state;
         if self.format_version != CONTINUATION_CHECKPOINT_FORMAT_VERSION
             || state.snapshot_format_version != super::SNAPSHOT_FORMAT_VERSION
@@ -1164,11 +1241,16 @@ impl ContinuationCheckpoint {
                 "continuation checkpoint state must not carry journal records",
             ));
         }
-        if self.compute_continuation_hash()? != self.continuation_hash {
+        let material_hash = match material_hash {
+            Some(hash) => hash,
+            None => self.compute_continuation_hash_watched(cancel)?,
+        };
+        if material_hash != self.continuation_hash {
             return Err(invalid(
                 "continuation hash does not match the checkpoint's material",
             ));
         }
+        super::restore_stages::ended("hash: compare with its own hash");
         if self
             .maintenance_root
             .as_deref()
@@ -1539,27 +1621,41 @@ impl Simulation {
 
     /// Steps 1 to 7 of a continuation restore: check the checkpoint's shape
     /// and integrity, validate its state without history, rebuild the keyed
-    /// ledger and the journal streams, build the runtime, and require it to
-    /// reproduce the checkpoint hash and commitment roots. The caller
-    /// rehydrates plugins and then checks the closure round trip.
+    /// ledger and the journal streams, and build the runtime. The checkpoint's
+    /// own hash and commitment roots come back beside it, and the runtime has
+    /// none yet. The caller rehydrates plugins, requires the runtime to
+    /// reproduce them with [`Self::reproduce_checkpoint_hash`], and then
+    /// checks the closure round trip, which fails if that call was left out.
+    /// `material_hash` is the hash of the checkpoint's material
+    /// when the caller has computed it.
     pub(super) fn restore_continuation(
         checkpoint: ContinuationCheckpoint,
-    ) -> Result<Self, CanwuError> {
-        checkpoint.check_shape()?;
-        super::validate_current_snapshot_contract(&checkpoint.state)?;
+        material_hash: Option<String>,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<(Self, CarriedCheckpointHash), CanwuError> {
+        checkpoint.check_shape(material_hash, cancel)?;
+        cancel.check()?;
+        super::validate_current_snapshot_contract(&checkpoint.state, cancel)?;
+        super::restore_stages::ended("shape: bounds and order");
         let state = &checkpoint.state;
-        super::validate_scenario_state(&super::Scenario {
-            start_time: state.now,
-            entities: state.entities.clone(),
-            world: state.world.clone(),
-            knowledge: state.knowledge.clone(),
-            domain_records: state.domain_records.clone(),
-        })?;
+        super::scenario::validate_scenario_state_parts(
+            &super::scenario::ScenarioStateParts {
+                start_time: state.now,
+                entities: &state.entities,
+                world: &state.world,
+                knowledge: &state.knowledge,
+                domain_records: &state.domain_records,
+            },
+            cancel,
+        )?;
+        super::restore_stages::ended("scenario check: validate");
         let plugins = super::PluginRegistry::from_descriptors(state.plugin_descriptors.clone())?;
-        super::validation::validate_continuation_state(state, &plugins)?;
+        let record_store = super::validation::validate_continuation_state(state, &plugins, cancel)?;
+        cancel.check()?;
         for record in &checkpoint.pinned.ingress {
             super::validation::validate_continuation_ingress(state, &plugins, record)?;
         }
+        super::restore_stages::ended("evidence: check the pinned ingress");
         let draw_times = &checkpoint.evidence_times.random_draws;
         let keyed_draws = super::random::KeyedDrawLedger::from_entries(
             state.root_seed,
@@ -1576,15 +1672,16 @@ impl Simulation {
             import_frontier(&frontiers.ingress)?,
             import_frontier(&frontiers.random_draws)?,
         ];
+        super::restore_stages::ended("evidence: draws and journal frontiers");
+        cancel.check()?;
 
-        let initial_scenario = Some(
-            state
-                .initial_scenario
-                .clone()
-                .ok_or_else(|| invalid("continuation state requires its initial scenario"))?,
-        );
+        if state.initial_scenario.is_none() {
+            return Err(invalid("continuation state requires its initial scenario"));
+        }
         let initial_domain_record_indexes =
-            super::state::InitialRecordIndex::of(initial_scenario.as_ref());
+            super::state::InitialRecordIndex::of(state.initial_scenario.as_ref());
+        super::restore_stages::ended("evidence: index the initial scenario");
+        let mut pace = cancel.pace();
         let current_domain_record_versions: PersistentOrdMap<
             Arc<super::DomainRecordRef>,
             Arc<super::CurrentDomainRecordVersion>,
@@ -1592,15 +1689,16 @@ impl Simulation {
             .current_record_versions
             .iter()
             .map(|current| {
-                (
+                pace.tick()?;
+                Ok((
                     Arc::new(current.version.record.clone()),
                     Arc::new(super::CurrentDomainRecordVersion {
                         version: current.version.clone(),
                         established_at: current.established_at,
                     }),
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, CanwuError>>()?;
         if current_domain_record_versions.len() != state.domain_records.len()
             || state.domain_records.iter().any(|record| {
                 current_domain_record_versions
@@ -1612,6 +1710,7 @@ impl Simulation {
                 "continuation current record versions do not match the live records",
             ));
         }
+        super::restore_stages::ended("evidence: index the record versions");
         let pending_ingress = checkpoint
             .pending_ingress
             .iter()
@@ -1626,7 +1725,7 @@ impl Simulation {
             .collect::<Result<BTreeSet<_>, _>>()?;
 
         let ContinuationCheckpoint {
-            state,
+            mut state,
             settled_cut,
             boundary_head,
             maintenance_root,
@@ -1700,8 +1799,13 @@ impl Simulation {
             &evidence_times.random_draws,
         ]
         .map(|runs| import_time_runs(runs));
-        let expected_checkpoint_hash = state.checkpoint_hash.clone();
-        let expected_roots = state.commitment_roots.clone();
+        // Nothing reads the state's scenario from here, so the runtime takes
+        // it instead of copying it.
+        let initial_scenario = state.initial_scenario.take();
+        let carried = CarriedCheckpointHash {
+            hash: std::mem::take(&mut state.checkpoint_hash),
+            roots: state.commitment_roots.take(),
+        };
         let mut evidence = super::state::RuntimeEvidence {
             archived: settled_cut,
             archived_boundary_head: boundary_head,
@@ -1773,7 +1877,7 @@ impl Simulation {
             pinned: pins,
             continuation_base: Some(ContinuationBase {
                 cut: settled_cut,
-                checkpoint_hash: expected_checkpoint_hash.clone(),
+                checkpoint_hash: carried.hash.clone(),
                 continuation_hash: Some(continuation_hash),
             }),
         };
@@ -1784,6 +1888,8 @@ impl Simulation {
             unadmitted.command_attempts,
             Vec::new(),
         );
+        super::restore_stages::ended("evidence: rebuild the retained part");
+        cancel.check()?;
         let mut simulation = Self::assemble_runtime(
             state,
             plugins,
@@ -1793,6 +1899,7 @@ impl Simulation {
             BTreeSet::new(),
             current_domain_record_versions,
             evidence,
+            Some(record_store),
         )?;
         simulation.state.scheduler.settled_boundaries =
             settled_boundaries.into_iter().map(Arc::new).collect();
@@ -1801,15 +1908,27 @@ impl Simulation {
         simulation.state.metadata.commitment_cache = Some(Box::new(
             super::state::RuntimeCommitmentCache::from_journals(journals),
         ));
-        simulation.refresh_checkpoint_hash()?;
-        if simulation.state.metadata.checkpoint_hash != expected_checkpoint_hash
-            || simulation.state.metadata.commitment_roots != expected_roots
+        super::restore_stages::ended("runtime: the rest");
+        Ok((simulation, carried))
+    }
+
+    /// Computes the checkpoint hash and the commitment roots of a runtime
+    /// that [`Self::restore_continuation`] built, and requires them to be the
+    /// ones its checkpoint carried.
+    pub(super) fn reproduce_checkpoint_hash(
+        &mut self,
+        carried: &CarriedCheckpointHash,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<(), CanwuError> {
+        self.refresh_checkpoint_hash_watched(cancel)?;
+        if self.state.metadata.checkpoint_hash != carried.hash
+            || self.state.metadata.commitment_roots != carried.roots
         {
             return Err(invalid(
-                "continuation state and journal frontiers do not reproduce the checkpoint hash",
+                "continuation state and journal frontiers do not reproduce the checkpoint hash after the plugins were registered",
             ));
         }
-        Ok(simulation)
+        Ok(())
     }
 
     /// The canonical form of a restored boundary ledger: consecutive settled
@@ -1851,21 +1970,24 @@ impl Simulation {
 
     /// Step 8 of a continuation restore: the checkpoint derived from the
     /// restored runtime must be the input, so the carried closure is exactly
-    /// the closure of the restored state and every part is canonical.
+    /// the closure of the restored state and every part is canonical. The
+    /// derived hash covers what the runtime holds and never the input.
     pub(super) fn verify_continuation_round_trip(
         &self,
         continuation_hash: &str,
+        cancel: &RestoreCancel<'_>,
     ) -> Result<(), CanwuError> {
         self.check_boundary_ledger_form()?;
         self.check_record_change_index_form()?;
         // A closure that cannot be derived (a cause or a declared dependency
         // beyond the journal end, say) makes the input invalid.
-        let (_, derived) = self.continuation_checkpoint().map_err(|error| {
+        let derived = self.derived_continuation_hash(cancel).map_err(|error| {
             invalid(format!(
                 "continuation checkpoint closure does not resolve: {}",
                 error.message
             ))
         })?;
+        super::restore_stages::ended("round trip: free the small parts");
         if derived != continuation_hash {
             return Err(invalid(
                 "continuation checkpoint is not the closure of the state it restores",

@@ -2,6 +2,7 @@ use super::page_store::{PagedBytes, RestoreMeter};
 use super::records::{
     PAGED_KNOWLEDGE_BODIES_DOMAIN, PAGED_KNOWLEDGE_HOLDERS_DOMAIN, PagedValueMap,
 };
+use super::restore_cancel::RestoreCancel;
 use super::state::{ArchivedCommandRequestOutcome, ArchivedIngressRequest};
 use super::{
     ADMISSION_CURSOR_FORMAT_VERSION, BoundaryReceipt, BoundaryRecord, BoundaryRequest, CanwuError,
@@ -27,6 +28,15 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread find the initial-scenario record of a current one by
+    /// the full search alone, so a test can compare it with the index.
+    pub(super) static FULL_INITIAL_SEARCH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 /// The index of a snapshot's initial-scenario records, built the first time
 /// validation resolves evidence against it and then shared with the runtime
@@ -185,6 +195,240 @@ pub struct SimulationSnapshot {
     /// Zero until the first runtime-created person.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub(super) next_person_id: u64,
+}
+
+/// The state a run would write in its continuation checkpoint, to be hashed
+/// without building that state: the large parts are read from the run, the
+/// small ones from `frame`, which
+/// [`Simulation::checkpoint_state_frame`] makes from the same run.
+///
+/// Its fields have the names, the order, and the omissions of
+/// [`SimulationSnapshot`], so both encode to the same bytes. A restore proves
+/// it each time: the hash over this value must be the one its checkpoint got
+/// from a [`SimulationSnapshot`].
+#[derive(Serialize)]
+pub(super) struct StateMaterial<'a> {
+    engine_version: &'a str,
+    snapshot_format_version: u32,
+    run_manifest: &'a Option<RunManifest>,
+    run_manifest_hash: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_configuration: &'a Option<RunConfigurationSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rebound_seat: &'a Option<super::SeatBinding>,
+    checkpoint_hash: &'a str,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    commitment_format_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commitment_roots: &'a Option<CommitmentRoots>,
+    revision_format_version: u32,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    state_revision: u64,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    replay_revision_format_version: u32,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    admission_cursor_format_version: u32,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    admitted_attempt_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    admitted_command_count: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    admitted_event_count: u64,
+    initial_time: SimTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_scenario: Option<&'a Scenario>,
+    now: SimTime,
+    plugin_registration_closed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    entities: &'a Vec<super::EntityRef>,
+    #[serde(skip_serializing_if = "legacy_world_is_empty")]
+    world: &'a WorldSnapshot,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    person_availability: &'a BTreeMap<super::PersonId, super::PersonAvailability>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    created_persons: &'a Vec<super::CreatedPerson>,
+    knowledge: &'a KnowledgeSnapshot,
+    events: &'a Vec<SimEvent>,
+    commands: &'a Vec<CommandRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    command_attempts: &'a Vec<CommandAttemptRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ingress: &'a Vec<IngressRecord>,
+    boundaries: &'a Vec<BoundaryRecord>,
+    plugin_components: ComponentList<'a>,
+    #[serde(skip_serializing_if = "RecordList::is_empty")]
+    domain_records: RecordList<'a>,
+    #[serde(skip_serializing_if = "DecisionState::is_empty")]
+    decisions: &'a DecisionState,
+    plugin_descriptors: &'a Vec<PluginDescriptor>,
+    schema: &'a SchemaRegistry,
+    root_seed: u64,
+    authority_root_seed: u64,
+    random_streams: &'a Vec<RandomStreamState>,
+    random_draws: &'a Vec<RandomDrawRecord>,
+    scheduled: &'a Vec<ScheduledRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_transition_manifests: &'a Vec<super::PendingTransitionManifest>,
+    #[serde(rename = "rng", skip_serializing_if = "Option::is_none")]
+    legacy_rng: &'a Option<DeterministicRng>,
+    next_event_id: u64,
+    next_command_id: u64,
+    #[serde(skip_serializing_if = "is_one_u64")]
+    next_command_attempt_id: u64,
+    #[serde(skip_serializing_if = "is_one_u64")]
+    next_ingress_id: u64,
+    next_boundary_id: u64,
+    next_random_draw_id: u64,
+    #[serde(skip_serializing_if = "is_one_u64")]
+    next_knowledge_record_id: u64,
+    next_schedule_sequence: u64,
+    next_correlation_id: u64,
+    #[serde(skip_serializing_if = "is_one_u64")]
+    next_decision_trace_id: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    next_person_id: u64,
+}
+
+impl<'a> StateMaterial<'a> {
+    pub(super) fn of(frame: &'a SimulationSnapshot, run: &'a Simulation) -> Self {
+        let current = &run.state.current;
+        // Every field is named, so a new one cannot be left out of the hash.
+        let SimulationSnapshot {
+            engine_version,
+            snapshot_format_version,
+            run_manifest,
+            run_manifest_hash,
+            run_configuration,
+            rebound_seat,
+            checkpoint_hash,
+            commitment_format_version,
+            commitment_roots,
+            revision_format_version,
+            state_revision,
+            replay_revision_format_version,
+            admission_cursor_format_version,
+            admitted_attempt_count,
+            admitted_command_count,
+            admitted_event_count,
+            initial_time,
+            initial_scenario: _,
+            initial_record_index: _,
+            now,
+            plugin_registration_closed,
+            entities,
+            world,
+            person_availability,
+            created_persons,
+            knowledge: _,
+            events,
+            commands,
+            command_attempts,
+            ingress,
+            boundaries,
+            plugin_components: _,
+            domain_records: _,
+            decisions: _,
+            plugin_descriptors,
+            schema,
+            root_seed,
+            authority_root_seed,
+            random_streams,
+            random_draws,
+            scheduled,
+            pending_transition_manifests,
+            legacy_rng,
+            next_event_id,
+            next_command_id,
+            next_command_attempt_id,
+            next_ingress_id,
+            next_boundary_id,
+            next_random_draw_id,
+            next_knowledge_record_id,
+            next_schedule_sequence,
+            next_correlation_id,
+            next_decision_trace_id,
+            next_person_id,
+        } = frame;
+        Self {
+            engine_version,
+            snapshot_format_version: *snapshot_format_version,
+            run_manifest,
+            run_manifest_hash,
+            run_configuration,
+            rebound_seat,
+            checkpoint_hash,
+            commitment_format_version: *commitment_format_version,
+            commitment_roots,
+            revision_format_version: *revision_format_version,
+            state_revision: *state_revision,
+            replay_revision_format_version: *replay_revision_format_version,
+            admission_cursor_format_version: *admission_cursor_format_version,
+            admitted_attempt_count: *admitted_attempt_count,
+            admitted_command_count: *admitted_command_count,
+            admitted_event_count: *admitted_event_count,
+            initial_time: *initial_time,
+            initial_scenario: run.bound_initial_scenario(),
+            now: *now,
+            plugin_registration_closed: *plugin_registration_closed,
+            entities,
+            world,
+            person_availability,
+            created_persons,
+            knowledge: &current.knowledge,
+            events,
+            commands,
+            command_attempts,
+            ingress,
+            boundaries,
+            plugin_components: ComponentList(current),
+            domain_records: RecordList(&current.domain_records),
+            decisions: &current.decisions,
+            plugin_descriptors,
+            schema,
+            root_seed: *root_seed,
+            authority_root_seed: *authority_root_seed,
+            random_streams,
+            random_draws,
+            scheduled,
+            pending_transition_manifests,
+            legacy_rng,
+            next_event_id: *next_event_id,
+            next_command_id: *next_command_id,
+            next_command_attempt_id: *next_command_attempt_id,
+            next_ingress_id: *next_ingress_id,
+            next_boundary_id: *next_boundary_id,
+            next_random_draw_id: *next_random_draw_id,
+            next_knowledge_record_id: *next_knowledge_record_id,
+            next_schedule_sequence: *next_schedule_sequence,
+            next_correlation_id: *next_correlation_id,
+            next_decision_trace_id: *next_decision_trace_id,
+            next_person_id: *next_person_id,
+        }
+    }
+}
+
+/// The run's domain records, encoded as the list a snapshot holds.
+struct RecordList<'a>(&'a super::PersistentDomainRecordStore);
+
+impl RecordList<'_> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for RecordList<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.values())
+    }
+}
+
+/// The run's plugin components, encoded as the list a snapshot holds.
+struct ComponentList<'a>(&'a super::RuntimeCurrentState);
+
+impl Serialize for ComponentList<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.plugin_components.values().map(|record| &**record))
+    }
 }
 
 /// Format of the paged-checkpoint descriptor and envelope and of the decision
@@ -2767,14 +3011,61 @@ impl CompactedSimulation {
         checkpoint: super::ContinuationCheckpoint,
         plugins: &[&dyn super::SimulationPlugin],
     ) -> Result<Self, CanwuError> {
+        Self::restore_checkpoint(checkpoint, None, plugins, &RestoreCancel::never())
+    }
+
+    /// The one path of every continuation restore. `material_hash` is the
+    /// hash of the checkpoint's material when the caller has computed it.
+    fn restore_checkpoint(
+        checkpoint: super::ContinuationCheckpoint,
+        material_hash: Option<String>,
+        plugins: &[&dyn super::SimulationPlugin],
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<Self, CanwuError> {
         let continuation_hash = checkpoint.continuation_hash.clone();
-        let mut simulation = Simulation::restore_continuation(checkpoint)?;
+        let (mut simulation, carried) =
+            Simulation::restore_continuation(checkpoint, material_hash, cancel)?;
+        super::restore_stages::ended("runtime: free what is left of the checkpoint");
         for plugin in plugins {
-            simulation.register_plugin(*plugin)?;
+            simulation.register_plugin_watched(*plugin, false, cancel)?;
         }
+        simulation.reproduce_checkpoint_hash(&carried, cancel)?;
         simulation.ensure_runtime_ready()?;
-        simulation.verify_continuation_round_trip(&continuation_hash)?;
+        simulation.verify_continuation_round_trip(&continuation_hash, cancel)?;
         simulation.into_compacted()
+    }
+
+    /// [`Self::from_continuation_checkpoint_verified`], checking `cancel`.
+    fn restore_verified(
+        checkpoint: super::ContinuationCheckpoint,
+        expected_continuation_hash: &str,
+        plugins: &[&dyn super::SimulationPlugin],
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<Self, CanwuError> {
+        let material_hash = checkpoint.compute_continuation_hash_watched(cancel)?;
+        if material_hash != expected_continuation_hash {
+            return Err(invalid_snapshot_error(
+                "continuation checkpoint does not match the stored continuation hash",
+            ));
+        }
+        super::restore_stages::ended("hash: compare with the stored hash");
+        Self::restore_checkpoint(checkpoint, Some(material_hash), plugins, cancel)
+    }
+
+    /// [`Self::from_continuation_checkpoint_json_verified`], checking
+    /// `cancel`; the result still needs [`RestoreCancel::settle`].
+    pub(super) fn restore_json_verified(
+        json: &str,
+        expected_continuation_hash: &str,
+        plugins: &[&dyn super::SimulationPlugin],
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<Self, CanwuError> {
+        Self::restore_verified(
+            super::ContinuationCheckpoint::from_json_watched(json, cancel)?,
+            expected_continuation_hash,
+            plugins,
+            cancel,
+        )
     }
 
     /// Restores a run from a continuation checkpoint only if its continuation
@@ -2786,12 +3077,12 @@ impl CompactedSimulation {
         expected_continuation_hash: &str,
         plugins: &[&dyn super::SimulationPlugin],
     ) -> Result<Self, CanwuError> {
-        if checkpoint.compute_continuation_hash()? != expected_continuation_hash {
-            return Err(invalid_snapshot_error(
-                "continuation checkpoint does not match the stored continuation hash",
-            ));
-        }
-        Self::from_continuation_checkpoint_with_plugins(checkpoint, plugins)
+        Self::restore_verified(
+            checkpoint,
+            expected_continuation_hash,
+            plugins,
+            &RestoreCancel::never(),
+        )
     }
 
     /// Restores a run from the JSON of a continuation checkpoint.
@@ -2812,11 +3103,48 @@ impl CompactedSimulation {
         expected_continuation_hash: &str,
         plugins: &[&dyn super::SimulationPlugin],
     ) -> Result<Self, CanwuError> {
-        Self::from_continuation_checkpoint_verified(
-            super::ContinuationCheckpoint::from_json(json)?,
+        Self::restore_json_verified(
+            json,
             expected_continuation_hash,
             plugins,
+            &RestoreCancel::never(),
         )
+    }
+
+    /// [`Self::from_continuation_checkpoint_json_verified`] that the host can
+    /// stop. A restore of a large run takes many seconds; setting `cancel` to
+    /// `true`, usually from another thread, asks it to end.
+    ///
+    /// The restore checks the flag throughout and starts no other work once a
+    /// check sees it; it then frees what it had built and returns
+    /// [`ErrorCode::RestoreCancelled`]. Freeing a large run takes time too, so
+    /// the call returns some time after its work has stopped. It leaves
+    /// nothing behind, and the same checkpoint restores later, once the host
+    /// has set the flag back to `false`: the restore never clears it. The
+    /// error comes back only if a check saw the flag; when none did, a damaged
+    /// checkpoint fails as it does without a flag. When the flag is set as the
+    /// restore ends, either result may come back.
+    ///
+    /// Pass `json` exactly as [`super::ContinuationCheckpoint::to_json`]
+    /// wrote it. Text in another form (indented or reordered, say) still
+    /// restores, but through a slower general path that checks the flag only
+    /// between its steps, whose longest took 2.7 seconds on Canwu 0.34.0 for
+    /// 200 MB of JSON, and nothing tells the host which path its text took. A
+    /// plugin's own activation check also runs to its end unless the plugin
+    /// calls [`super::PluginActivationContext::check_cancelled`].
+    pub fn from_continuation_checkpoint_json_verified_cancellable(
+        json: &str,
+        expected_continuation_hash: &str,
+        plugins: &[&dyn super::SimulationPlugin],
+        cancel: &AtomicBool,
+    ) -> Result<Self, CanwuError> {
+        let cancel = RestoreCancel::watching(cancel);
+        cancel.settle(Self::restore_json_verified(
+            json,
+            expected_continuation_hash,
+            plugins,
+            &cancel,
+        ))
     }
 
     /// Clones the retained evidence tail after `start`. Caller-owned sealed
@@ -3692,16 +4020,27 @@ impl Simulation {
     }
 
     pub(super) fn evidence_dependencies(&self) -> Result<Vec<EvidenceDependency>, CanwuError> {
+        self.evidence_dependencies_watched(&RestoreCancel::never())
+    }
+
+    /// [`Self::evidence_dependencies`], checking `cancel` as it goes.
+    pub(super) fn evidence_dependencies_watched(
+        &self,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<Vec<EvidenceDependency>, CanwuError> {
+        let mut pace = cancel.pace();
         let mut dependencies = BTreeMap::new();
         let identity = EvidenceRequirement::IdentityOnly;
 
         for body in self.state.current.knowledge.records.bodies() {
+            pace.tick()?;
             for reference in &body.origin.evidence {
                 promote_dependency(&mut dependencies, reference.clone(), identity);
             }
         }
 
         for record in self.state.current.domain_records.values() {
+            pace.tick()?;
             let schema = self
                 .plugins
                 .record_schemas
@@ -3734,6 +4073,10 @@ impl Simulation {
                         ),
                     )
                 })?;
+            // Such a record is looked up in the whole initial scenario below.
+            if version.established_by == DomainRecordVersionSource::InitialScenario {
+                cancel.check()?;
+            }
             if !matches!(
                 version.established_by,
                 DomainRecordVersionSource::InitialScenario
@@ -3743,11 +4086,7 @@ impl Simulation {
                     EvidenceRef::DomainRecordVersion(version.clone()),
                     identity,
                 );
-            } else if !self.bound_initial_scenario().is_some_and(|scenario| {
-                scenario.domain_records.iter().any(|initial| {
-                    initial.reference == record.reference && initial.version == record.version
-                })
-            }) {
+            } else if !self.initial_scenario_holds(record, version) {
                 return Err(CanwuError::new(
                     ErrorCode::ArchiveNotReady,
                     format!(
@@ -3858,6 +4197,43 @@ impl Simulation {
                 requirement,
             })
             .collect())
+    }
+
+    /// Whether the initial scenario holds `record`, whose current version is
+    /// `version`, at its version.
+    ///
+    /// The index only says where to look: the scenario record it names must
+    /// be this one. A miss is settled by a scan, so an index that does not
+    /// fit the scenario costs time and never changes the answer.
+    pub(super) fn initial_scenario_holds(
+        &self,
+        record: &DomainRecord,
+        version: &DomainRecordVersionRef,
+    ) -> bool {
+        #[cfg(test)]
+        if FULL_INITIAL_SEARCH.get() {
+            return self.initial_scenario_holds_by_full_search(record);
+        }
+        let scenario = self.bound_initial_scenario();
+        let is_record = |initial: &DomainRecord| {
+            initial.reference == record.reference && initial.version == record.version
+        };
+        self.state
+            .metadata
+            .initial_domain_record_indexes
+            .version(scenario, version)
+            .is_some_and(is_record)
+            || scenario.is_some_and(|scenario| scenario.domain_records.iter().any(is_record))
+    }
+
+    /// [`Self::initial_scenario_holds`] as it was before the index.
+    #[cfg(test)]
+    pub(super) fn initial_scenario_holds_by_full_search(&self, record: &DomainRecord) -> bool {
+        self.bound_initial_scenario().is_some_and(|scenario| {
+            scenario.domain_records.iter().any(|initial| {
+                initial.reference == record.reference && initial.version == record.version
+            })
+        })
     }
 
     /// Whether the runtime holds the payload of a piece of evidence: a
@@ -4049,8 +4425,9 @@ impl Simulation {
             return Ok(None);
         }
         let dependencies = self.evidence_dependencies()?;
-        let needs = self.continuation_needs(&dependencies)?;
-        let pins = self.closure_pins(&needs, &cut)?;
+        let never = RestoreCancel::never();
+        let needs = self.continuation_needs(&dependencies, &never)?;
+        let pins = self.closure_pins(&needs, &cut, &never)?;
         let settled = |count: u64, archived: u64| {
             usize::try_from(count - archived)
                 .map_err(|_| invalid_snapshot_error("sealed journal slice exceeds platform range"))
@@ -4240,6 +4617,40 @@ impl Simulation {
         &self,
         include_paged_payloads: bool,
     ) -> SimulationSnapshot {
+        let mut state = self.checkpoint_state_frame();
+        state.initial_scenario = self.bound_initial_scenario().cloned();
+        if include_paged_payloads {
+            self.add_paged_payloads(&mut state);
+        } else {
+            state.knowledge.actors = self.state.current.knowledge.actors.clone();
+            state.plugin_components = self.plugin_component_records();
+        }
+        state
+    }
+
+    /// Fills the parts of `state` that a paged checkpoint keeps in pages of
+    /// their own, and the plugin components.
+    pub(super) fn add_paged_payloads(&self, state: &mut SimulationSnapshot) {
+        let current = &self.state.current;
+        state.knowledge = KnowledgeSnapshot::clone(&current.knowledge);
+        state.plugin_components = self.plugin_component_records();
+        state.domain_records = current.domain_records.values().cloned().collect();
+        state.decisions = current.decisions.clone();
+    }
+
+    fn plugin_component_records(&self) -> Vec<PluginComponentRecord> {
+        self.state
+            .current
+            .plugin_components
+            .values()
+            .map(|record| PluginComponentRecord::clone(record))
+            .collect()
+    }
+
+    /// The current state without its large parts: the initial scenario, the
+    /// knowledge, the plugin components, the domain records, and the
+    /// decisions. [`StateMaterial`] reads those from the run instead.
+    pub(super) fn checkpoint_state_frame(&self) -> SimulationSnapshot {
         SimulationSnapshot {
             engine_version: ENGINE_VERSION.to_owned(),
             snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
@@ -4258,7 +4669,7 @@ impl Simulation {
             admitted_command_count: self.state.counters.admitted_command_count,
             admitted_event_count: self.state.counters.admitted_event_count,
             initial_time: self.state.scheduler.initial_time,
-            initial_scenario: self.bound_initial_scenario().cloned(),
+            initial_scenario: None,
             initial_record_index: InitialRecordIndexCache::seeded(Arc::clone(
                 &self.state.metadata.initial_domain_record_indexes,
             )),
@@ -4274,41 +4685,15 @@ impl Simulation {
                 .map(|(person, availability)| (*person, availability.clone()))
                 .collect(),
             created_persons: self.state.current.created_persons.iter().cloned().collect(),
-            knowledge: if include_paged_payloads {
-                KnowledgeSnapshot::clone(&self.state.current.knowledge)
-            } else {
-                KnowledgeSnapshot {
-                    actors: self.state.current.knowledge.actors.clone(),
-                    records: HolderLedgers::new(),
-                }
-            },
+            knowledge: KnowledgeSnapshot::default(),
             events: Vec::new(),
             commands: Vec::new(),
             command_attempts: Vec::new(),
             ingress: Vec::new(),
             boundaries: Vec::new(),
-            plugin_components: self
-                .state
-                .current
-                .plugin_components
-                .values()
-                .map(|record| PluginComponentRecord::clone(record))
-                .collect(),
-            domain_records: if include_paged_payloads {
-                self.state
-                    .current
-                    .domain_records
-                    .values()
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            decisions: if include_paged_payloads {
-                self.state.current.decisions.clone()
-            } else {
-                DecisionState::default()
-            },
+            plugin_components: Vec::new(),
+            domain_records: Vec::new(),
+            decisions: DecisionState::default(),
             plugin_descriptors: self.plugins.descriptors().cloned().collect(),
             schema: self.schema.clone(),
             root_seed: self.state.current.root_seed,

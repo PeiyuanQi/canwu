@@ -4,6 +4,10 @@
 //! supported API: applications must never enable it. It shadows every
 //! [`Canwu`] with a compact run that seals and releases its evidence in turn,
 //! and panics on any divergence.
+//!
+//! The `restore-stages` feature is a measuring aid for the performance
+//! harness, and applications must never enable it either. It names each stage
+//! of a continuation restore as the stage ends.
 
 #![allow(clippy::missing_errors_doc, clippy::module_name_repetitions)]
 
@@ -168,6 +172,11 @@ pub use canwu_sim::{
     MAX_RETAINED_BOUNDARY_PROFILES, MAX_RETAINED_PLUGIN_HOST_DIAGNOSTICS, PluginHostDiagnostic,
     PluginHostDiagnostics,
 };
+// The stages of a continuation restore, for the performance harness (gap
+// G-148).
+#[cfg(feature = "restore-stages")]
+#[doc(hidden)]
+pub use canwu_sim::observe_restore_stages;
 // An operation-keyed draw with the ID of its draw evidence (gap G-51).
 pub use canwu_sim::RandomOperationDraw;
 // Host calendar marks on calendar boundaries and keyed-draw retirement
@@ -201,6 +210,7 @@ pub use canwu_transport::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Main in-process API. All returned world values are detached snapshots.
 ///
@@ -2627,6 +2637,64 @@ impl CompactedCanwu {
                 expected_continuation_hash,
                 plugins,
             )?,
+        })
+    }
+
+    /// [`Self::from_continuation_checkpoint_json_verified`] that the host can
+    /// stop. A restore of a large run takes many seconds; setting `cancel` to
+    /// `true`, usually from another thread, asks it to end.
+    ///
+    /// The restore checks the flag throughout and starts no other work once a
+    /// check sees it; it then frees what it had built and returns
+    /// [`ErrorCode::RestoreCancelled`]. Freeing a large run takes time too, so
+    /// the call returns some time after its work has stopped. It leaves
+    /// nothing behind, and the same checkpoint restores later, once the host
+    /// has set the flag back to `false`: the restore never clears it. The
+    /// error comes back only if a check saw the flag; when none did, a damaged
+    /// checkpoint fails as it does without a flag. When the flag is set as the
+    /// restore ends, either result may come back.
+    ///
+    /// Pass `json` exactly as [`ContinuationCheckpoint::to_json`]
+    /// wrote it. Text in another form (indented or reordered, say) still
+    /// restores, but through a slower general path that checks the flag only
+    /// between its steps, whose longest took 2.7 seconds on Canwu 0.34.0 for
+    /// 200 MB of JSON, and nothing tells the host which path its text took. A
+    /// plugin's own activation check also runs to its end unless the plugin
+    /// calls [`PluginActivationContext::check_cancelled`].
+    ///
+    /// ```
+    /// use canwu_api::{Canwu, CompactedCanwu, ErrorCode};
+    /// use std::sync::atomic::AtomicBool;
+    ///
+    /// let canwu = Canwu::demo(42)?;
+    /// let (checkpoint, hash) = canwu.continuation_checkpoint()?;
+    /// let json = checkpoint.to_json()?;
+    ///
+    /// // The player left the load screen before the run was ready.
+    /// let cancel = AtomicBool::new(true);
+    /// let stopped = CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable(
+    ///     &json,
+    ///     &hash,
+    ///     &[],
+    ///     &cancel,
+    /// );
+    /// assert!(stopped.is_err_and(|error| error.code == ErrorCode::RestoreCancelled));
+    /// # Ok::<(), canwu_api::CanwuError>(())
+    /// ```
+    pub fn from_continuation_checkpoint_json_verified_cancellable(
+        json: &str,
+        expected_continuation_hash: &str,
+        plugins: &[&dyn SimulationPlugin],
+        cancel: &AtomicBool,
+    ) -> Result<Self, CanwuError> {
+        Ok(Self {
+            simulation:
+                CompactedSimulation::from_continuation_checkpoint_json_verified_cancellable(
+                    json,
+                    expected_continuation_hash,
+                    plugins,
+                    cancel,
+                )?,
         })
     }
 

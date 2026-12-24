@@ -3209,7 +3209,7 @@ impl ResourceState {
         // fast path, settled or taken back, the running byte count equals
         // the split copy's (debug builds).
         #[cfg(any(debug_assertions, test))]
-        if fast && settled.is_ok() {
+        if fast && settled.is_ok() && !crate::settle::release_compares() {
             self.assert_running_root_bytes();
             // And the reservation tally a read of every reservation (G-145).
             self.assert_reserved_tally();
@@ -3440,11 +3440,15 @@ impl ResourceState {
         } else {
             self.add_hot_candidate(outcome.sequence, outcome_key)?;
         }
+        #[cfg(test)]
+        crate::settle::switch::stop_midway(&outcome.operation_key)?;
         self.undo.outcomes.insert(
             &mut self.outcomes,
             outcome.operation_key.clone(),
             outcome.clone(),
         );
+        #[cfg(test)]
+        crate::settle::switch::stop_recorded(&outcome.operation_key)?;
         if status == ResourceOperationStatus::Applied
             && !matches!(
                 request,
@@ -4486,11 +4490,14 @@ impl ResourceState {
                     )
                     .take(request.candidate_limit.saturating_add(1))
                     .collect();
-                    debug_assert_eq!(
-                        indexed,
-                        scanned(),
-                        "the requester index chose other allocation candidates"
-                    );
+                    #[cfg(debug_assertions)]
+                    if !crate::settle::release_compares() {
+                        assert_eq!(
+                            indexed,
+                            scanned(),
+                            "the requester index chose other allocation candidates"
+                        );
+                    }
                     indexed
                 }
                 None => scanned(),
@@ -4539,7 +4546,7 @@ impl ResourceState {
         // keeps what this pass reserves on top.
         let tallied = self.sync_reserved_tally()?;
         #[cfg(any(debug_assertions, test))]
-        if tallied {
+        if tallied && !crate::settle::release_compares() {
             self.assert_reserved_tally();
         }
         let mut active_allocation_count = match self.undo.tally.as_deref() {
@@ -4736,9 +4743,9 @@ impl ResourceState {
         // What the requester's open demands still need: on the fast path,
         // with its demands indexed (G-142), from its own demands (G-145),
         // the same set the pass over every demand selects. The fallback
-        // (`Named`) and every other path read every demand, as 0.33.0 did,
-        // so a fault of the index cannot reach the fallback's remainder
-        // (CM Design, fix round 1).
+        // (`Named`) and every other path read every demand, here and for
+        // their candidates (G-146), so a fault of the index cannot reach
+        // them.
         let open_remainder = |demands: &mut dyn Iterator<Item = &ResourceDemand>| {
             demands
                 .filter(|demand| {
@@ -4753,10 +4760,7 @@ impl ResourceState {
                         .ok_or(ResourceError::Overflow)
                 })
         };
-        let fast = self.settling.checks == crate::settle::OperationChecks::Limits;
-        let own_demands = requester
-            .filter(|_| fast)
-            .and_then(|requester| self.indexed_requester_demands(requester));
+        let own_demands = requester.and_then(|requester| self.indexed_requester_demands(requester));
         let remainder = match own_demands {
             Some(demands) => {
                 let indexed = open_remainder(&mut demands.into_iter());
@@ -4767,11 +4771,14 @@ impl ResourceState {
                 #[cfg(test)]
                 let indexed = indexed
                     .map(|remainder| remainder + crate::settle::switch::requester_index_poison());
-                debug_assert_eq!(
-                    indexed.as_ref().ok(),
-                    open_remainder(&mut self.demands.values()).as_ref().ok(),
-                    "the requester index gave another allocation remainder"
-                );
+                #[cfg(debug_assertions)]
+                if !crate::settle::release_compares() {
+                    assert_eq!(
+                        indexed.as_ref().ok(),
+                        open_remainder(&mut self.demands.values()).as_ref().ok(),
+                        "the requester index gave another allocation remainder"
+                    );
+                }
                 indexed
             }
             None => open_remainder(&mut self.demands.values()),
@@ -8528,11 +8535,14 @@ impl ResourceState {
                         |demand| demand.expires_at,
                     );
                     indexed.truncate(candidate_limit.saturating_add(1));
-                    debug_assert_eq!(
-                        indexed,
-                        scanned(),
-                        "the requester index chose other expiring demands"
-                    );
+                    #[cfg(debug_assertions)]
+                    if !crate::settle::release_compares() {
+                        assert_eq!(
+                            indexed,
+                            scanned(),
+                            "the requester index chose other expiring demands"
+                        );
+                    }
                     indexed
                 }
                 None => scanned(),

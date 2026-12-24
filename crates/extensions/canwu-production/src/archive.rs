@@ -2400,7 +2400,6 @@ fn validate_terminal_execution_archive_record(
             validate_archived_operation_outcome(outcome).is_err()
                 || !(outcome_matches_execution(outcome, order, execution)
                     || outcome_matches_lease(outcome, &acquisition.id, &order.holder))
-                || outcome.settled_at > record.terminal_at
                 || match outcome.disposition {
                     crate::ProductionOperationDisposition::Applied
                     | crate::ProductionOperationDisposition::Duplicate => {
@@ -2791,7 +2790,6 @@ fn validate_facility_project_archive_record(
                         &project.completion_certificate.acquisition,
                         &project.holder,
                     ))
-                || outcome.settled_at > record.terminal_at
                 || match outcome.disposition {
                     crate::ProductionOperationDisposition::Applied
                     | crate::ProductionOperationDisposition::Duplicate => {

@@ -110,6 +110,12 @@ pub enum ErrorCode {
     /// that trusts the checkpoint restores it again with a larger budget,
     /// such as the checkpoint's `assembled_bytes`.
     RestoreBudgetExceeded,
+    /// The caller of a cancellable restore set its flag before the restore
+    /// was complete
+    /// ([`crate::CompactedSimulation::from_continuation_checkpoint_json_verified_cancellable`]).
+    /// Nothing was restored, and it says nothing about the checkpoint: the
+    /// same restore can be started again.
+    RestoreCancelled,
     SimulationRevisionConflict,
     SimulationTimeConflict,
     StaleSealToken,
@@ -252,6 +258,7 @@ const fn error_code_name(code: &ErrorCode) -> &'static str {
         ErrorCode::ReplayMismatch => "replay_mismatch",
         ErrorCode::ReplayEnvironmentMismatch => "replay_environment_mismatch",
         ErrorCode::RestoreBudgetExceeded => "restore_budget_exceeded",
+        ErrorCode::RestoreCancelled => "restore_cancelled",
         ErrorCode::SimulationRevisionConflict => "simulation_revision_conflict",
         ErrorCode::SimulationTimeConflict => "simulation_time_conflict",
         ErrorCode::StaleSealToken => "stale_seal_token",

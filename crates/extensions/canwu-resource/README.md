@@ -46,7 +46,7 @@ resource simulation:
 
 ```toml
 [dependencies]
-canwu-resource = { version = "=0.34.0", optional = true }
+canwu-resource = { version = "=0.35.0", optional = true }
 
 [features]
 resource = ["dep:canwu-resource"]
@@ -1069,7 +1069,8 @@ The plugin first tries the fast path:
 Recorded results, state, formats, and `RESOURCE_SEMANTIC_HASH` are unchanged.
 If the fast attempt fails in any way, the plugin settles the boundary again
 from its start state on the per-operation path: the whole validation after
-every operation, nothing moved aside. That result is the boundary's, and a
+every operation, nothing moved aside, and, since 0.35.0, no requester index,
+so that a fault of the index cannot reach it. That result is the boundary's, and a
 failure names the operation that broke an invariant ("resource operation
 `<key>` broke a resource invariant: …"). The per-operation path is production
 code. Valid input never reaches it.
@@ -1103,9 +1104,12 @@ for fallback in canwu_resource::resource_settle_fallbacks(diagnostics) {
   and a release build reports the end-of-boundary validation.
 - Since 0.34.0 every build checks the running byte count before discarding
   it during settlement and checks any retained count after validation.
-  The reference size comes from encoding a copy of the root. A difference ends the fast attempt like any other failure, and
-  `fast_attempt` then reads "the running byte count (…) differs from the
-  encoded root's (…)". The fallback keeps the whole-root copy and the
+  The reference size comes from encoding a copy of the root. A difference
+  ends the fast attempt like any other failure, and `fast_attempt` then reads
+  "the running byte count (…) differs from the encoded root's (…)". Since
+  0.35.0 the count is also checked when the boundary changes nothing, and when
+  the attempt fails for another reason before that check: the difference then
+  follows that reason in `fast_attempt`, after "; ". The fallback keeps the whole-root copy and the
   copy-based count, as does the public `ResourceState::apply_operation`.
 
 Since 0.34.0 one cause of a fallback is also counted by itself. Every build
@@ -1128,6 +1132,17 @@ A quiet run has none, and any one is a stop for review: report it as an
 engine fault. Like the fallback count it is the run's own, is never saved,
 and is exact while `uncounted()` is 0, so add it up across forks and replaced
 runs. The constant's rustdoc says exactly which differences are counted.
+
+Since 0.35.0 the requester index is checked the same way. The fast path
+chooses an allocation's candidates from it, so every build compares it with
+the demands once per boundary, after the boundary's last read of it or just
+before the fallback. A difference falls back and leaves
+`RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC`
+(`canwu.resource.settle_index_mismatch.v1`, the same JSON object), which a
+host counts and treats as the tally's. A difference that is gone before the
+compare isn't caught, even when a pass read the index in between: a later
+write corrected it, or the demand it concerned left the root. A debug build,
+which compares at every read, catches it.
 
 Known limits. In a release build only, a broken invariant that a later
 operation of the same boundary repairs commits if no operation in between

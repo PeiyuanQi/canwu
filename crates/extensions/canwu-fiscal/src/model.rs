@@ -1,4 +1,5 @@
 use crate::PLUGIN_NAME;
+use crate::records::Watch;
 use canwu_api::{
     CanwuError, DomainRecord, DomainRecordClass, DomainRecordDraft, DomainRecordKind,
     DomainRecordLifecycle, DomainRecordType, DomainRecordVersionRef, DomainRecordVersionSource,
@@ -4928,8 +4929,16 @@ impl FiscalState {
     /// office, ledger, jurisdiction, and observer, as settlement checks every
     /// record it writes), and every invariant across records, derived fields
     /// included.
-    #[allow(clippy::too_many_lines)]
     pub fn validate(&self, catalog: &CompiledFiscalCatalog) -> Result<(), CanwuError> {
+        self.validate_watched(catalog, &mut Watch::never())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn validate_watched(
+        &self,
+        catalog: &CompiledFiscalCatalog,
+        watch: &mut Watch<'_>,
+    ) -> Result<(), CanwuError> {
         validate_root(&self.root, catalog)?;
         self.archive.validate()?;
         // Only applied commits are stamped, and only while the root keeps a
@@ -4952,6 +4961,7 @@ impl FiscalState {
         let mut bindings = BTreeSet::new();
         let mut proposals = BTreeSet::new();
         for (key, office) in &self.offices {
+            watch.tick()?;
             if *key != fiscal_office_key(&office.institution) {
                 return Err(invalid("a fiscal office is not keyed by its institution"));
             }
@@ -5002,6 +5012,7 @@ impl FiscalState {
             }
         }
         for (key, ledger) in &self.ledgers {
+            watch.tick()?;
             validate_identifier(key, "scope binding")?;
             if *key != ledger.scope.id {
                 return Err(invalid("scope binding map key does not match its value"));
@@ -5017,8 +5028,9 @@ impl FiscalState {
                 )));
             }
         }
-        self.validate_settled()?;
+        self.validate_settled(watch)?;
         for (key, jurisdiction) in &self.jurisdictions {
+            watch.tick()?;
             if *key != jurisdiction.region_id {
                 return Err(invalid(
                     "fiscal jurisdiction map key does not match its value",
@@ -5077,7 +5089,7 @@ impl FiscalState {
             }
         }
         validate_report_schedule(&self.report_schedule)?;
-        self.validate_derived(catalog)?;
+        self.validate_derived(catalog, watch)?;
         if self
             .authority_bindings()
             .filter_map(|binding| binding.authority_basis.as_ref())
@@ -5111,11 +5123,12 @@ impl FiscalState {
     /// operations settling at most one receipt of the scope, hot or settled;
     /// and every audit finding's target in its book, hot or settled.
     #[allow(clippy::too_many_lines)]
-    fn validate_settled(&self) -> Result<(), CanwuError> {
+    fn validate_settled(&self, watch: &mut Watch<'_>) -> Result<(), CanwuError> {
         type Figures = BTreeMap<(String, String), BTreeMap<String, FiscalSettledFigures>>;
         let mut figures: Figures = BTreeMap::new();
         let mut targets = BTreeSet::<(&str, &str, &str)>::new();
         for (key, bucket) in &self.settled {
+            watch.tick()?;
             validate_settled_bucket(bucket)?;
             if *key != crate::records::settled_bucket_id(&bucket.scope, bucket.bucket) {
                 return Err(invalid(
@@ -5157,6 +5170,7 @@ impl FiscalState {
             }
         }
         for (scope, ledger) in &self.ledgers {
+            watch.tick()?;
             for (cycle, book) in &ledger.books {
                 let expected = figures
                     .remove(&(scope.clone(), cycle.clone()))
@@ -5238,9 +5252,18 @@ impl FiscalState {
     /// ledgers' offices and ranks, the jurisdictions' counts and candidates
     /// (their evaluation times aside), the observers' rows, and the root's
     /// queue pages.
-    fn validate_derived(&self, catalog: &CompiledFiscalCatalog) -> Result<(), CanwuError> {
+    ///
+    /// The copy of the state and each pass over it are long on a large world,
+    /// so `watch` is asked between them.
+    fn validate_derived(
+        &self,
+        catalog: &CompiledFiscalCatalog,
+        watch: &Watch<'_>,
+    ) -> Result<(), CanwuError> {
         let mut derived = self.clone();
-        derived.recompute_derived_fields(catalog, None);
+        watch.check()?;
+        derived.recompute_derived_fields(catalog, None, watch)?;
+        watch.check()?;
         let unequal =
             |what: &str| invalid(format!("fiscal {what} differ from what the state derives"));
         for (key, office) in &self.offices {
@@ -5344,12 +5367,18 @@ impl FiscalState {
         at: SimTime,
     ) -> Result<(), CanwuError> {
         self.move_out_settled()?;
-        self.recompute_derived_fields(catalog, Some(at));
-        Ok(())
+        self.recompute_derived_fields(catalog, Some(at), &Watch::never())
     }
 
+    /// Fails only when `watch` sees a cancel, and then leaves the derived
+    /// fields half done.
     #[allow(clippy::too_many_lines)]
-    fn recompute_derived_fields(&mut self, catalog: &CompiledFiscalCatalog, at: Option<SimTime>) {
+    fn recompute_derived_fields(
+        &mut self,
+        catalog: &CompiledFiscalCatalog,
+        at: Option<SimTime>,
+        watch: &Watch<'_>,
+    ) -> Result<(), CanwuError> {
         let institutions: Vec<EntityRef> = self
             .ledgers
             .values()
@@ -5385,7 +5414,9 @@ impl FiscalState {
                 office.mechanisms.insert(ledger.scope.mechanism);
             }
         }
+        watch.check()?;
         self.recompute_offices();
+        watch.check()?;
         // Jurisdictions.
         for ledger in self.ledgers.values() {
             self.jurisdictions
@@ -5413,6 +5444,7 @@ impl FiscalState {
                 1,
             );
         }
+        watch.check()?;
         let context = self.root.historical_context.clone();
         for jurisdiction in self.jurisdictions.values_mut() {
             let candidates = crate::derive::jurisdiction_candidates(
@@ -5423,6 +5455,7 @@ impl FiscalState {
             );
             jurisdiction.transition_candidates = candidates;
         }
+        watch.check()?;
         // Observer rows.
         for observer in self.observers.values_mut() {
             let granularity = observer.binding.granularity;
@@ -5486,6 +5519,7 @@ impl FiscalState {
             self.root.parked_cursor = None;
         }
         self.report_schedule = schedule;
+        Ok(())
     }
 }
 

@@ -23,7 +23,7 @@ Work from the Canwu repository root. Read `AGENTS.md`, `CONTRIBUTING.md`,
    `benchmarks/performance-harness` so each lockfile follows. Canwu crates
    depend only on the exact same version of each other.
 3. Confirm the root `LICENSE` contains the unmodified Apache License 2.0 and
-   `NOTICE` identifies Canwu and Peiyuan Qi without unresolved placeholders.
+   `NOTICE` identifies Canwu and the Canwu project without unresolved placeholders.
 4. Confirm every first-party crate inherits the workspace `Apache-2.0` SPDX
    expression and packages byte-for-byte copies of the root `LICENSE` and
    `NOTICE`. Confirm separately distributable website and agent-plugin bundles
@@ -90,6 +90,7 @@ cargo test --locked --manifest-path benchmarks/performance-harness/Cargo.toml --
 cargo test --release --locked --workspace -- --ignored
 cargo clippy --locked --workspace --all-targets --features canwu-api/continuation-gate,canwu-technology/continuation-gate -- -D warnings
 cargo test --locked --workspace --features canwu-api/continuation-gate,canwu-technology/continuation-gate
+cargo clippy --locked -p canwu-sim -p canwu-api --all-targets --features canwu-api/restore-stages -- -D warnings
 ```
 
 - `RUSTDOCFLAGS=-Dwarnings` makes any rustdoc warning fail the doc build.
@@ -97,16 +98,19 @@ cargo test --locked --workspace --features canwu-api/continuation-gate,canwu-tec
   shows. An example that does not build or run holds the release. Compare
   each value a page prints (checkpoint hashes, counts, ids, tables) with the
   release run's output, and correct the page from that output where they
-  differ. Together they take about 20 minutes on a warm compile cache, most
-  of it `uncertainty_resolution` (about 12 minutes in a debug build) and
-  `grain_loop` (about 4).
+  differ. Together they take about 5 minutes on a warm compile cache, about
+  half of it `grain_loop` (2 min 43 s on 2026-12-24).
 - `+1.88.0` proves the `rust-version` that the workspace declares; install it
   with `rustup toolchain install 1.88.0 --profile minimal`, and move it
   whenever `rust-version` moves.
-- `--ignored` runs the `#[ignore]` release-only scale tests, which take minutes
-  in a debug build: the 65,537-action fiscal boundary and the two law scale
-  probes. With the release build it takes about 15 minutes, most of it the
-  million-candidate law probe.
+- `--ignored` runs the `#[ignore]` release-only tests, among them the
+  65,537-action fiscal boundary and the two law scale probes. Without the
+  million-candidate law probe it takes about 22 minutes, release build
+  included. That probe needs a machine with more than 32 GB of memory: it
+  took a 32 GB machine to 96.9 %. Since 0.35.0 it also runs
+  `the_index_compare_costs` (`canwu-resource`), a measurement that prints
+  what the settle compares cost at 512 and 2,048 demands and asserts
+  nothing about time.
 - The continuation gate, the `continuation-gate` feature of `canwu-api`, is a
   release test that CI and applications never enable. It shadows every
   `Canwu` in every workspace test with a compact run that seals and releases
@@ -122,7 +126,11 @@ cargo test --locked --workspace --features canwu-api/continuation-gate,canwu-tec
   declares evidence after its seal) and
   `a_noncanonical_payload_continuation_is_refused_on_both_handles`
   (`canwu-technology`, whose scenario record names a version only boundary 2
-  creates). It takes about 50 minutes.
+  creates). It took 2 hours 12 minutes for 0.34.0.
+- The last Clippy line lints `canwu-sim` and `canwu-api` with the
+  `restore-stages` feature on (0.35.0). It is a measuring aid for the
+  performance harness that CI and applications never enable, so no other
+  listed command lints the code behind it in those two crates.
 
 Any failure blocks the release. Fix it in the release change set, then rerun
 the failing command and every check above that the fix affects.

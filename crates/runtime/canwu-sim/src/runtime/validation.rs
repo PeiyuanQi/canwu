@@ -7,6 +7,8 @@ use super::event_payloads::{
 use super::ingress::{
     PluginIngressIssuer, plugin_ingress_cancellation_authorized, valid_ingress_cancellation_reason,
 };
+use super::restore_cancel::RestoreCancel;
+use super::scenario::scenario_is_canonical;
 use super::{
     ADMISSION_CURSOR_FORMAT_VERSION, ArmyId, BoundaryDirective, BoundaryDomainEntityCuts,
     BoundaryEmissionKind, BoundaryId, BoundaryPhase, BoundaryProposal, BoundaryRecord,
@@ -20,19 +22,20 @@ use super::{
     DomainRecordRef, DomainRecordVersionRef, DomainRecordVersionSource, EntityRef, ErrorCode,
     EventId, EvidenceRef, GENESIS_BOUNDARY_HASH, IngressClass, IngressId, IngressPayload,
     IngressQueueKey, IngressRecord, InteractionPolicy, Issuer, KnowledgeHolderPolicy,
-    KnowledgeHolderRef, KnowledgeSupersession, LetterStatus, PersistedAdmissionCursors, PersonId,
-    PluginComponentKey, PluginComponentRecord, PluginIngressTarget, PluginRegistry,
-    RandomAlgorithm, RandomDrawAddress, RandomDrawId, RandomDrawOutcome, RandomDrawProducer,
-    RandomDrawRecord, RandomOperationTarget, ReservationAllocation, ReservationDisposition,
-    ReservationPoolKey, ReservationRequestRecord, RunConfigurationSnapshot, RunManifest,
-    RuntimeCurrentState, RuntimeState, STATE_REVISION_FORMAT_VERSION, ScheduleKey, ScheduledAction,
-    SimDuration, SimEvent, SimulationSnapshot, StateVisibility, SystemCadence, SystemDirective,
-    WorldSnapshot, authoritative_revision_count, base_schema, boundaries_before_attempts,
+    KnowledgeHolderRef, KnowledgeSupersession, LetterStatus, PersistedAdmissionCursors,
+    PersistentDomainRecordStore, PersonId, PluginComponentKey, PluginComponentRecord,
+    PluginIngressTarget, PluginRegistry, RandomAlgorithm, RandomDrawAddress, RandomDrawId,
+    RandomDrawOutcome, RandomDrawProducer, RandomDrawRecord, RandomOperationTarget,
+    ReservationAllocation, ReservationDisposition, ReservationPoolKey, ReservationRequestRecord,
+    RunConfigurationSnapshot, RunManifest, RuntimeCurrentState, RuntimeState,
+    STATE_REVISION_FORMAT_VERSION, ScheduleKey, ScheduledAction, SimDuration, SimEvent,
+    SimulationSnapshot, StateVisibility, SystemCadence, SystemDirective, WorldSnapshot,
+    authoritative_revision_count, base_schema, boundaries_before_attempts,
     boundary_has_event_ingress, boundary_record_system_due, boundary_state_hash_format,
-    boundary_write_stage, canonical_hash, canonical_text, canonicalize_scenario,
-    commitment_roots_are_canonical, component_key, compute_boundary_hash_with,
-    domain_record_commit_stage, invalid_snapshot, invalid_snapshot_error, is_canonical_hash,
-    is_domain_record_state, is_expected_command_rejection, maintenance, manifest, plugins, random,
+    boundary_write_stage, canonical_hash, canonical_text, commitment_roots_are_canonical,
+    component_key, compute_boundary_hash_with, domain_record_commit_stage, invalid_snapshot,
+    invalid_snapshot_error, is_canonical_hash, is_domain_record_state,
+    is_expected_command_rejection, maintenance, manifest, plugins, random,
     record_change_affected_entities, records, snapshot_boundary_head_state_hash,
     snapshot_checkpoint_hash, snapshot_command_attempt_preflight_error, snapshot_commitment_roots,
     snapshot_is_at_boundary_head, validate_command_authority, validate_directives,
@@ -302,7 +305,8 @@ enum EventCorrelationRoot {
 /// from the draw journal, so that a restore builds the ledger once.
 /// Validates what describes the run rather than its history: formats,
 /// manifest, initial scenario, configuration, entity registry, and the
-/// canonical order of the world. Returns the initial-scenario records.
+/// canonical order of the world. Returns the initial-scenario records of a
+/// snapshot with history.
 ///
 /// A snapshot with history checks its entity registry against the persons
 /// its boundaries created; a continuation state, which has no boundaries,
@@ -310,6 +314,7 @@ enum EventCorrelationRoot {
 fn validate_snapshot_header(
     snapshot: &SimulationSnapshot,
     history: bool,
+    cancel: &RestoreCancel<'_>,
 ) -> Result<Option<BTreeMap<DomainRecordRef, DomainRecord>>, CanwuError> {
     if snapshot.engine_version.trim().is_empty() {
         return invalid_snapshot("snapshot engine version cannot be empty");
@@ -334,22 +339,23 @@ fn validate_snapshot_header(
             "format 9 snapshots require their manifest-bound initial scenario",
         );
     };
-    let mut canonical = initial_scenario.clone();
-    canonicalize_scenario(&mut canonical);
-    if &canonical != initial_scenario || initial_scenario.start_time != snapshot.initial_time {
+    if !scenario_is_canonical(initial_scenario)
+        || initial_scenario.start_time != snapshot.initial_time
+    {
         return invalid_snapshot("snapshot initial scenario is not canonical or time-aligned");
     }
-    validate_scenario(initial_scenario).map_err(|error| {
+    validate_scenario(initial_scenario, cancel).map_err(|error| {
         invalid_snapshot_error(format!("snapshot initial scenario is invalid: {error}"))
     })?;
-    manifest::validate(run_manifest, Some(initial_scenario))?;
-    let initial_domain_records = Some(
+    manifest::validate(run_manifest, Some(initial_scenario), cancel)?;
+    // Only the checks of boundary history read this copy.
+    let initial_domain_records = history.then(|| {
         initial_scenario
             .domain_records
             .iter()
             .map(|record| (record.reference.clone(), record.clone()))
-            .collect::<BTreeMap<_, _>>(),
-    );
+            .collect::<BTreeMap<_, _>>()
+    });
     if history {
         super::persons::validate_snapshot_entity_registry(snapshot)?;
     } else {
@@ -568,21 +574,36 @@ fn validate_random_stream_states(
 /// state, plugin components and schema, random streams, and the shape of
 /// scheduled work. Checks that rebuild state from the boundary journal do
 /// not run; evidence references are checked against the restored runtime.
+/// Returns the store of the snapshot's domain records it checked knowledge
+/// against, which the restored runtime takes.
 pub(super) fn validate_continuation_state(
     snapshot: &SimulationSnapshot,
     plugins: &PluginRegistry,
-) -> Result<(), CanwuError> {
-    validate_snapshot_header(snapshot, false)?;
+    cancel: &RestoreCancel<'_>,
+) -> Result<PersistentDomainRecordStore, CanwuError> {
+    validate_snapshot_header(snapshot, false, cancel)?;
     validate_snapshot_rebound_seat(snapshot)?;
-    validate_snapshot_domain_records(snapshot, plugins)?;
-    super::knowledge::validate_snapshot_records(
+    super::restore_stages::ended("state check: header and initial scenario");
+    cancel.check()?;
+    validate_domain_record_order(snapshot)?;
+    validate_domain_record_state(
+        snapshot,
+        plugins,
+        &records::BorrowedRecords::of(&snapshot.domain_records),
+        cancel,
+    )?;
+    super::restore_stages::ended("record check: the initial declarations");
+    let (_, record_store) = super::knowledge::validate_snapshot_records(
         snapshot,
         &plugins.knowledge_schemas,
         &plugins.record_schemas,
+        cancel,
     )
     .map_err(|error| {
         invalid_snapshot_error(format!("invalid generic knowledge ledger: {error}"))
     })?;
+    super::restore_stages::ended("knowledge check: free the copy");
+    cancel.check()?;
     let _ = validate_decision_state(snapshot)?;
     validate_snapshot_components_and_schema(snapshot, plugins)?;
     validate_random_stream_states(snapshot, plugins)?;
@@ -632,7 +653,8 @@ pub(super) fn validate_continuation_state(
             );
         }
     }
-    Ok(())
+    super::restore_stages::ended("state check: decisions, components, and schedule");
+    Ok(record_store)
 }
 
 /// The snapshot's keyed random draws, and the generic knowledge ledger
@@ -642,13 +664,15 @@ pub(super) fn validate_snapshot(
     snapshot: &SimulationSnapshot,
     plugins: &PluginRegistry,
 ) -> Result<(random::KeyedDrawLedger, HolderLedgers), CanwuError> {
-    let initial_domain_records = validate_snapshot_header(snapshot, true)?;
+    let never = RestoreCancel::never();
+    let initial_domain_records = validate_snapshot_header(snapshot, true, &never)?;
     validate_snapshot_rebound_seat(snapshot)?;
     let domain_records = validate_snapshot_domain_records(snapshot, plugins)?;
-    let max_knowledge_record_id = super::knowledge::validate_snapshot_records(
+    let (max_knowledge_record_id, _) = super::knowledge::validate_snapshot_records(
         snapshot,
         &plugins.knowledge_schemas,
         &plugins.record_schemas,
+        &never,
     )
     .map_err(|error| {
         invalid_snapshot_error(format!("invalid generic knowledge ledger: {error}"))
@@ -1573,10 +1597,7 @@ fn validate_random_evidence(
     ))
 }
 
-fn validate_snapshot_domain_records(
-    snapshot: &SimulationSnapshot,
-    plugins: &PluginRegistry,
-) -> Result<BTreeMap<DomainRecordRef, DomainRecord>, CanwuError> {
+fn validate_domain_record_order(snapshot: &SimulationSnapshot) -> Result<(), CanwuError> {
     if snapshot
         .domain_records
         .windows(2)
@@ -1584,6 +1605,16 @@ fn validate_snapshot_domain_records(
     {
         return invalid_snapshot("domain records are not in canonical stable-reference order");
     }
+    Ok(())
+}
+
+/// Validates a snapshot's domain records and returns a copy of them by
+/// reference, which the checks of boundary history take over and change.
+fn validate_snapshot_domain_records(
+    snapshot: &SimulationSnapshot,
+    plugins: &PluginRegistry,
+) -> Result<BTreeMap<DomainRecordRef, DomainRecord>, CanwuError> {
+    validate_domain_record_order(snapshot)?;
     let records: BTreeMap<_, _> = snapshot
         .domain_records
         .iter()
@@ -1592,13 +1623,33 @@ fn validate_snapshot_domain_records(
     if records.len() != snapshot.domain_records.len() {
         return invalid_snapshot("snapshot contains duplicate domain record references");
     }
-    records::validate_record_store(&records, &plugins.record_schemas, snapshot.now, &|entity| {
-        snapshot.entities.binary_search(entity).is_ok()
-            || core_world_entity_exists(&snapshot.world, entity)
-    })
+    validate_domain_record_state(snapshot, plugins, &records, &RestoreCancel::never())?;
+    Ok(records)
+}
+
+/// Validates `records`, which are the snapshot's, in its state, and the
+/// evidence declarations of its initial scenario.
+fn validate_domain_record_state(
+    snapshot: &SimulationSnapshot,
+    plugins: &PluginRegistry,
+    records: &impl records::DomainRecordRead,
+    cancel: &RestoreCancel<'_>,
+) -> Result<(), CanwuError> {
+    super::restore_stages::ended("record check: index the records");
+    records::validate_record_store(
+        records,
+        &plugins.record_schemas,
+        snapshot.now,
+        &|entity| {
+            snapshot.entities.binary_search(entity).is_ok()
+                || core_world_entity_exists(&snapshot.world, entity)
+        },
+        cancel,
+    )
     .map_err(|error| {
         invalid_snapshot_error(format!("snapshot domain-record state is invalid: {error}"))
     })?;
+    super::restore_stages::ended("record check: validate");
     if let Some(initial_scenario) = &snapshot.initial_scenario {
         super::persistence::validate_initial_evidence_declarations(
             &initial_scenario.domain_records,
@@ -1608,7 +1659,7 @@ fn validate_snapshot_domain_records(
             invalid_snapshot_error(format!("snapshot initial scenario is invalid: {error}"))
         })?;
     }
-    Ok(records)
+    Ok(())
 }
 
 /// The command errors that refused decisions' nested commands carry when the
@@ -3417,6 +3468,7 @@ fn validate_boundary_records(
             initial_entities.is_some_and(|entities| entities.binary_search(entity).is_ok())
                 || core_world_entity_exists(initial_world, entity)
         },
+        &RestoreCancel::never(),
     )
     .map_err(|error| {
         invalid_snapshot_error(format!(

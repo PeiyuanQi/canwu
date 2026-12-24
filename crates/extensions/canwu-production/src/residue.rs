@@ -279,7 +279,8 @@ pub(crate) fn decision_receipts_of(
         .collect()
 }
 
-const fn work_order_ended(lifecycle: WorkOrderLifecycle) -> bool {
+/// Whether a work order, or its execution, has ended.
+pub(crate) const fn work_order_ended(lifecycle: WorkOrderLifecycle) -> bool {
     matches!(
         lifecycle,
         WorkOrderLifecycle::Settled | WorkOrderLifecycle::Cancelled | WorkOrderLifecycle::Failed

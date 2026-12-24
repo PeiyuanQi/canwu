@@ -8,6 +8,7 @@ use super::maintenance::{
     OwnerAuthorizedParticipantRole,
 };
 use super::records::DomainRecordSchema;
+use super::restore_cancel::RestoreCancel;
 use super::{
     ArchiveReachabilityManifest, BoundaryPhase, BoundarySystemContract, BoundarySystemHandler,
     BoundaryWriteStage, CORE_STATE_NAMESPACE, CanwuError, CommandContext, DomainRecord, EntityRef,
@@ -444,6 +445,8 @@ pub struct PluginActivationContext<'a> {
     plugin: &'a str,
     committed_boundary_count: u64,
     history: Option<ActivationHistory<'a>>,
+    /// The cancel of the restore that activates the plugin.
+    cancel: Option<&'a RestoreCancel<'a>>,
 }
 
 /// The run's retained journal and its random-stream owners.
@@ -478,7 +481,14 @@ impl<'a> PluginActivationContext<'a> {
                 evidence,
                 stream_owners,
             }),
+            cancel: None,
         }
+    }
+
+    /// This context for an activation that `cancel` can stop.
+    pub(super) const fn watching(mut self, cancel: &'a RestoreCancel<'a>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// A context with `committed_boundary_count` and no retained journal,
@@ -491,7 +501,21 @@ impl<'a> PluginActivationContext<'a> {
             plugin,
             committed_boundary_count,
             history: None,
+            cancel: None,
         }
+    }
+
+    /// Fails with [`super::ErrorCode::RestoreCancelled`] once the host has
+    /// asked the restore that activates this plugin to stop. A plugin whose
+    /// activation check reads many records calls it every few thousand of
+    /// them and returns its error, so that the restore ends soon after the
+    /// request. It always succeeds outside a cancellable restore, and a
+    /// plugin that never calls it only delays the end of a cancelled one.
+    ///
+    /// The answer depends on the host and not on the run, so a plugin must
+    /// not decide anything else by it.
+    pub fn check_cancelled(&self) -> Result<(), CanwuError> {
+        self.cancel.map_or(Ok(()), RestoreCancel::check)
     }
 
     /// The activating plugin's name: the owner every read is limited to.

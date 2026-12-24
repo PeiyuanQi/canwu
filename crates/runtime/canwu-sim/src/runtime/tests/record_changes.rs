@@ -171,13 +171,13 @@ fn read_own_changes(
 /// The fixture plugin: fifty record kinds, a system that changes fifty
 /// records a boundary, change reads declared for the first `watched` kinds,
 /// and, with `reader`, a later system that checks its own reads.
-struct RecordChangePlugin {
+pub(super) struct RecordChangePlugin {
     watched: u64,
     reader: bool,
 }
 
 /// Every kind declared for change reads.
-const ALL_WATCHED: RecordChangePlugin = RecordChangePlugin {
+pub(super) const ALL_WATCHED: RecordChangePlugin = RecordChangePlugin {
     watched: KINDS,
     reader: false,
 };
@@ -323,7 +323,7 @@ impl SimulationPlugin for UnreadChangeReadPlugin {
     }
 }
 
-fn new_run(window: u32) -> Simulation {
+pub(super) fn new_run(window: u32) -> Simulation {
     new_run_with(window, &[&ALL_WATCHED])
 }
 
@@ -353,7 +353,7 @@ fn request(boundary: u64) -> BoundaryRequest {
     BoundaryRequest::at(SimTime::from_minutes(day * 1_440)).with_cadence(SystemCadence::Daily)
 }
 
-fn settle_through(simulation: &mut Simulation, last: u64) {
+pub(super) fn settle_through(simulation: &mut Simulation, last: u64) {
     let first = simulation.latest_boundary_id().map_or(1, |id| id.get() + 1);
     for boundary in first..=last {
         simulation

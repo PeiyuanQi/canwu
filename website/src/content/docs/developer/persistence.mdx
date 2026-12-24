@@ -134,7 +134,8 @@ assert_eq!(continued.checkpoint_hash(), canwu.checkpoint_hash());
 ```
 
 - **写出。** `Canwu::continuation_checkpoint()` 和 `CompactedCanwu::continuation_checkpoint()` 返回检查点及其 `continuation_hash`。写出不改动模拟运行。在同一个切点上，无论运行从未封存、在任何切点封存过，还是本身就是从接续检查点恢复的，检查点都逐字节相同。封存会失败的情况下它同样以 `ArchiveNotReady` 失败。
-- **恢复。** `CompactedCanwu::from_continuation_checkpoint_verified(checkpoint, expected_hash, plugins)` 先把重新计算的哈希与你保存的那份比较，再检查格式、完整性、结构、状态、操作定址抽样（值正确，并且没有一个已经退役）、身份（每个状态根和检查点哈希），以及携带的证据是否恰好是恢复后的状态所需要的，然后才重新装载插件。`_with_plugins` 形式和 JSON 形式跳过与保存哈希的比较，只能发现损坏，不能发现篡改；凡不是自己在同一进程里写出的检查点，都请用带校验的形式。恢复得到的是 `CompactedCanwu`，永远不是 `Canwu`。
+- **恢复。** `CompactedCanwu::from_continuation_checkpoint_verified(checkpoint, expected_hash, plugins)` 先把重新计算的哈希与你保存的那份比较，再检查格式、完整性、结构、状态和操作定址抽样（值正确，并且没有一个已经退役），然后重新装载插件。自 0.35.0 起，身份（每个状态根和检查点哈希）只在插件装载之后检查一次，随后再检查携带的证据是否恰好是恢复后的状态所需要的。所以，如果一个检查点既被某个插件拒绝，检查点哈希又不对，恢复时报告的是插件的错误。`from_continuation_checkpoint_with_plugins` 和 `from_continuation_checkpoint_json_with_plugins` 跳过与保存哈希的比较，只能发现损坏，不能发现篡改；凡不是自己在同一进程里写出的检查点，都请用带校验的形式，JSON 则用 `from_continuation_checkpoint_json_verified`。恢复得到的是 `CompactedCanwu`，永远不是 `Canwu`。
+- **中止恢复。** 自 0.35.0 起，`CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable(json, expected_hash, plugins, &cancel)` 就是 `from_continuation_checkpoint_json_verified`，只多一个参数：一个 `AtomicBool`。需要停下时，从另一个线程把它设为 `true`，例如玩家离开了加载界面。恢复一边工作一边检查这个标志；某次检查看到它之后，恢复不再开始新的工作，释放已经构建的内容，并返回 `ErrorCode::RestoreCancelled`。什么也没有恢复，同一个检查点之后仍然可以恢复。如果在恢复快要结束时才设置标志，仍可能得到恢复好的运行，所以两种结果都要处理。恢复从不清除这个标志，所以下一次恢复之前请把它设回 `false`。引擎不启动线程：请在一个你可以等待的线程上恢复，因为工作停下之后还要释放内存，调用要过一会儿才返回。损坏的检查点仍然以它自己的错误失败；只有某次检查看到了标志，才会返回 `RestoreCancelled`。请把 JSON 按 `ContinuationCheckpoint::to_json` 写出的原样传入：加了缩进或调整过字段顺序的文本仍然可以恢复，但更慢，而且只在几个耗时较长的步骤之间检查标志。插件自己的激活检查会一直运行到结束，除非插件调用 `PluginActivationContext::check_cancelled`（见[生命周期规则](/developer/extensions/#生命周期规则)）。
 - **接续后的运行能做什么。** 结算边界、准入和撤回输入、处理命令和决策、封存、派生分支、再写接续检查点，以及回答所有不需要历史的上层应用读取，结果与未中断的运行相同。它还能用 `pending_ingress` 列出仍在排队的输入，包括存档之前排入的输入（仅限受信任的上层应用：在向玩家展示任何内容之前，先挑出自己的条目，例如没有 `cause` 的条目）。`CompactedCanwu::continuation_base()` 报告它的起点切点。
 - **不能做什么。** 不能写出完整快照、重放日志、检查点日志或分页检查点（`ErrorCode::HistoryUnavailable`）；不能读取起点之前的已归档日志段；通过保留证据的读取也看不到起点之前的边界、事件和轨迹。需要精确重放或审计的上层应用，请同时保留完整存档。
 - **以证据释放代替封存。** 存档都是接续检查点的上层应用从不读取已封存的日志段，所以一个也不保留，并在原本要封存的地方调用 `CompactedCanwu::release_evidence()`。各日志移到已结算切点，仍在进行中的工作可能还要读取的证据与封存时完全一样留在内存里，但不构建日志段，也不对归档索引做哈希（在记录的封存性能剖析中，封存 450,060 条记录变更用了 3.3 秒，其中索引占 2.3 秒；释放本身的耗时尚未测量）。与封存之后一样，之后的每个回执、哈希和接续检查点都与不释放的运行相同，`boundaries()`、`events()`、`outbox_entries()`、可见变化、评估轨迹、解释，以及对已归档日志段的读取，也都只能看到切点之后的证据；与封存不同，释放不留下可以读回它们的日志段，所以已释放边界的外发投递标识就此消失。释放之前，请先取走 `outbox_entries()` 以及你还需要的其他保留证据。
@@ -188,19 +189,25 @@ assert_eq!(continued.checkpoint_hash(), canwu.checkpoint_hash());
 ## 版本与存档兼容
 
 :::note
-参伍 0.34.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 5。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.34.0 引擎只能加载 0.34.0 写出的存档。0.33.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
+参伍 0.35.0 写出快照格式 9、承诺格式 9、检查点/证据日志格式 6、分页检查点格式 7 和接续检查点格式 5。参伍的 crate 只依赖彼此完全相同的版本，存档也记录了精确的 `engine_version`，所以 0.35.0 引擎只能加载 0.35.0 写出的存档。0.34.0 及更早版本的存档不能加载，改写其中记录的版本号也不行；需要读取时，请保留旧引擎，或用自己的工具导出数据。
 :::
 
-**请把所有参伍 crate 的版本都固定为 `=0.34.0`，并重新写出存档。** 存档记录了精确的引擎版本，所以 0.34.0 无法加载 0.33.0 的存档。引擎格式编号、插件的存档格式和语义哈希都不变。受支持的对外 API 保持源码兼容。
+**请把所有参伍 crate 的版本都固定为 `=0.35.0`，并重新写出存档。** 存档记录了精确的引擎版本，所以 0.35.0 无法加载 0.34.0 的存档。引擎格式编号和插件的存档格式都不变。有两个插件的语义哈希变了：移动插件和生产插件；如果你固定了这两个值，请一并更新。有一处改动可能让编译失败：`MovementState` 新增了公开字段 `retired_pools`，用结构体字面量构造它的代码要补上这个字段。受支持的对外 API 中，其他函数和类型的签名都不变。
 
-参伍 0.34.0 加快了同一结算边界内大量资源操作被接受时的结算。快速路径省去了每次操作对活动根的复制和编码，也省去了每次分配对全部资源预留和需求的遍历。[归档上限步](/architecture/resources-production/#资源归档的归档上限)的预算计算方式也有变化。
+参伍 0.35.0 包含五组改动。上层应用可以中止接续检查点的恢复，而且每次这样的恢复重复做的工作都更少。取消运行中的生产执行会释放它的完成租约。运力池在窗口结束之后退役。资源插件的快速路径也核对得更全：发布构建现在还会统计索引出错的次数；边界什么都没有改动，或者快速路径提前失败时，也能发现出错的预留汇总或字节计数。
 
-- **要检查的数。** 请继续确认 `resource_settle_fallback_count(run.plugin_host_diagnostics())` 和 `run.plugin_host_diagnostics().uncounted()` 都是 0。这两个数都不随存档保存，恢复得到的运行和派生分支都从零开始，所以请在丢弃或替换一个运行之前读取，也读取每个派生分支的数，再把它们加起来。见[同一边界内的大量操作](/architecture/resources-production/#同一边界内的大量操作)。
-- **多一个要检查的数。** 请照同样的办法确认 `run.plugin_host_diagnostics().count(canwu_resource::PLUGIN_NAME, canwu_resource::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC)` 是 0。它统计的是资源插件发现有效预留汇总出错的次数；大于 0 就说明引擎有错误，请报告。
-- **设置了字节限制的归档上限步。** 如果上层应用设置了 `max_read_bytes` 或 `max_write_bytes`，一步取走的单元现在可能变少：引擎存入对象后为校验而回读的字节也计入读取限制。写入量按编码后的大小计算，修剪步仍用估计值。所以同一轮推进可能需要更多步，各步所在的边界也会和 0.33.0 不同。请确认一轮推进和随后的修剪仍然能在下一轮推进之前结束；如果你的测试固定了某个设置了字节限制的推进的步数或摘要，请重新记录。不设字节限制的预算，排步方式和以前一样。
-- **调试构建。** 调试构建会把每个资源操作与根的一份副本比对，所以在你的调试测试里，资源操作很多的边界可能比在 0.33.0 上结算得更慢。
+- **要检查的数。** 请继续确认 `resource_settle_fallback_count(run.plugin_host_diagnostics())`、`run.plugin_host_diagnostics().uncounted()` 和预留汇总不一致的次数（`RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`）都是 0。这些数都不随存档保存，恢复得到的运行和派生分支都从零开始，所以请在丢弃或替换一个运行之前读取，也读取每个派生分支的数，再把它们加起来。见[同一边界内的大量操作](/architecture/resources-production/#同一边界内的大量操作)。
+- **多一个要检查的数。** 请照同样的办法确认 `run.plugin_host_diagnostics().count(canwu_resource::PLUGIN_NAME, canwu_resource::RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC)` 是 0。它统计的是资源插件发现请求方需求索引出错的次数；大于 0 就说明引擎有错误，请报告。
+- **回退记录的文字。** `ResourceSettleFallback` 的 `fast_attempt` 现在可能在分号之后多出一句，说明字节计数不一致。如果你的测试把这段文字和固定的字符串比较，请重新记录。
+- **中止恢复。** `CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable` 接受一个 `AtomicBool`；恢复的某次检查看到你已把它设为 `true`，就返回新增的 `ErrorCode::RestoreCancelled`。你现在调用的恢复函数签名不变，重复做的工作同样更少。如果你自己的插件激活检查耗时很长，可以调用 `PluginActivationContext::check_cancelled`。见[接续检查点](#接续检查点)。
+- **被拒绝的恢复可能报告另一个错误。** 接续恢复现在只在插件装载之后比较一次检查点哈希。所以，如果一个检查点既被某个插件拒绝，检查点哈希又不对，恢复时报告的是插件的错误和错误码，而 0.34.0 报告的是 `InvalidSnapshot`。检查点哈希不符时的消息现在以 "after the plugins were registered" 结尾。如果你的代码匹配了恢复被拒绝时的错误码或文字，请检查一下。
+- **运力池。** 窗口结束超过 7 天、又没有在持预订指向的运力池会退役，它的标识永不复用：之后再用这个标识提供运力池，会以 `Conflict` 被拒绝；指向它的预订申请会以 `NotFound` 被拒绝。请读取每项预订申请的结果。见[运力池](/architecture/routing-movement/#运力池)。
+- **被取消的生产执行。** 对运行中的生产执行发送 `CancelWorkOrder`，现在会让其完成租约的资源参与方完成，所以持有人占用的未结租约得到释放。取消之后不要自己再发送 `CompleteExternalParticipant`，只有两种例外。如果事件表明生产插件自己安排的那一次因资源根没有空间而被跳过，请在有空间之后发送一次。如果你把生产根带入一个新的运行，而某个已取消的生产执行的租约当时仍未了结，要发送什么见 [`canwu-production` README](https://github.com/PeiyuanQi/canwu/blob/main/crates/extensions/canwu-production/README.md)。绝不要为尚未结束的工作发送它。见[运行过程](/architecture/resources-production/#运行过程)。
+- **没有到期工作时再存档。** 这是一项已知限制，0.34.0 也有：设施项目完成时，在同一分钟的两个边界之间写出的存档，可能通不过生产的恢复检查（`validate_production_runtime`）。请只在当前这一分钟没有边界到期时存档：`pending_ingress()` 里没有到这一分钟为止到期的输入，也没有到期的调度工作。`advance_canonical` 正常返回（没有报错）时，运行就处于这种状态。如果你调用的是 `step_canonical` 或 `settle_boundary`，请在存档之前先调用 `advance_canonical(SimDuration::ZERO)`：它会结算当前这一分钟仍然到期的全部工作。
 
-存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.34.0 条目。
+存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.35.0 条目。
+
+0.35.0 之前的次版本参伍 0.34.0 加快了同一结算边界内大量资源操作被接受时的结算：快速路径不再为每次操作复制和编码活动根，也不再在每次分配时遍历全部资源预留和需求。它新增了预留汇总不一致的计数 `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`，供上层应用和回退次数一起检查。归档上限步的读取限制开始计入存入对象后为校验而回读的字节，写入量开始按编码后的大小计算，修剪步当时仍用估计值。所以设置了字节限制的推进可能需要更多步，各步所在的边界也和 0.33.0 不同；不设字节限制的预算，排步方式和以前一样。调试构建开始把每个资源操作与根的一份副本比对，所以资源操作很多的边界在调试测试里可能结算得更慢。它没有改变任何引擎格式编号、任何插件保存的格式，也没有改变任何插件的语义哈希；存档记录了精确的引擎版本，所以 0.33.0 写出的存档当时都不能加载。存档和代码方面的全部变化见 [`docs/versioning.md`](https://github.com/PeiyuanQi/canwu/blob/main/docs/versioning.md) 的 0.34.0 条目。
 
 0.34.0 之前的次版本参伍 0.33.0 包含三组改动：生产的恢复检查开始可以在两种运行句柄上运行；资源归档的查找开始在一个边界之内留住读到的内容；一个边界里的资源操作很多时结算更快：被拒绝的分配，耗时不再按次数的平方增长；被接受的分配变快了，但当时还不是线性的。它没有改变任何引擎格式编号、任何插件保存的格式，也没有改变任何插件的语义哈希；存档记录了精确的引擎版本，所以 0.32.0 写出的存档当时都不能加载。
 

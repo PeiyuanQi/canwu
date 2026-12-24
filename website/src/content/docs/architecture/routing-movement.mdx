@@ -129,7 +129,7 @@ import MermaidDiagram from "../../../components/MermaidDiagram.astro";
 1. 规划。上层应用或应用插件构建 `PlanningSnapshot`，调用 `plan_route`，把得到的 `RoutePlan` 放进 `MovementOrder`。
 2. 提交。用 `movement_command(&MovementCommandV1)` 构建领域命令 `apply_movement_operation_v1`，作为 `CommandRequest` 通过 `enqueue_command` 提交。用 `submit` 直接应用的命令会被插件以 `MixedCommandIngress` 拒绝。`MovementCommandV1::holder` 必须是签发者本人对应的持有人：签发者是角色时就是该角色，否则是命令主体。命令处理器检查载荷大小、操作键、持有人和配额，然后把内部输入 `movement_operation_v1` 排入队列。只有这个处理器能生成这种输入。
 3. 报告事故。应用系统判定某个路段失败、某个已出发的路段要滞留、某条路线封闭、有人夺走保管权或某次投递已经结束时，发送公开输入 `movement_incident_v1`。上层应用用 `movement_incident_ingress` 构建它；边界系统先在 `plugin_ingress_targets` 中列出 `movement_incident_target()`，再用 `BoundaryDirective::SchedulePluginIngress` 安排它。
-4. 第 7 阶段 `DomainDeltaProposal`，事件驱动。`movement_lifecycle_apply_v1` 按准入顺序应用已准入的操作和事故。随后它让窗口已结束的已确认预订过期，对每个运力池运行一次分配，处理到期路段，退休已关闭的运输执行，并清理过期的操作结果。它写入运行时记录，并为需要的移动命令安排下一条 `movement_leg_due_v1`。
+4. 第 7 阶段 `DomainDeltaProposal`，事件驱动。`movement_lifecycle_apply_v1` 先让窗口结束超过 7 天且没有在持预订指向的运力池退役，再按准入顺序应用已准入的操作和事故。随后它让窗口已结束的已确认预订过期，对每个运力池运行一次分配，处理到期路段，让已关闭的运输执行退役，并清理过期的操作结果。它写入运行时记录，并为需要的移动命令安排下一条 `movement_leg_due_v1`。
 5. 第 8 阶段 `InvariantValidation`。`movement_lifecycle_validate_v1` 检查暂存的运行时：移动命令与运输执行一一对应、路段连续、每个运输执行只有一份生效行程、预订与运力池计数一致、到期工作有效、已出发路段的到达时间正确、各集合没有超限。检查失败时整个边界回滚。
 6. 第 13 阶段 `PerspectiveAndReportMaterialization`。本边界准入过任何移动输入时，`movement_report_publish_v1` 把有变化的报告发布给对应持有人，并为延迟观察者安排 `movement_report_wake_v1`。
 </Steps>
@@ -254,6 +254,10 @@ let request = RoutingRequest {
 
 运输执行只保留仍与其路段有关的预订（[在持预订](/reference/terminology/)）：已申请或已确认的、正在途中的路段消耗掉的，以及生效行程中尚未出发的路段已失去（失败、过期或被撤销）而尚未替换的。其余预订均已了结（[已了结预订](/reference/terminology/)），在了结它的那一步离开运输执行，其绑定也离开运行时：被替换的在替换申请中离开，消耗它的路段到达或失败时离开，或在释放、取消、改道或关闭运输执行的那一步离开。已消耗的运力仍由运力池计入（`MovementState::retired_consumption`）。预订上限只计在持预订：每个运输执行同时最多 64 项，整个运行时最多 16,384 项，超出时申请以 `LimitExceeded` 被拒绝。
 
+运力池的窗口结束超过 7 天，并且没有在持预订指向它时，会自行退役，所以一次运行中先后提供的运力池数量不受限制。如果 7 天过后仍有预订占着运力池，它不会再多等：该预订了结后的下一次结算就让它退役，可能就在同一时刻。保管人在运力池退役之前修改窗口就能保留它，把窗口改为更早结束则可以提前终止它。
+
+已退役运力池的标识永不复用（`MovementState::retired_pools`，这个集合只增不减）。再次提供这个标识的操作会以 `Conflict` 被拒绝，保管人延期太迟也一样，所以常设的运力池一旦中断，就需要换一个新标识。用未使用过的标识提供一个窗口已结束超过 7 天的运力池，操作会生效，运力池随后退役，这个标识也就用掉了；把运力池的窗口结束时间改到那么早，结果相同。指向已退役运力池的预订申请或撤销会以 `NotFound` 被拒绝。被拒绝的申请不会留下预订，因此不会阻止对应的路段在没有这份运力的情况下出发；但如果这项申请原本要替换一项已失去的预订，原预订仍然保留，该路段会以 `capacity_unavailable` 失败。
+
 ### 操作键
 
 每个操作键都有一个持久结果，可以用 `MovementState::operation_outcome` 查询。命令的操作键按持有人区分，事故的操作键按证据记录种类区分，所以任何来源都占用不了别人的键。完全相同的重试不产生变化。命令用同一个键提交不同内容时，会在准入时以 `IdempotencyConflict` 被拒绝；其他冲突的复用（例如来自事故的）会另记一条 `Conflict` 拒绝结果。
@@ -298,7 +302,7 @@ let request = RoutingRequest {
 
 - `MovementState` 是一条领域记录，种类为 `canwu.movement/runtime`，ID 为 `canwu.movement:runtime`。`MovementState::into_initial_record` 可以为场景生成这条记录，例如在运行开始前装好运力池。激活时，插件最多接受一个规范编码的运行时根记录。根记录中已出发的路段，到达的到期时间必须是它的排定时刻（出发时间加计划时长）；带滞留时，则必须是滞留的 `held_due()`（`until` 加剩余分钟数），而且滞留记下的点要与路段已走的分钟数相符。尚未出发而被滞留的路段按同样的方式检查：待处理的出发到期必须等于滞留的 `until`，`until` 不早于滞留记下的排定时刻。不满足这一点的根记录在载入时被拒绝，违反这条规则的恢复后运行时也一样。
 - 待处理的路段到期输入和报告唤醒都是排队中的规范化输入，所以快照会带上它们，载入后的运行可以从行程中途继续。
-- 已关闭的运输执行会从运行时退休。它的移动命令和运输执行标识仍然保留、不会复用，已消耗的运力也仍计入运力池。已发布的报告留在持有人的知识中，领域记录历史保留运行时的旧版本。
+- 已关闭的运输执行会从运行时退役。它的移动命令和运输执行标识仍然保留、不会复用，已消耗的运力在运力池退役之前也仍计入运力池。已发布的报告留在持有人的知识中，领域记录历史保留运行时的旧版本。
 - 自 0.29.0 起，在途路段的滞留多保存两个字段 `frozen_bp` 和 `remaining`；路段带着这种滞留失败时，移动命令的记录多保存 `stopped_bp`。这三个字段都是可选的，不存在时在编码中省略，所以尚未出发路段的滞留，以及没有停下点的移动命令记录，都保持原有编码。
 - 运输值是 serde 数据，保存在其所有者的记录中。`TRANSPORT_SEMANTIC_VERSION` 为 `canwu-transport.v7`。`HandoffKind::Planned` 类型的交接在 JSON 中省略类型字段，所以旧的交接记录保持原有编码。节点端点编码为它的 ID 字符串，为 0 的 `start_bp` 在编码时省略，所以从不在连接中途出发的运输执行也保持原有编码。
 - `RoutePlan` 记录 `ROUTING_ALGORITHM_VERSION`（`canwu-routing.v2`：对每个有效网络，路线、成本和拒绝结果与 v1 相同，但快照摘要和计划摘要由 `RoutingNetwork::digest` 组合而成，与 v1 不同）、策略版本、快照摘要，以及所应用的连接条件的摘要。`RoutingCache` 是派生数据，随时可以丢弃重建，重放也用不到它。
@@ -331,14 +335,14 @@ let request = RoutingRequest {
 | 每个运输执行的路段、行程修订和交接数 | 64、8、16 |
 | 每个运输执行和整个运行时同时在持的预订数 | 64、16,384 |
 | 每个运行时、每个所有者的移动命令数 | 1,024、256 |
-| 每个运行时的运力池数 | 256 |
+| 每个运行时同时保留的运力池数 | 256 |
 | 每个边界的报告数和报告持有人数 | 1,024、64 |
 | 远方观察者的延迟上限（`max_report_delay_minutes`） | 365 天 |
 | 每个运行时、每个持有人的操作结果数 | 16,384、1,024 |
 | 为事故保留的结果余量（`incident_outcome_headroom`） | 1,024 |
-| 不再被活跃运输执行需要的操作结果的保留时长 | 7 天 |
+| 不再被活跃运输执行需要的操作结果的保留时长，以及运力池在窗口结束后的保留时长（在持预订可以让它留得更久） | 7 天 |
 
-超出移动命令、运输执行或运力池限额的操作会以 `LimitExceeded` 被拒绝。操作结果预算用完后，命令处理器在准入时拒绝新命令，仍然进入结算的操作会发出 `canwu.movement.operation_dropped.v1`。超过知识载荷上限的报告不会发布，插件改为发出 `canwu.movement.report_withheld.v1`。超出单个边界预算的报告等待同一模拟时间的报告唤醒。已关闭的运输执行在每个在世观察者都收到最终报告后退休，最迟不超过关闭后 365 天。
+超出移动命令、运输执行或运力池限额的操作会以 `LimitExceeded` 被拒绝。操作结果预算用完后，命令处理器在准入时拒绝新命令，仍然进入结算的操作会发出 `canwu.movement.operation_dropped.v1`。超过知识载荷上限的报告不会发布，插件改为发出 `canwu.movement.report_withheld.v1`。超出单个边界预算的报告等待同一模拟时间的报告唤醒。已关闭的运输执行在每个在世观察者都收到最终报告后退役，最迟不超过关闭后 365 天。
 
 ## 动手试试
 
@@ -354,7 +358,7 @@ cargo run -p canwu-correspondence --example routed_correspondence
 cargo run -p canwu-routing --example routing_scale
 ```
 
-通过对外 API 驱动移动插件。这个测试覆盖按优先级分配运力池、因缺少运力而失败的路段、伏击事故、引用外部条件绕开洪水的改道、扣押、投递核对、持有人相对的报告、退休、行程中途的保存与载入，以及精确重放：
+通过对外 API 驱动移动插件。这个测试覆盖按优先级分配运力池、因缺少运力而失败的路段、伏击事故、引用外部条件绕开洪水的改道、扣押、投递核对、持有人相对的报告、退役、行程中途的保存与载入，以及精确重放：
 
 ```shell
 cargo test -p canwu-movement --test gap_g19_movement_lifecycle_plugin

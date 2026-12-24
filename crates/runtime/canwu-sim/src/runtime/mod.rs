@@ -26,6 +26,8 @@ mod random;
 mod record_changes;
 mod records;
 mod replay;
+mod restore_cancel;
+mod restore_stages;
 mod revision;
 mod scenario;
 mod scheduling;
@@ -37,6 +39,7 @@ mod transactions;
 mod transitions;
 mod validation;
 mod view;
+mod watched_json;
 
 pub use hashing::{canonical_byte_hash, canonical_hash};
 
@@ -180,6 +183,9 @@ pub use records::{
     DomainReference, DomainReferenceSchema, DomainReferenceTarget, DomainReferenceTargetKind,
     PatriciaStoreMetrics, PersistentDomainRecordStore, format8_patricia_scale_probe,
 };
+#[cfg(feature = "restore-stages")]
+#[doc(hidden)]
+pub use restore_stages::observe_restore_stages;
 pub use seat::{
     BoundarySeatRebinding, SEAT_REBOUND_REASON, SeatRebindingOutcome, SeatRebindingRequest,
 };
@@ -238,6 +244,7 @@ use hashing::{
     snapshot_commitment_roots, snapshot_is_at_boundary_head, state_hash, world_commitment_root,
 };
 use ingress::IngressQueueKey;
+use restore_cancel::RestoreCancel;
 use revision::{
     PersistedAdmissionCursors, authoritative_revision_count, boundaries_before_attempts,
 };
@@ -370,20 +377,43 @@ fn deserialize_current_json<T>(json: &str, label: &str) -> Result<T, CanwuError>
 where
     T: for<'de> Deserialize<'de> + Serialize,
 {
-    let input: Value = serde_json::from_str(json).map_err(|error| {
-        invalid_snapshot_error(format!("could not parse format 9 {label}: {error}"))
-    })?;
-    deserialize_current_value(&input, label)
+    deserialize_current_json_watched(json, label, &RestoreCancel::never())
 }
 
-fn deserialize_current_value<T>(input: &Value, label: &str) -> Result<T, CanwuError>
+/// [`deserialize_current_json`], checking `cancel` between its steps.
+fn deserialize_current_json_watched<T>(
+    json: &str,
+    label: &str,
+    cancel: &RestoreCancel<'_>,
+) -> Result<T, CanwuError>
 where
     T: for<'de> Deserialize<'de> + Serialize,
 {
+    let input: Value = serde_json::from_str(json).map_err(|error| {
+        invalid_snapshot_error(format!("could not parse format 9 {label}: {error}"))
+    })?;
+    restore_stages::ended("json: parse to a value tree");
+    let decoded = deserialize_current_value(&input, label, cancel);
+    drop(input);
+    restore_stages::ended("json: free the value tree");
+    decoded
+}
+
+fn deserialize_current_value<T>(
+    input: &Value,
+    label: &str,
+    cancel: &RestoreCancel<'_>,
+) -> Result<T, CanwuError>
+where
+    T: for<'de> Deserialize<'de> + Serialize,
+{
+    cancel.check()?;
     // Decoding borrows the parsed tree instead of consuming a copy of it.
     let decoded = T::deserialize(input).map_err(|error| {
         invalid_snapshot_error(format!("could not deserialize format 9 {label}: {error}"))
     })?;
+    restore_stages::ended("json: decode the type");
+    cancel.check()?;
     // The walk answers the unknown-field comparison without building the
     // re-encoded tree; only an input it cannot pass is compared in full, so
     // the refusal and its message are the comparison's.
@@ -393,6 +423,7 @@ where
         })?;
         reject_unknown_current_fields(input, &encoded, "")?;
     }
+    restore_stages::ended("json: check for unknown fields");
     Ok(decoded)
 }
 
@@ -412,10 +443,13 @@ fn deserialize_current_snapshot_json(json: &str) -> Result<SimulationSnapshot, C
             ),
         ));
     }
-    deserialize_current_value(&input, "snapshot")
+    deserialize_current_value(&input, "snapshot", &RestoreCancel::never())
 }
 
-fn validate_current_snapshot_contract(snapshot: &SimulationSnapshot) -> Result<(), CanwuError> {
+fn validate_current_snapshot_contract(
+    snapshot: &SimulationSnapshot,
+    cancel: &RestoreCancel<'_>,
+) -> Result<(), CanwuError> {
     if snapshot.commitment_format_version != COMMITMENT_FORMAT_VERSION
         || snapshot.revision_format_version != STATE_REVISION_FORMAT_VERSION
         || snapshot.replay_revision_format_version != STATE_REVISION_FORMAT_VERSION
@@ -447,7 +481,7 @@ fn validate_current_snapshot_contract(snapshot: &SimulationSnapshot) -> Result<(
             "format 9 snapshots cannot use legacy or manifest-only run configuration provenance",
         ));
     }
-    manifest::validate(run_manifest, Some(initial_scenario))?;
+    manifest::validate(run_manifest, Some(initial_scenario), cancel)?;
     let expected_manifest_hash = manifest::hash(run_manifest)?;
     if snapshot.run_manifest_hash != expected_manifest_hash {
         return Err(invalid_snapshot_error(
@@ -1029,11 +1063,11 @@ impl SystemContract {
     }
 }
 
-pub use scenario::{DemoIds, Scenario, demo_scenario};
 use scenario::{
-    base_schema, canonicalize_scenario, require_plugin_aware_initial_records, validate_scenario,
-    validate_scenario_state, validate_strict_id_order,
+    CommittedScenario, base_schema, canonicalize_scenario, require_plugin_aware_initial_records,
+    validate_scenario, validate_strict_id_order,
 };
+pub use scenario::{DemoIds, Scenario, demo_scenario};
 
 use plugins::PluginComponentKey;
 pub use plugins::{
@@ -1614,9 +1648,9 @@ impl Simulation {
         run_configuration: RunConfigurationSnapshot,
     ) -> Result<Self, CanwuError> {
         canonicalize_scenario(&mut scenario);
-        validate_scenario(&scenario)?;
+        validate_scenario(&scenario, &RestoreCancel::never())?;
         manifest::canonicalize(&mut run_manifest);
-        manifest::validate(&run_manifest, Some(&scenario))?;
+        manifest::validate(&run_manifest, Some(&scenario), &RestoreCancel::never())?;
         manifest::validate_run_configuration(&run_manifest, &run_configuration)?;
         validate_run_configuration_entities(
             &run_configuration,
@@ -1810,6 +1844,18 @@ impl Simulation {
         &mut self,
         plugin: &P,
     ) -> Result<(), CanwuError> {
+        self.register_plugin_watched(plugin, true, &RestoreCancel::never())
+    }
+
+    /// [`Self::register_plugin`], checking `cancel`. A continuation restore
+    /// passes `false` for `refresh_hash`: it computes the checkpoint hash once,
+    /// after the last plugin, and compares it with the checkpoint's then.
+    fn register_plugin_watched<P: SimulationPlugin + ?Sized>(
+        &mut self,
+        plugin: &P,
+        refresh_hash: bool,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<(), CanwuError> {
         let plugin_name = plugin.name().trim();
         if plugin_name.is_empty() || plugin_name != plugin.name() {
             return Err(CanwuError::new(
@@ -1847,7 +1893,9 @@ impl Simulation {
                 plugin_name,
                 self.state.scheduler.now,
                 &|entity| runtime_entity_exists(&self.state, entity),
+                cancel,
             )?;
+            restore_stages::ended_for("plugin: register it and check its records", plugin_name);
             // The plugin's schemas are known from here: refuse its
             // initial-scenario records that no seal could accept.
             persistence::validate_initial_evidence_declarations(
@@ -1857,14 +1905,19 @@ impl Simulation {
                     .filter(|record| record.owner == plugin_name),
                 &self.plugins.record_schemas,
             )?;
+            let mut pace = cancel.pace();
             let activation_records = self
                 .state
                 .current
                 .domain_records
                 .values()
                 .filter(|record| record.owner == plugin_name)
-                .cloned()
-                .collect::<Vec<_>>();
+                .map(|record| {
+                    pace.tick()?;
+                    Ok(record.clone())
+                })
+                .collect::<Result<Vec<_>, CanwuError>>()?;
+            restore_stages::ended_for("plugin: copy its records", plugin_name);
             let committed_boundary_count = self.evidence_cursor()?.boundary_count;
             plugin.validate_activation_in(
                 &activation_records,
@@ -1873,8 +1926,12 @@ impl Simulation {
                     committed_boundary_count,
                     &self.state.evidence,
                     &self.plugins.random_stream_owners,
-                ),
+                )
+                .watching(cancel),
             )?;
+            restore_stages::ended_for("plugin: its own activation check", plugin_name);
+            // Before the copy of its records is freed, which takes a while.
+            cancel.check()?;
             for stream in self.plugins.random_stream_owners.keys() {
                 self.state
                     .current
@@ -1884,8 +1941,12 @@ impl Simulation {
                         RandomStreamState::initial(self.state.current.root_seed, stream.clone())
                     });
             }
-            self.refresh_checkpoint_hash()
+            if refresh_hash {
+                self.refresh_checkpoint_hash_watched(cancel)?;
+            }
+            Ok(())
         })();
+        restore_stages::ended_for("plugin: free the copy of its records", plugin_name);
         if let Err(error) = result {
             self.state = state_start;
             self.schema = schema_start;
@@ -2476,7 +2537,7 @@ impl Simulation {
         match format {
             BoundaryStateHashFormat::LegacyV0 => self.compute_boundary_state_hash(),
             BoundaryStateHashFormat::CommitmentsV1 => {
-                let roots = self.refresh_runtime_commitment_roots()?;
+                let roots = self.refresh_runtime_commitment_roots(&RestoreCancel::never())?;
                 boundary_state_hash_for_commitments(&roots)
             }
         }
@@ -2522,7 +2583,6 @@ impl Simulation {
             &self.state.metadata.run_manifest_hash,
             &self.state.metadata.run_configuration,
         )?;
-        let initial_scenario = hashing::committed_initial_scenario(self.bound_initial_scenario());
         let transition_manifests: Vec<_> =
             self.state.scheduler.transition_manifests.values().collect();
         state_hash(&StateHashMaterial {
@@ -2531,7 +2591,7 @@ impl Simulation {
             run_manifest: &authoritative_manifest,
             run_manifest_hash: &authoritative_manifest_hash,
             initial_time: self.state.scheduler.initial_time,
-            initial_scenario: initial_scenario.as_ref(),
+            initial_scenario: self.bound_initial_scenario().map(CommittedScenario::of),
             now: self.state.scheduler.now,
             plugin_registration_closed: self.state.metadata.plugin_registration_closed,
             entities: hashing::committed_entities(&entities, &world),
@@ -2575,6 +2635,7 @@ impl Simulation {
     fn compute_commitment_root_updates(
         &self,
         needs: CommitmentDomains,
+        cancel: &RestoreCancel<'_>,
     ) -> Result<RuntimeCommitmentRootUpdates, CanwuError> {
         let world = needs
             .contains(CommitmentDomains::WORLD)
@@ -2593,6 +2654,8 @@ impl Simulation {
             .contains(CommitmentDomains::KNOWLEDGE)
             .then(|| self.knowledge_commitment_update())
             .transpose()?;
+        restore_stages::ended("commitments: world and knowledge");
+        cancel.check()?;
         let plugin_components = needs
             .contains(CommitmentDomains::PLUGIN_COMPONENTS)
             .then(|| {
@@ -2608,8 +2671,15 @@ impl Simulation {
             .transpose()?;
         let domain_records = needs
             .contains(CommitmentDomains::DOMAIN_RECORDS)
-            .then(|| self.state.current.domain_records.commitment_root())
+            .then(|| {
+                self.state
+                    .current
+                    .domain_records
+                    .commitment_root_watched(cancel)
+            })
             .transpose()?;
+        restore_stages::ended("commitments: components and records");
+        cancel.check()?;
         let decisions = needs
             .contains(CommitmentDomains::DECISIONS)
             .then(|| decision_commitment_root(&self.state.current.decisions))
@@ -2656,8 +2726,7 @@ impl Simulation {
                 &self.state.metadata.run_manifest_hash,
                 &self.state.metadata.run_configuration,
             )?;
-            let initial_scenario =
-                hashing::committed_initial_scenario(self.bound_initial_scenario());
+            let initial_scenario = self.bound_initial_scenario().map(CommittedScenario::of);
             Some(identity_commitment_root(
                 ENGINE_VERSION,
                 SNAPSHOT_FORMAT_VERSION,
@@ -2668,6 +2737,7 @@ impl Simulation {
                 self.state.current.authority_root_seed,
                 &descriptors,
                 &self.schema,
+                cancel,
             )?)
         } else {
             None
@@ -2711,7 +2781,10 @@ impl Simulation {
         }
     }
 
-    fn refresh_runtime_commitment_roots(&mut self) -> Result<CommitmentRoots, CanwuError> {
+    fn refresh_runtime_commitment_roots(
+        &mut self,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<CommitmentRoots, CanwuError> {
         if self.state.metadata.commitment_format_version != COMMITMENT_FORMAT_VERSION {
             return Err(CanwuError::new(
                 ErrorCode::UnsupportedSnapshotVersion,
@@ -2741,7 +2814,7 @@ impl Simulation {
             cache.sync(&self.state.evidence)?;
             cache.needs()
         };
-        let updates = self.compute_commitment_root_updates(needs)?;
+        let updates = self.compute_commitment_root_updates(needs, cancel)?;
         let boundary_head = self.boundary_head_hash().map(str::to_owned);
         let control = ControlCommitmentMaterial {
             plugin_registration_closed: self.state.metadata.plugin_registration_closed,
@@ -2782,8 +2855,15 @@ impl Simulation {
     }
 
     fn refresh_checkpoint_hash(&mut self) -> Result<(), CanwuError> {
+        self.refresh_checkpoint_hash_watched(&RestoreCancel::never())
+    }
+
+    fn refresh_checkpoint_hash_watched(
+        &mut self,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<(), CanwuError> {
         if self.state.metadata.commitment_format_version == COMMITMENT_FORMAT_VERSION {
-            let roots = self.refresh_runtime_commitment_roots()?;
+            let roots = self.refresh_runtime_commitment_roots(cancel)?;
             self.state.metadata.checkpoint_hash = checkpoint_hash_for_commitments(
                 &roots,
                 &self.state.metadata.run_manifest_hash,
@@ -2794,6 +2874,7 @@ impl Simulation {
                 self.state.metadata.rebound_seat.as_deref(),
             )?;
             self.state.metadata.commitment_roots = Some(roots);
+            restore_stages::ended("commitments: the rest and the checkpoint hash");
         } else if self.state.metadata.commitment_format_version == 0 {
             let state_hash = self.compute_boundary_state_hash()?;
             self.state.metadata.checkpoint_hash = checkpoint_hash_for_configuration(
@@ -2870,14 +2951,17 @@ impl Simulation {
                 ),
             ));
         }
-        validate_current_snapshot_contract(&snapshot)?;
-        scenario::validate_scenario_state_parts(&scenario::ScenarioStateParts {
-            start_time: snapshot.now,
-            entities: &snapshot.entities,
-            world: &snapshot.world,
-            knowledge: &snapshot.knowledge,
-            domain_records: &snapshot.domain_records,
-        })?;
+        validate_current_snapshot_contract(&snapshot, &RestoreCancel::never())?;
+        scenario::validate_scenario_state_parts(
+            &scenario::ScenarioStateParts {
+                start_time: snapshot.now,
+                entities: &snapshot.entities,
+                world: &snapshot.world,
+                knowledge: &snapshot.knowledge,
+                domain_records: &snapshot.domain_records,
+            },
+            &RestoreCancel::never(),
+        )?;
         let plugins = PluginRegistry::from_descriptors(snapshot.plugin_descriptors.clone())?;
         let (keyed_draws, mut knowledge_ledger) = validate_snapshot(&snapshot, &plugins)?;
         // The ledger validation rebuilt from the journal equals the decoded
@@ -2962,6 +3046,7 @@ impl Simulation {
             cancelled_ingress,
             current_domain_record_versions,
             evidence,
+            None,
         )?;
         simulation.state.scheduler.settled_boundaries =
             boundary_window::rebuild_settled_boundaries(
@@ -2986,7 +3071,9 @@ impl Simulation {
 
     /// Assembles a runtime from validated snapshot state, the derived
     /// scheduler and provenance indexes, and its evidence. Shared by the
-    /// snapshot and continuation-checkpoint restores.
+    /// snapshot and continuation-checkpoint restores. `record_store` is the
+    /// store validation built from the snapshot's own records, if it kept it;
+    /// without it the snapshot's records become the store.
     #[allow(clippy::too_many_arguments)]
     fn assemble_runtime(
         snapshot: SimulationSnapshot,
@@ -3000,6 +3087,7 @@ impl Simulation {
             Arc<CurrentDomainRecordVersion>,
         >,
         evidence: RuntimeEvidence,
+        record_store: Option<PersistentDomainRecordStore>,
     ) -> Result<Self, CanwuError> {
         Ok(Self {
             state: RuntimeState {
@@ -3059,13 +3147,24 @@ impl Simulation {
                             )
                         })
                         .collect(),
-                    domain_records: PersistentDomainRecordStore::from_records(
-                        snapshot
-                            .domain_records
-                            .into_iter()
-                            .map(|record| (record.reference.clone(), record))
-                            .collect(),
-                    )?,
+                    domain_records: {
+                        restore_stages::ended("runtime: move the state");
+                        if let Some(store) = record_store {
+                            drop(snapshot.domain_records);
+                            restore_stages::ended("runtime: free the input's records");
+                            store
+                        } else {
+                            let store = PersistentDomainRecordStore::from_records(
+                                snapshot
+                                    .domain_records
+                                    .into_iter()
+                                    .map(|record| (record.reference.clone(), record))
+                                    .collect(),
+                            )?;
+                            restore_stages::ended("runtime: build the record store");
+                            store
+                        }
+                    },
                     decisions: snapshot.decisions,
                     root_seed: snapshot.root_seed,
                     authority_root_seed: snapshot.authority_root_seed,

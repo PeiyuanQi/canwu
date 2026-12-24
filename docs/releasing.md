@@ -50,12 +50,15 @@ gate is the `continuation-gate` feature of `canwu-api`, a release test that CI
 and applications never enable, so lint it with the feature on as well. The
 commands also turn on `canwu-technology`'s feature of the same name, a hook
 that only turns on `canwu-api`'s, so that crate's tests can expect the gate's
-panic:
+panic. Since 0.35.0 `canwu-sim` and `canwu-api` also have the measuring
+feature `restore-stages`, which CI and applications never enable either, so
+lint those two crates once with it on:
 
 ```text
 cargo test --release --locked --workspace -- --ignored
 cargo clippy --locked --workspace --all-targets --features canwu-api/continuation-gate,canwu-technology/continuation-gate -- -D warnings
 cargo test --locked --workspace --features canwu-api/continuation-gate,canwu-technology/continuation-gate
+cargo clippy --locked -p canwu-sim -p canwu-api --all-targets --features canwu-api/restore-stages -- -D warnings
 ```
 
 Also compare the release's resource archive walk with the previous release's

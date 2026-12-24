@@ -260,6 +260,7 @@ for diagnostic in diagnostics.recent() {
 
 `canwu-resource` uses a diagnostic to report its [settlement fallback](/en/architecture/resources-production/#many-operations-in-one-boundary).
 Since 0.34.0 it uses a second one, described in the same section, to count the times it found its tally of active reservations wrong.
+Since 0.35.0 it uses a third, to count the times it found its index of each requester's demands wrong.
 
 ## Where extension systems run
 
@@ -267,7 +268,7 @@ The first-party extensions below use the same phases. The table helps you predic
 
 | Extension | Phase and cadence | System and work |
 | --- | --- | --- |
-| `canwu-movement` | 7, event-driven | `movement_lifecycle_apply_v1` applies admitted operations and incidents in admission order, runs one allocation pass per capacity pool, applies due legs, and retires closed executions. |
+| `canwu-movement` | 7, event-driven | `movement_lifecycle_apply_v1` retires capacity pools whose window ended more than 7 days ago and that no kept booking names, applies admitted operations and incidents in admission order, runs one allocation pass per capacity pool, applies due legs, and retires closed executions. |
 | `canwu-movement` | 8, event-driven | `movement_lifecycle_validate_v1` validates the staged movement runtime. |
 | `canwu-movement` | 13, event-driven | `movement_report_publish_v1` publishes movement reports that changed, each addressed to the holder allowed to see it. |
 | `canwu-culture` (`CultureBoundaryPlugin`) | 12, event-driven | `culture_exposure_intake_v1` queues admitted `culture_exposure_v1` batches. |

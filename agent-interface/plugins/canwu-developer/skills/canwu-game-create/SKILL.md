@@ -50,7 +50,10 @@ person-by-place-by-domain matrices.
    research output, and the run explorer.
 6. Save and restore with exact plugin rehydration. Use a continuation
    checkpoint (`continuation_checkpoint`, restored with
-   `from_continuation_checkpoint_verified`) as the player's save. Such a save
+   `from_continuation_checkpoint_verified`) as the player's save. To let the
+   player leave a long load, restore from the checkpoint's JSON with
+   `from_continuation_checkpoint_json_verified_cancellable` (0.35.0) and an
+   `AtomicBool` the host sets from another thread. Such a save
    keeps no segment, so as the run grows release retained evidence
    (`CompactedCanwu::release_evidence`) instead of sealing it, after draining
    `outbox_entries()` if the game sends effects outside. Keep a full snapshot

@@ -636,6 +636,15 @@ the bytes of the continuation checkpoint, and the month's wall time up to
 its seal; after the last, the time to restore that checkpoint. With the
 default report retention the held knowledge stays flat.
 
+A game that loads a save does not hold the run it saved, so the checkpoint is
+restored after that run and its archive store are dropped:
+`continuation_restore_run_dropped_ms` is the first such restore. Up to 0.34.0
+the profile restored it beside that run, as `continuation_restore_ms`; that
+figure needs `--run-in-memory` now, and the two are not comparable. The base
+run stays in memory in both. In an allocation build both now count allocator
+calls, as their names there say; before, they held milliseconds under that
+name.
+
 The gate preset is `--preset world --courts institution --cadence interval
 --held-cycles 24`.
 
@@ -644,6 +653,73 @@ only the state, the idle boundaries, the spread due day, and the due
 instant, on a run whose every scope is assessed without timing the bursts:
 the rows of the due instant in a fresh process, in a few minutes rather than
 the whole profile's hour.
+
+In a build with `--features restore-stages`, `held_knowledge` also carries
+`continuation_restore_stages`: the restore of the last month's checkpoint
+through `CompactedCanwu::from_continuation_checkpoint_json_verified`, split
+into the stages the engine names as each one ends. The elapsed build reports
+every stage's time over three marked restores (`restore_ms`), the longest
+stage (how long a cancel checked only between stages could wait), the time to
+free the restored run, and the share of the restore the named stages cover.
+Three unmarked restores alternate with them (`unmarked_restore_ms`), so the
+cost of the marks shows, and `restores_in_order` lists all six as they ran.
+The build with `--features restore-stages,allocation-counting` reports
+instead the most heap held during each stage and what is held at its end,
+above the start of the restore; the JSON text is the caller's and is not
+counted. Both list what the checkpoint holds: its JSON bytes, the bytes of
+its state, initial scenario, and knowledge, and its domain records per kind
+with the largest one. `json_decode` says which way the JSON was read (`fast`,
+or through a `value tree`) and the stages that say so. `--rows restore`, with
+`--held-cycles`, measures only the held months and this restore.
+`--run-in-memory` first measures the same beside the original run, as
+`continuation_restore_stages_run_in_memory`.
+
+`--rows restore-cancel`, with `--held-cycles`, in an elapsed build, measures
+instead the cancel of that restore:
+
+- `restore_cancel`: one restore for each of `--cancel-points N` points (24 by
+  default), at the middle of as many equal parts of an uncancelled restore's
+  time. A second thread sets the flag at the point. Each point has the result
+  (`outcome`, `error_code`), the time from the flag to the return with
+  everything freed (`flag_to_return_ms`), and the time from the flag to the
+  last check that saw it, after which the restore only frees
+  (`flag_to_last_work_ms`). The second needs the engine's marks, so a build
+  with `--features restore-stages`, and is `null` without them. A restore
+  that returned before its flag was set is reported as such and has neither.
+- `restore_cancel_flag_cost`: eight pairs of uncancelled restores, with a
+  flag that nobody sets and without one, the first of a pair alternating, and
+  the mean slowdown with its 95 % interval. Both run the same engine and
+  both check, so this shows only what the flag adds, and the limit on what
+  the checks cost is always `undecided`. `estimated_cost_of_the_checks`
+  stands beside it: the checks made while the JSON is decoded, counted in the
+  text, times the time of one.
+
+The slowest point is only the slowest of the points: a long stretch without a
+check can lie between two of them. `upper_bound_between_the_points` covers
+every cancel in between: for the work it adds the distance between two points
+to the second one's time, which holds as far as two restores take the same
+time; for the return it adds the slowest freeing seen to that. A cancel limit
+passes only if this bound is within it, fails if a point is over it, and is
+`undecided` otherwise. Its line names the widest gap between two points
+(`widest_gap_between_points_ms`) and about how many points could settle it.
+The 24 points of the default lie nearly a second apart on a restore of 20
+seconds, too far for the limit of one second, so raise `--cancel-points`.
+
+`limits` beside these figures holds each limit set for them, what was
+measured, and `pass`, `fail`, or `undecided` with the reason; each is also
+printed to stderr on a line that starts with `LIMIT`. The limit on the
+restore's time is relative to 0.34.0, which one program cannot measure, so it
+is always `undecided`: run this same source against both engines in one
+session and compare `unmarked_restore_ms`. The published 0.34.0 cannot be
+used, because its `canwu-api` has no `restore-stages` feature and cargo
+refuses the build. Take the 0.34.0 source, add only that feature and the marks
+(gap G-148 kept them as a patch, `g148-alpha-1-engine.patch`), copy this
+harness into it, and build with
+`--no-default-features --features compact-fork,restore-stages`, which leaves
+out the cancel that engine lacks.
+
+Every summary of samples has the slowest one as `max_ms` (`max_bytes` for a
+heap peak). With three samples `p95` is the median.
 
 The 2026-10-15 runs were recorded from the world-scale change's Phase 2
 (before the version bump), on one machine, the elapsed runs with nothing else

@@ -19,6 +19,7 @@ use canwu_api::{
     SimDuration, SimTime, TransportCapacityPoolV1, TransportExecution, TransportExecutionId,
     TransportExecutionState, allocate_capacity_bookings, delivery_completion_operation_key,
 };
+use std::collections::BTreeSet;
 
 /// Read access the lifecycle needs from the settlement view. Every answer is
 /// a function of current state, never of retained evidence, so a sealed run
@@ -599,6 +600,38 @@ impl MovementState {
         before != self.operation_outcomes.len()
     }
 
+    /// Retires every pool whose window ended more than
+    /// [`MovementLimitsV1::outcome_retention_minutes`] ago and that no kept
+    /// booking names, with its `retired_consumption`. Such a pool can grant
+    /// nothing more, and it holds nothing. Its identity stays reserved.
+    /// Returns whether any pool retired.
+    pub(crate) fn retire_pools(&mut self, at: SimTime) -> bool {
+        let retention = SimDuration::minutes(MovementLimitsV1::CURRENT.outcome_retention_minutes);
+        let mut ended = self
+            .pools
+            .iter()
+            .filter(|(_, pool)| {
+                pool.window_until
+                    .checked_add(retention)
+                    .is_some_and(|kept_until| at > kept_until)
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<BTreeSet<_>>();
+        if ended.is_empty() {
+            return false;
+        }
+        for binding in self.bookings.values() {
+            ended.remove(&binding.pool);
+        }
+        let retired = !ended.is_empty();
+        for id in ended {
+            self.pools.remove(&id);
+            self.retired_consumption.remove(&id);
+            self.retired_pools.insert(id);
+        }
+        retired
+    }
+
     fn offer_pool(
         &mut self,
         offer: &MovementPoolOfferV1,
@@ -653,6 +686,14 @@ impl MovementState {
                 .ok_or_else(|| MovementError::state("pool disappeared"))?;
             pool.revise(offer.window_from, offer.window_until, offer.quantity)?;
         } else {
+            // Before the limit, so that a retired identity is refused for
+            // good rather than for want of room.
+            if self.retired_pools.contains(&offer.pool) {
+                return Err(MovementError::new(
+                    MovementErrorCode::Conflict,
+                    "capacity pool identity is already used",
+                ));
+            }
             if self.pools.len() >= MovementLimitsV1::CURRENT.pools_per_runtime {
                 return Err(MovementError::new(
                     MovementErrorCode::LimitExceeded,

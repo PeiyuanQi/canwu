@@ -6,7 +6,8 @@
 //! the whole root is validated once, at the end of the boundary, after
 //! every record moved aside has been taken back. Allocation passes read the
 //! demands of their requester from an index the settlement builds when it
-//! starts ([`BoundarySettling::requesters`]). Neither the checks nor the
+//! starts ([`BoundarySettling::requesters`]); every build compares it with
+//! the demands once per boundary (G-146). Neither the checks nor the
 //! index is ever persisted: a root decoded, restored, or assembled by a
 //! host starts with every operation validated in full and no index, as
 //! before.
@@ -14,10 +15,11 @@
 //! **The per-operation path is production code.** When the fast attempt
 //! fails in any way, the plugin settles the boundary again from its start
 //! state on the per-operation path ([`OperationChecks::Named`]: a whole
-//! validation after every operation and nothing moved aside, with the
-//! index), and that settlement's result is the boundary's, so that the
-//! failure names the first operation that broke an invariant. Each such
-//! fallback leaves the run's host the plugin host diagnostic
+//! validation after every operation, nothing moved aside, and no index:
+//! every pass reads the demands themselves), and that settlement's result
+//! is the boundary's, so that the failure names the first operation that
+//! broke an invariant. Each such fallback leaves the run's host the plugin
+//! host diagnostic
 //! [`RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`], a [`ResourceSettleFallback`]
 //! the host reads with [`resource_settle_fallbacks`] and counts with
 //! [`resource_settle_fallback_count`]. The diagnostics are per run: the
@@ -66,7 +68,9 @@ pub struct ResourceSettleFallback {
     pub boundary_id: BoundaryId,
     /// The boundary's simulation time.
     pub at: SimTime,
-    /// How the fast attempt failed.
+    /// How the fast attempt failed. When the attempt failed before it
+    /// compared its running byte count, and that count differed, the
+    /// difference follows after `; ` (G-147).
     pub fast_attempt: String,
     /// The error the boundary failed with, which names the first operation
     /// that broke an invariant when one did. `None` when the settlement
@@ -125,24 +129,42 @@ pub fn resource_settle_fallbacks(
 /// fallbacks.
 ///
 /// **What it catches.** The tally is compared with a read of every
-/// reservation once per boundary, at its end, and whenever it is dropped
-/// in the middle of the boundary (a whole other root takes the root's
-/// place, or the tally fails where the read does not). So, in every build,
-/// a difference found at a drop is counted under this name whatever then
-/// ends the fast attempt, and a difference still held when the attempt
-/// reaches its end compares is counted even when the running count's
-/// difference ends it. A tally that differs but is never dropped, in an
-/// attempt that fails before its end compares (an operation's error, or
-/// the end validation), is neither compared nor counted: the boundary
-/// still falls back. A difference that a later write to the same reservation corrects
-/// within the boundary is not: a release build would need the read of
-/// every reservation after every operation that the tally exists to avoid.
+/// reservation once per boundary, at its end, whether or not the boundary
+/// changed anything, and whenever it is dropped in the middle of the
+/// boundary (a whole other root takes the root's place, or the tally fails
+/// where the read does not), or dropped by the fallback with the root of an
+/// attempt that failed before its end (an operation's error, or the end
+/// validation; G-147). So, in every build, a
+/// difference that lasts until the tally is dropped or the boundary ends is
+/// counted under this name, once, whatever ends the fast attempt. A
+/// difference that a later write to the same reservation corrects within
+/// the boundary is not: a release build would need the read of every
+/// reservation after every operation that the tally exists to avoid.
 /// Such a difference is caught by the debug builds' compare at every
 /// allocation pass and after every operation of the fast path, and by the
 /// unit tests' property test, which compares the tally with the read after
 /// every step, on its seeds that take a release build's route as well.
 pub const RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC: &str =
     "canwu.resource.settle_tally_mismatch.v1";
+
+/// The name of the plugin host diagnostic a fast attempt leaves when its
+/// requester index differs from the root's demands (G-146), beside the
+/// fallback ([`RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC`]) the same attempt then
+/// takes, which reads no index: a JSON object of the boundary id, its time,
+/// and the difference. A quiet run has none; any one is a stop for review.
+/// Count them as [`RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`] says.
+///
+/// **What it catches.** The fast path chooses an allocation's candidates
+/// from the index. Every build compares the index with the demands once per
+/// boundary: after the boundary's last read of it, or, when the attempt
+/// failed before that, just before the fallback. A difference that lasts
+/// until then is counted under this name, once. One that is gone by then is
+/// not, even when a pass read the index in between: a later write corrected
+/// it, or the demand it concerned left the root (a cancel, an expiry, an
+/// operation taken back). The debug builds' compare at every read catches
+/// that one.
+pub const RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC: &str =
+    "canwu.resource.settle_index_mismatch.v1";
 
 /// Leaves a tally mismatch, `difference`, of the boundary `context` settles,
 /// for the run's host (see
@@ -152,16 +174,44 @@ pub(crate) fn note_tally_mismatch(
     context: &canwu_api::BoundaryContext,
     difference: &str,
 ) {
+    note_difference(
+        view,
+        context,
+        RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
+        difference,
+    );
+}
+
+/// Leaves a requester index mismatch, `difference`, of the boundary
+/// `context` settles, for the run's host (see
+/// [`RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC`]).
+pub(crate) fn note_index_mismatch(
+    view: &SimulationView<'_>,
+    context: &canwu_api::BoundaryContext,
+    difference: &str,
+) {
+    note_difference(
+        view,
+        context,
+        RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC,
+        difference,
+    );
+}
+
+/// Leaves `difference` under the diagnostic `name`.
+fn note_difference(
+    view: &SimulationView<'_>,
+    context: &canwu_api::BoundaryContext,
+    name: &str,
+    difference: &str,
+) {
     let detail = serde_json::json!({
         "boundary_id": context.boundary_id,
         "at": context.at,
         "difference": difference,
     });
-    let kept = view.record_host_diagnostic(
-        RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
-        detail.to_string(),
-    );
-    debug_assert!(kept, "G-145: a tally mismatch was not recorded");
+    let kept = view.record_host_diagnostic(name, detail.to_string());
+    debug_assert!(kept, "a {name} diagnostic was not recorded");
 }
 
 /// Leaves `fallback` for the run's host, through the boundary system's
@@ -205,12 +255,14 @@ pub(crate) enum OperationChecks {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BoundarySettling {
     pub(crate) checks: OperationChecks,
-    /// The attached demands of each requester, kept while the plugin
-    /// settles a boundary; `None` otherwise. A requester without a demand
-    /// has no entry. It sits in the state, so each operation's rollback copy
-    /// and byte count copy it as well: two copies of D ids an operation,
-    /// small beside what those copies already cost.
+    /// The attached demands of each requester, kept while the plugin's fast
+    /// attempt settles a boundary; `None` otherwise. A requester without a
+    /// demand has no entry.
     pub(crate) requesters: Option<BTreeMap<KnowledgeHolderRef, BTreeSet<ResourceDemandId>>>,
+    /// Whether the boundary compared the index with the demands already
+    /// ([`ResourceState::compare_requester_index`]), so that a difference
+    /// is reported once (G-146).
+    index_compared: bool,
     /// The requesters a demand of which left the index in this boundary
     /// (test builds only): an index read for one of them after that is
     /// counted ([`switch::Counts::index_reads_after_forget`]).
@@ -284,10 +336,13 @@ impl BoundarySettling {
 
 impl ResourceState {
     /// Starts the plugin's settlement of one boundary on this state: each
-    /// operation checks `checks`, and, with `index`, the demands of each
-    /// requester are indexed until the state is persisted.
-    pub(crate) fn begin_boundary_settling(&mut self, checks: OperationChecks, index: bool) {
+    /// operation checks `checks`, and the fast attempt
+    /// ([`OperationChecks::Limits`]) indexes the demands of each requester
+    /// until the state is persisted. The fallback indexes nothing, so that a
+    /// fault of the index cannot reach it (G-146).
+    pub(crate) fn begin_boundary_settling(&mut self, checks: OperationChecks) {
         self.settling.checks = checks;
+        self.settling.index_compared = false;
         // The running byte count (G-144) starts with the boundary's first
         // limit check, from the whole root; the reservation tally (G-145)
         // with its first allocation.
@@ -295,9 +350,10 @@ impl ResourceState {
         self.undo.drop_tally();
         self.undo.dropped_tally_mismatch = None;
         self.undo.dropped_count_mismatch = None;
+        self.undo.compared_at_end = false;
         #[cfg(test)]
         self.settling.forgotten.clear();
-        self.settling.requesters = index.then(|| {
+        self.settling.requesters = (checks == OperationChecks::Limits).then(|| {
             let mut requesters = BTreeMap::<KnowledgeHolderRef, BTreeSet<ResourceDemandId>>::new();
             for demand in self.demands.values() {
                 requesters
@@ -305,17 +361,24 @@ impl ResourceState {
                     .or_default()
                     .insert(demand.id.clone());
             }
+            #[cfg(test)]
+            switch::open_index_gap(&mut requesters);
             requesters
         });
     }
 
     /// The attached demands of `requester`, in identity order, when the
     /// settlement indexes them; `None` when it does not, and the caller
-    /// scans. Debug builds check the index against the demands.
+    /// scans. Only the fast attempt reads the index: every other path scans
+    /// even on a state that holds one (G-146). Debug builds check the index
+    /// against the demands at every read.
     pub(crate) fn indexed_requester_demands(
         &self,
         requester: &KnowledgeHolderRef,
     ) -> Option<Vec<&ResourceDemand>> {
+        if self.settling.checks != OperationChecks::Limits {
+            return None;
+        }
         let index = self.settling.requesters.as_ref()?;
         #[cfg(test)]
         if self.settling.forgotten.contains(requester) {
@@ -327,16 +390,67 @@ impl ResourceState {
             .flatten()
             .filter_map(|id| self.demands.get(id))
             .collect();
-        debug_assert_eq!(
-            demands.iter().map(|demand| &demand.id).collect::<Vec<_>>(),
-            self.demands
-                .values()
-                .filter(|demand| &demand.requester == requester)
-                .map(|demand| &demand.id)
-                .collect::<Vec<_>>(),
-            "the requester index differs from the attached demands"
-        );
+        #[cfg(debug_assertions)]
+        if !release_compares() {
+            assert_eq!(
+                demands.iter().map(|demand| &demand.id).collect::<Vec<_>>(),
+                self.demands
+                    .values()
+                    .filter(|demand| &demand.requester == requester)
+                    .map(|demand| &demand.id)
+                    .collect::<Vec<_>>(),
+                "the requester index differs from the attached demands"
+            );
+        }
         Some(demands)
+    }
+
+    /// How the requester index differs from the attached demands, in every
+    /// build, once per boundary; `None` when it does not, when the state
+    /// keeps no index, or when the boundary compared it already (G-146, see
+    /// [`RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC`]).
+    ///
+    /// Every indexed id must be a demand of the requester it is under. A
+    /// demand has one requester, so no two indexed ids are then the same
+    /// demand, and as many ids as demands means every demand is indexed:
+    /// one lookup a demand, and no second index.
+    pub(crate) fn compare_requester_index(&mut self) -> Option<String> {
+        let index = self.settling.requesters.as_ref()?;
+        if std::mem::replace(&mut self.settling.index_compared, true) {
+            return None;
+        }
+        let mut indexed = 0_usize;
+        for (requester, ids) in index {
+            let stray = ids.iter().find(|id| {
+                self.demands
+                    .get(*id)
+                    .is_none_or(|demand| &demand.requester != requester)
+            });
+            if let Some(id) = stray {
+                return Some(format!(
+                    "the requester index lists demand `{}` under a requester whose demand the root does not hold",
+                    id.as_str()
+                ));
+            }
+            indexed += ids.len();
+        }
+        if indexed == self.demands.len() {
+            return None;
+        }
+        self.demands
+            .values()
+            .find(|demand| {
+                index
+                    .get(&demand.requester)
+                    .is_none_or(|ids| !ids.contains(&demand.id))
+            })
+            .map(|demand| {
+                format!(
+                    "the requester index holds {indexed} of {} demands and misses demand `{}`",
+                    self.demands.len(),
+                    demand.id.as_str()
+                )
+            })
     }
 }
 
@@ -408,8 +522,8 @@ pub(crate) enum SettlePath {
     #[default]
     Fast,
     /// The fallback, forced: the boundary settles on
-    /// [`OperationChecks::Named`] at once, as when its fast attempt failed,
-    /// and leaves a fallback diagnostic.
+    /// [`OperationChecks::Named`] at once, with no requester index, as when
+    /// its fast attempt failed, and leaves a fallback diagnostic.
     Named,
 }
 
@@ -424,12 +538,6 @@ pub(crate) const fn settle_path() -> SettlePath {
 #[cfg(test)]
 pub(crate) use switch::settle_path;
 
-/// Whether the plugin settles on the per-operation path of 0.32.0.
-#[inline]
-pub(crate) fn old_path() -> bool {
-    settle_path() == SettlePath::Old
-}
-
 /// Whether a debug build skips its whole validation after every operation
 /// of the fast attempt, and so takes the route a release build takes:
 /// always `false` outside this crate's unit tests.
@@ -441,6 +549,16 @@ pub(crate) const fn release_checks() -> bool {
 
 #[cfg(all(debug_assertions, test))]
 pub(crate) use switch::release_checks;
+
+/// Whether a unit test skips the compares only debug builds make of the
+/// running count, the reservation tally, and the requester index, as a
+/// release build does (G-146, G-147).
+#[cfg(all(debug_assertions, not(test)))]
+pub(crate) const fn release_compares() -> bool {
+    false
+}
+#[cfg(test)]
+pub(crate) use switch::release_compares;
 
 /// Whether a unit test shifted the running byte count by a byte, to see
 /// the boundary fall back: always `false` outside this crate's unit tests.
@@ -465,6 +583,17 @@ pub(crate) const fn reserved_tally_shifted() -> bool {
 #[cfg(test)]
 pub(crate) use switch::reserved_tally_shifted;
 
+/// Whether a unit test made the requester index miss a demand, to see the
+/// boundary fall back: always `false` outside this crate's unit tests.
+#[cfg(not(test))]
+#[inline]
+pub(crate) const fn index_gap_armed() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) use switch::index_gap_armed;
+
 /// The test-only switches and counters of the differential and rule tests.
 /// They are thread-local, and the simulation settles a boundary on the
 /// thread that asks for it, so a test sets and reads them for its own runs
@@ -473,8 +602,10 @@ pub(crate) use switch::reserved_tally_shifted;
 #[cfg(test)]
 pub(crate) mod switch {
     use super::{OperationChecks, SettlePath};
-    use crate::{ResourceOperationKey, ResourceState};
+    use crate::{ResourceDemandId, ResourceOperationKey, ResourceState};
+    use canwu_api::KnowledgeHolderRef;
     use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// How an armed fault breaks an invariant that no limit covers.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -484,6 +615,13 @@ pub(crate) mod switch {
         /// A forged semantic digest on the operation's own outcome, a
         /// record that moves aside after its packet.
         ForgedOutcomeDigest,
+        /// The operation fails after its own writes and before its outcome
+        /// is recorded, so the root is left half written and does not
+        /// encode (G-147).
+        StopsMidway,
+        /// The operation fails right after its outcome is recorded: the root
+        /// is half written, and encodes (G-147).
+        StopsRecorded,
     }
 
     /// What the settlements of one counted stretch did.
@@ -521,6 +659,7 @@ pub(crate) mod switch {
     thread_local! {
         static PATH: Cell<SettlePath> = const { Cell::new(SettlePath::Fast) };
         static RELEASE_CHECKS: Cell<bool> = const { Cell::new(false) };
+        static RELEASE_COMPARES: Cell<bool> = const { Cell::new(false) };
         static COPY_ROLLBACK: Cell<bool> = const { Cell::new(false) };
         static RUNNING_SHIFT: Cell<bool> = const { Cell::new(false) };
         static TALLY_SHIFT: Cell<bool> = const { Cell::new(false) };
@@ -530,6 +669,7 @@ pub(crate) mod switch {
         static MEASURED: RefCell<Option<Vec<(ResourceOperationKey, usize)>>> =
             const { RefCell::new(None) };
         static FAULT: RefCell<Option<(ResourceOperationKey, Fault)>> = const { RefCell::new(None) };
+        static INDEX_GAP: RefCell<Option<ResourceDemandId>> = const { RefCell::new(None) };
         static COUNTS: RefCell<Counts> = RefCell::new(Counts::default());
     }
 
@@ -558,6 +698,28 @@ pub(crate) mod switch {
             }
         }
         let _reset = Reset(COPY_ROLLBACK.with(|cell| cell.replace(copy)));
+        run()
+    }
+
+    /// Whether this thread skips the compares of the running count, the
+    /// reservation tally, and the requester index that debug builds make at
+    /// every allocation pass and after every operation of the fast path
+    /// (G-146, G-147).
+    pub(crate) fn release_compares() -> bool {
+        RELEASE_COMPARES.with(Cell::get)
+    }
+
+    /// Runs `run` without those compares, as a release build settles: a
+    /// tally, a count, or an index that goes wrong is found only where every
+    /// build compares it.
+    pub(crate) fn with_release_compares<T>(run: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RELEASE_COMPARES.with(|cell| cell.set(self.0));
+            }
+        }
+        let _reset = Reset(RELEASE_COMPARES.with(|cell| cell.replace(true)));
         run()
     }
 
@@ -654,6 +816,39 @@ pub(crate) mod switch {
             }
         }
         let _reset = Reset(INDEX_POISON.with(|cell| cell.replace(true)));
+        run()
+    }
+
+    /// Whether [`with_index_gap`] is armed on this thread.
+    pub(crate) fn index_gap_armed() -> bool {
+        INDEX_GAP.with(|cell| cell.borrow().is_some())
+    }
+
+    /// Takes the demand [`with_index_gap`] names out of `requesters`.
+    pub(crate) fn open_index_gap(
+        requesters: &mut BTreeMap<KnowledgeHolderRef, BTreeSet<ResourceDemandId>>,
+    ) {
+        INDEX_GAP.with(|cell| {
+            if let Some(id) = cell.borrow().as_ref() {
+                requesters.retain(|_, ids| {
+                    ids.remove(id);
+                    !ids.is_empty()
+                });
+            }
+        });
+    }
+
+    /// Runs `run` with the requester index of every boundary that starts in
+    /// it missing demand `id` (G-146, CM Design's exit).
+    pub(crate) fn with_index_gap<T>(id: ResourceDemandId, run: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                INDEX_GAP.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        INDEX_GAP.with(|cell| *cell.borrow_mut() = Some(id));
+        let _reset = Reset;
         run()
     }
 
@@ -801,6 +996,32 @@ pub(crate) mod switch {
         run()
     }
 
+    /// Fails the operation under `key` before its outcome is recorded when
+    /// [`Fault::StopsMidway`] is armed for it.
+    pub(crate) fn stop_midway(key: &ResourceOperationKey) -> Result<(), crate::ResourceError> {
+        stop_at(key, Fault::StopsMidway)
+    }
+
+    /// Fails the operation under `key` right after its outcome is recorded
+    /// when [`Fault::StopsRecorded`] is armed for it.
+    pub(crate) fn stop_recorded(key: &ResourceOperationKey) -> Result<(), crate::ResourceError> {
+        stop_at(key, Fault::StopsRecorded)
+    }
+
+    fn stop_at(key: &ResourceOperationKey, point: Fault) -> Result<(), crate::ResourceError> {
+        let armed = FAULT.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|(armed, fault)| armed == key && *fault == point)
+        });
+        if armed {
+            return Err(crate::ResourceError::InvalidDefinition(
+                "the operation was stopped midway by a unit test".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Breaks an invariant of `state` when a fault is armed for `key`, one
     /// that only the whole validation refuses.
     pub(crate) fn inject_fault(state: &mut ResourceState, key: &ResourceOperationKey) {
@@ -811,6 +1032,8 @@ pub(crate) mod switch {
                 .map(|(_, fault)| *fault)
         });
         match armed {
+            // Raised earlier, by [`stop_midway`] and [`stop_recorded`].
+            Some(Fault::StopsMidway | Fault::StopsRecorded) => {}
             Some(Fault::DanglingDirtyDemand) => {
                 state.undo.dirty_demands.insert(
                     &mut state.dirty_demands,

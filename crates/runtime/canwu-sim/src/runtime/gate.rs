@@ -10,6 +10,7 @@
 //! hooks are not part of the public contract, and applications must never
 //! enable the feature.
 
+use super::restore_cancel::RestoreCancel;
 use super::{
     CanwuError, CommitmentDomains, CompactedSimulation, ContinuationCheckpoint, ErrorCode,
     RandomStreamState, Simulation,
@@ -48,17 +49,21 @@ impl Simulation {
         checkpoint: ContinuationCheckpoint,
         hash: &str,
     ) -> Result<CompactedSimulation, CanwuError> {
-        if checkpoint.compute_continuation_hash()? != hash {
+        let never = RestoreCancel::never();
+        let material_hash = checkpoint.compute_continuation_hash()?;
+        if material_hash != hash {
             return Err(CanwuError::new(
                 ErrorCode::InvalidSnapshot,
                 "continuation checkpoint does not match the stored continuation hash",
             ));
         }
-        let mut simulation = Self::restore_continuation(checkpoint)?;
+        let (mut simulation, carried) =
+            Self::restore_continuation(checkpoint, Some(material_hash), &never)?;
+        simulation.reproduce_checkpoint_hash(&carried, &never)?;
         simulation.archive_attachment = Arc::clone(&self.archive_attachment);
         simulation.adopt_registry_of(self)?;
         simulation.ensure_runtime_ready()?;
-        simulation.verify_continuation_round_trip(hash)?;
+        simulation.verify_continuation_round_trip(hash, &never)?;
         simulation.into_compacted()
     }
 

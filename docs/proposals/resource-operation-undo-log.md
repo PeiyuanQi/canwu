@@ -10,7 +10,12 @@ rounds and a follow-up, which ended "OK to test". CM Design's answers
 `<CMD-4>` reference stays copy-based (CM Design's ruling on the profile).
 The integrated candidate passed the G-144 and G-145 performance checks on
 2026-12-19. The corrected property test passed in both library runs and
-its long release variant. Both changes are in the 0.34.0 candidate.
+its long release variant. Both changes shipped in 0.34.0.
+
+G-146 (the requester index is checked in every build, and the fallback reads
+none) and G-147 (a fast attempt compares before its tally and count are
+dropped) are implemented in 0.35.0. They were reviewed in two rounds on
+2026-12-24, and their tests passed on the same day.
 
 ## Problem
 
@@ -191,7 +196,8 @@ can require an extra check and rebuild. A boundary without a running
 count skips its comparison. Debug builds also check each operation.
 
 **The comparison (`<CMD-4>`).** Once per boundary, after the end
-validation, the plugin compares any retained running count with
+validation (since 0.35.0 also without one, when the boundary changed
+nothing), the plugin compares any retained running count with
 `encoded_root_bytes_by_copy` (`compare_running_root_bytes`). A mismatch is an
 error that ends the fast attempt: the boundary falls back to the copy path,
 and the fallback diagnostic records it (`resource_settle_fallback_count`,
@@ -251,16 +257,39 @@ difference ends the attempt; an end compare whose own sync fails reports
 the difference the sync kept, not its error; and a difference kept at a
 drop when the attempt then fails for another reason, before the end
 compares, is counted with the fallback (`settle_resource_lifecycle`). Each
-difference is counted once. The limit: a tally that differs but is never
-dropped, in an attempt that fails before its end compares (an operation's
-error, or the end validation in `settle_lifecycle_on`), is neither compared
-nor counted; the boundary still falls back, and no compare is added there.
+difference is counted once.
 
-Not covered by any test: the two plugin hunks of N1 (c), in
-`settle_resource_lifecycle` (taking a kept difference out of the failed
-attempt's work, and noting it before the fallback). Removing the `take()`
-would pass every test; they were checked by reading only. The name is
-exported as
+**An attempt that fails before its end compares (G-147, 0.35.0).** An
+operation's error or the end validation in `settle_lifecycle_on` can end the
+attempt while it still holds a tally and a running count. The fallback drops
+both with the attempt's root, so `compare_before_fallback` compares them
+first. A tally difference is counted as above. A running count difference is
+added to the fallback record's `fast_attempt`, after the error that ended the
+attempt. The root may be half written at that point and need not encode, so
+the two numbers are compared only when the split copy counts too. Nothing is
+compared when the end of the boundary already did. In 0.34.0 neither was
+compared nor counted there.
+
+**A boundary that changes nothing (G-147, 0.35.0).** Its attempt returns
+before the end validation, and in 0.34.0 also before the end compares, so a
+tally or a count that differed was dropped uncounted, although it may be the
+reason an operation was refused for room. Such a boundary now runs the same
+end compares (`compare_at_attempt_end`). One that tried no operation (only
+wakes, resends, or packets skipped before they settle) keeps neither, so only
+its index is compared. An operation refused for archive or outcome room can
+leave a tally, whose compare reads every reservation. One refused at the byte
+cap leaves a count as well, whose compare copies and encodes the root once
+more; that refusal already validated the whole root.
+
+The byte-cap case is the costly one: both compares together take 1.22 ms at
+512 demands and 4.25 ms at 2,048 (median of 31, release build, Windows
+development machine, 2026-12-24), of a boundary that takes about 4.5 and
+17 ms in all. CM Design accepted it with limits of its own, 1.5 and 5 ms,
+because the case is rare and a wrong total that caused a refusal would
+otherwise leave no trace. The limits of 0.48 and 2.0 ms stay for every other
+boundary.
+
+The diagnostic's name is exported as
 `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`, beside
 `RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC` (additive, CM Design, fix round 1);
 count it with `PluginHostDiagnostics::count(PLUGIN_NAME, …)`.
@@ -272,8 +301,39 @@ The allocation's remainder of the requester's open demands is summed over
 G-142's requester index on the fast path only, with a debug comparison
 against the read of every demand. The fallback (`Named`) and `Full` read
 every demand for it, as 0.33.0 did (CM Design, fix round 1), so a fault of
-the index cannot reach the fallback's remainder; `Named` still reads the
-index to choose its candidates, as in 0.33.0.
+the index cannot reach the fallback's remainder. In 0.34.0 `Named` still read
+the index to choose its candidates, as in 0.33.0; G-146 ended that.
+
+**The requester index is checked, and the fallback reads none (G-146,
+0.35.0, CM Design's ruling).** The fast path chooses an allocation's
+candidates from the index, and up to 0.34.0 only debug builds compared it
+with the demands, while the fallback read an index too: a fault of the index
+in a release build would have settled the wrong demands, with nothing
+recorded. Now:
+
+- Only the fast attempt builds and reads the index
+  (`begin_boundary_settling`, `indexed_requester_demands`). The fallback
+  scans the demands.
+- Every build compares the index with the demands once per boundary
+  (`compare_requester_index`): after the boundary's last read of it, whether
+  or not the root changed, or in `compare_before_fallback` when the attempt
+  failed earlier. Every indexed id must be a demand of the requester it is
+  under, and there must be as many ids as demands. That is one lookup a
+  demand, and no second index.
+- A difference is counted once as
+  `canwu.resource.settle_index_mismatch.v1`
+  (`RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC`), and falls back. A tally that
+  is wrong as well is still counted, before the fallback.
+- **Limit:** a difference that is gone before the compare isn't caught, even
+  when a pass read the index in between: a later write of the same boundary
+  corrected it, or the demand it concerned left the root (a cancel, an
+  expiry, an operation taken back). Only the debug builds' compare at every
+  read catches it.
+- Cost gate: at most 1 % of the accepted boundary, 0.48 ms at 512 demands and
+  2.0 ms at 2,048. Met: 0.13 ms at 512 (worst 0.15) and 0.56 ms at 2,048
+  (worst 0.67), the median of 31 samples with a cold cache on the Windows
+  development PC (2026-12-24). `the_index_compare_costs` in
+  `settle_tests.rs`, a release-mode measurement run by hand, prints it.
 
 ### Where a count or a tally is dropped
 
@@ -290,11 +350,15 @@ candidate; paths are under `crates/extensions/canwu-resource/src/`.
 | T3 | tally | `reserved_tally.rs:220` (a sync that fails) | `allocate` (`runtime.rs:4540`) and every compare | yes | yes: a read of every reservation; a difference only where the read succeeds |
 | T4 | tally | `settle.rs:292` | `begin_boundary_settling` (`plugin.rs:3257`) | no: the boundary's start, which also clears the kept differences | not needed |
 | T5 | tally | a clone has none (`undo.rs:1237`) | forks, decoded roots, debug shadows, sweep probes | no; the one clone put in the root's place mid-boundary is the adopted candidate (`runtime.rs:2934`), which brings the moved log and tally | not needed |
+| T6 | tally | `settle_resource_lifecycle` (`plugin.rs`): the failed fast attempt's root is dropped whole (added in 0.35.0, G-147) | any error of the fast attempt | the attempt ends here | yes (`compare_before_fallback`, `undo.rs`), unless the end compares ran |
+| T7 | tally | `settle_lifecycle_on` (`plugin.rs`): a boundary that changed nothing returns, and its work is dropped (added in 0.35.0, G-147) | the unchanged return | the attempt ends here | yes, by the end compares (`compare_at_attempt_end`, `plugin.rs`) |
 | C1 | count | `undo.rs:955` (`whole_root_replaced` → `untrack`), when counted from the whole root since the copy (`drops_count_when_replaced`, `undo.rs:965`) | as T1 and T2 | yes | yes (`undo.rs:1381`) |
 | C2 | count | `running_bytes.rs:1442` onward: a failed count does not put `running` back | the limit check (`runtime.rs:9763`), the end compare (`running_bytes.rs:1490`), `compare_before_drop` | yes | yes: a copy count (`running_bytes.rs:1470`); a difference only where the copy counts |
 | C3 | count | `settle.rs:291` | `begin_boundary_settling` | no | not needed |
 | C4 | count | `root.rs:1351` (`refresh_custodian_index`), `root.rs:1370` (`refresh_hot_terminal_ledger`) | public fixture helpers; the crate's only caller is `into_records` (`root.rs:2057`) | no: off the plugin's settle path | no |
 | C5 | count | a clone has none | as T5 | no | not needed |
+| C6 | count | as T6 (added in 0.35.0, G-147) | as T6 | the attempt ends here | yes, where the copy counts too, unless the end compares ran |
+| C7 | count | as T7 (added in 0.35.0, G-147) | as T7 | the attempt ends here | yes, by the end compares |
 
 Not drops: `begin_operation_log` takes the count and puts it back; a sync
 that succeeds puts the tally back; `rollback_operation_log` and
@@ -326,10 +390,12 @@ sync and the read, or the count and the copy) records no difference
   take-back), and the counted byte number is the copy-based one (checked in
   debug builds after every count).
 - **Public API:** no public signature or type changed, including the types
-  of `ResourceState`'s public fields. G-142's contracts (the fallback, its
-  diagnostics, the requester index) are unchanged. One public item is added:
-  the constant `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC` (CM Design, fix
-  round 1).
+  of `ResourceState`'s public fields. G-142's contracts (the fallback and its
+  diagnostics) are unchanged; since 0.35.0 its requester index is compared in
+  every build and the fallback keeps none (G-146). Two public items are
+  added, both constants: `RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC` (0.34.0;
+  CM Design, fix round 1) and `RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC`
+  (0.35.0).
 
 ## Safety checks
 
@@ -516,9 +582,9 @@ In `crates/extensions/canwu-resource/src/settle_tests.rs`:
   - `the_reservation_tally_is_never_state_and_the_slow_path_never_reads_it`:
     the encoding, a canonical digest and equality are the same with the tally
     built and without it, and an allocation under `Named` and under `Full`
-    settles the same with a spoiled tally and a poisoned requester index
-    (`switch::with_requester_index_poisoned`) as without them, reading no
-    remainder from the index.
+    settles the same with a spoiled tally, an empty requester index and a
+    poisoned index remainder (`switch::with_requester_index_poisoned`) as
+    without them.
   - `a_reservation_tally_that_differs_falls_back_and_is_counted`: a test-only
     switch makes the per-boundary comparison of a tally still kept differ;
     each boundary that kept a tally falls back, the mismatches are counted
@@ -545,3 +611,32 @@ In `crates/extensions/canwu-resource/src/settle_tests.rs`:
     kept, and the end compares report it.
   - The differential tests require zero tally mismatches beside zero
     fallbacks.
+- G-147 (0.35.0):
+  - `a_wrong_tally_is_counted_when_the_attempt_fails_for_another_reason`: a
+    broken invariant fails the attempt while its tally is wrong, once with a
+    right running count and once with a wrong one. The tally counter reads
+    exactly 1, and the fallback record names the count, after the invariant,
+    only when it is wrong.
+  - `an_attempt_that_fails_in_the_middle_of_an_operation_reports_no_difference`:
+    an operation stopped before its outcome is recorded (the root does not
+    encode) and right after (it does, and the count is compared), with a
+    right tally and a right count.
+  - `a_wrong_tally_the_boundary_end_reported_is_not_counted_again_at_the_fallback`:
+    each difference is reported once, a difference kept at an earlier drop
+    included, and the next boundary compares again.
+- G-146 (0.35.0):
+  - `a_requester_index_that_misses_a_demand_falls_back_and_is_counted`: with
+    one demand missing, a pass would settle other demands. The boundary
+    counts one mismatch, falls back once, and leaves the old path's bytes.
+  - `a_wrong_index_is_counted_once_whatever_ends_the_attempt`: once when an
+    operation ends the attempt first, and once beside a wrong tally.
+  - `an_index_entry_that_no_demand_of_its_requester_backs_is_a_difference`:
+    an unknown demand, and one listed under another requester.
+  - `the_index_compare_costs` (`#[ignore]`): prints the compare's cost in a
+    release build, and beside it the cost of the end compares of a boundary
+    that kept a tally and a count (G-147).
+- `a_boundary_that_changes_nothing_still_compares_its_index_tally_and_count`
+  (G-146, G-147): one pass the byte cap refuses, with a wrong index and with a
+  wrong tally, each of which counts one mismatch and one fallback, and with a
+  wrong count, which falls back once and is named in the record. The skip is
+  the old path's.

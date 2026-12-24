@@ -30,6 +30,10 @@ serde_json.workspace = true
 # with a sealed run restored from continuation checkpoints and panics on any
 # divergence.
 continuation-gate = ["canwu-sim/continuation-gate"]
+# Measuring aid for the performance harness; not part of the supported API,
+# and applications must never enable it. A continuation restore names each of
+# its stages as the stage ends.
+restore-stages = ["canwu-sim/restore-stages"]
 
 [lints]
 workspace = true

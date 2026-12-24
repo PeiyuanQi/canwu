@@ -11,11 +11,16 @@ publish = false
 [workspace]
 
 [features]
-default = ["compact-fork"]
+default = ["compact-fork", "restore-cancel"]
 allocation-counting = []
 # `keyed-draw-profile` measures `CompactedCanwu::fork`, which engines before
 # 0.16.0 lack; build their exports with `--no-default-features`.
 compact-fork = []
+# `fiscal-world-profile` splits its continuation restore into stages.
+restore-stages = ["canwu-api/restore-stages"]
+# `fiscal-world-profile --rows restore-cancel` calls the cancellable restore,
+# which engines before 0.35.0 lack; build their exports without this feature.
+restore-cancel = []
 
 [dependencies]
 canwu-api = { path = "../../crates/api/canwu-api" }

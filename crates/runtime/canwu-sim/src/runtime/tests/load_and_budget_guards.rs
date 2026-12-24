@@ -2,7 +2,10 @@
 //! accept, knowledge publication reservations, and the request ID a queued
 //! command must carry.
 
+use super::record_changes::{ALL_WATCHED, settle_through};
 use super::*;
+use crate::runtime::persistence::FULL_INITIAL_SEARCH;
+use crate::runtime::state::{INITIAL_RECORDS_READ, InitialRecordIndex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const DECLARING: &str = "fixture-initial-declarations";
@@ -210,6 +213,210 @@ fn an_initial_record_declaring_initial_scenario_evidence_is_refused_at_load() {
             "{error}"
         );
     }
+}
+
+/// How many initial records of [`run_from_initial_records`] no boundary
+/// changes.
+const UNCHANGED: usize = 5;
+
+/// A run three boundaries old whose scenario starts it with records at
+/// several versions. The first boundary changes the last of them, so its
+/// current records come from the scenario and from boundaries.
+fn run_from_initial_records() -> Simulation {
+    let (mut scenario, ids) = demo_scenario();
+    let record = |kind: &str, id: &str, version: u64| DomainRecord {
+        owner: ALL_WATCHED.name().to_owned(),
+        version,
+        ..initial_record(
+            DomainRecordKind::new("fixture.changes", kind),
+            id,
+            serde_json::json!({ "boundary": 0 }),
+        )
+    };
+    scenario.domain_records = (0..UNCHANGED)
+        .zip([1, 2, 3].into_iter().cycle())
+        .map(|(index, version)| record("kind-00", &format!("unchanged-{index}"), version))
+        .collect();
+    scenario
+        .domain_records
+        .push(record("kind-03", "slot-00-0", 1));
+    let configuration = RunConfiguration::play_as_character(
+        "seat.commander",
+        "controller.human",
+        ids.commander,
+        "permission.military-command",
+    )
+    .with_record_change_window(2);
+    let manifest = manifest_for_configuration(&scenario, &configuration);
+    let mut simulation = Simulation::new_with_run_configuration_and_plugins(
+        2_702,
+        scenario,
+        manifest,
+        configuration,
+        &[&ALL_WATCHED],
+    )
+    .expect("the fixture should load");
+    settle_through(&mut simulation, 3);
+    let changed = simulation
+        .domain_record(&DomainRecordRef::new(
+            "fixture.changes",
+            "kind-03",
+            "slot-00-0",
+        ))
+        .expect("the changed record");
+    assert_eq!(changed.version, 2, "a boundary changed an initial record");
+    simulation
+}
+
+/// What `work` answers when the initial scenario is searched in full.
+fn by_full_search<T>(work: impl FnOnce() -> T) -> T {
+    FULL_INITIAL_SEARCH.set(true);
+    let answer = work();
+    FULL_INITIAL_SEARCH.set(false);
+    answer
+}
+
+/// A checkpoint, a seal, and a restore ask of each current record that no
+/// boundary changed whether the initial scenario holds it. The index answers
+/// as the full search does for every record, and the evidence found, its
+/// order, and the refusal are the same: also when the scenario holds a
+/// record twice, holds none, or is missing, and when the index does not fit
+/// the scenario.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn the_index_finds_the_initial_records_the_full_search_finds() {
+    let simulation = run_from_initial_records();
+    INITIAL_RECORDS_READ.set(0);
+    let found = simulation
+        .evidence_dependencies()
+        .expect("the run's evidence is found");
+    assert!(!found.is_empty(), "the boundaries' changes are evidence");
+    assert_eq!(
+        INITIAL_RECORDS_READ.get(),
+        UNCHANGED,
+        "one scenario record is read for each current one that came from it"
+    );
+
+    let own = simulation
+        .state
+        .metadata
+        .initial_scenario
+        .as_deref()
+        .expect("the run binds its scenario")
+        .clone();
+    let changed = |change: &dyn Fn(&mut Vec<DomainRecord>)| {
+        let mut scenario = own.clone();
+        change(&mut scenario.domain_records);
+        scenario
+    };
+    let without_first = changed(&|records| {
+        records.remove(0);
+    });
+    // The index names the later of two records with one reference.
+    let twice = changed(&|records| {
+        let mut later = records[1].clone();
+        later.version += 7;
+        records.insert(2, later);
+    });
+    let another_version = changed(&|records| records[1].version += 7);
+    let empty = changed(&|records| records.clear());
+    let index = |scenario: &Scenario| InitialRecordIndex::of(Some(scenario));
+    let cases = [
+        ("its own index", Some(&own), index(&own), true),
+        ("an empty index", Some(&own), index(&empty), true),
+        ("shifted places", Some(&own), index(&without_first), true),
+        ("places past the end", Some(&own), index(&twice), true),
+        ("a record held twice", Some(&twice), index(&twice), true),
+        (
+            "a record left out",
+            Some(&without_first),
+            index(&own),
+            false,
+        ),
+        (
+            "another version",
+            Some(&another_version),
+            index(&another_version),
+            false,
+        ),
+        ("no records", Some(&empty), index(&empty), false),
+        ("no scenario", None, index(&own), false),
+    ];
+    let mut asked: Vec<DomainRecord> = simulation.domain_records().cloned().collect();
+    asked.extend(twice.domain_records.iter().cloned());
+    for (label, scenario, index, accepted) in cases {
+        let mut run = simulation.fork();
+        run.state.metadata.initial_scenario = scenario.cloned().map(Arc::new);
+        run.state.metadata.initial_domain_record_indexes = index;
+        for record in &asked {
+            let version = DomainRecordVersionRef {
+                record: record.reference.clone(),
+                version: record.version,
+                established_by: DomainRecordVersionSource::InitialScenario,
+            };
+            assert_eq!(
+                run.initial_scenario_holds(record, &version),
+                run.initial_scenario_holds_by_full_search(record),
+                "{label}: {} at version {}",
+                record.reference,
+                record.version
+            );
+        }
+        let indexed = run.evidence_dependencies();
+        assert_eq!(
+            indexed,
+            by_full_search(|| run.evidence_dependencies()),
+            "{label}"
+        );
+        match indexed {
+            Ok(evidence) => assert!(accepted && evidence == found, "{label}"),
+            Err(error) => {
+                assert!(!accepted, "{label}: {error}");
+                assert_eq!(error.code, ErrorCode::ArchiveNotReady, "{label}");
+            }
+        }
+    }
+}
+
+/// Every checkpoint and seal of a run is the same bytes whether the initial
+/// scenario is searched through the index or in full.
+#[test]
+fn checkpoints_and_seals_are_the_same_bytes_as_with_the_full_search() {
+    let simulation = run_from_initial_records();
+    let written = || {
+        let checkpoint = simulation.checkpoint().expect("the run checkpoints");
+        let mut run = simulation
+            .fork()
+            .into_compacted()
+            .expect("the run enters compact mode");
+        let prepared = run
+            .prepare_evidence_seal()
+            .expect("a seal is prepared")
+            .expect("there is evidence to seal");
+        let segment = run
+            .seal_evidence()
+            .expect("the run seals")
+            .expect("there is evidence to seal");
+        let sealed = run.checkpoint().expect("the sealed run checkpoints");
+        let (continuation, hash) = run
+            .continuation_checkpoint()
+            .expect("the run writes a continuation checkpoint");
+        [
+            serde_json::to_string(&checkpoint).expect("a checkpoint encodes"),
+            serde_json::to_string(&prepared).expect("a prepared seal encodes"),
+            serde_json::to_string(&segment).expect("a segment encodes"),
+            serde_json::to_string(&sealed).expect("a sealed checkpoint encodes"),
+            continuation
+                .to_json()
+                .expect("a continuation checkpoint encodes"),
+            hash,
+        ]
+    };
+    let same = written() == by_full_search(written);
+    assert!(
+        same,
+        "the index changed the bytes of a checkpoint or a seal"
+    );
 }
 
 const HOG: &str = "fixture-budget-hog";

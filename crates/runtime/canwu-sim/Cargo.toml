@@ -26,6 +26,9 @@ serde_json.workspace = true
 # Release-test hooks for `canwu-api/continuation-gate`, never enabled by
 # applications: restore and replay with a live run's plugin registry.
 continuation-gate = []
+# Measuring aid for the performance harness, never enabled by applications:
+# a continuation restore names each of its stages as the stage ends.
+restore-stages = []
 
 [lints]
 workspace = true

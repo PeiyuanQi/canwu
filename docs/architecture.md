@@ -1450,16 +1450,24 @@ each account, and how many are active, from a reservation tally kept for the
 boundary and brought up to date from the reservations the undo log marks as
 written. The tally is excluded from persistence, hashing and root equality.
 The fallback builds no tally and reads every demand for the remainder.
-Every build checks any retained tally against all reservations after
-validation and before discarding it during settlement. A difference
-ends the fast attempt and leaves the host a second plugin host diagnostic,
-`canwu.resource.settle_tally_mismatch.v1`
+Since 0.35.0 it builds no requester index either, and debug and release
+builds both compare the fast path's index with the demands once per
+boundary: a difference falls back and is counted as
+`canwu.resource.settle_index_mismatch.v1`
+(`RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC`). A difference that is gone before
+that compare isn't caught: a later write corrected it, or the demand it
+concerned left the root. Every build checks any retained tally against all
+reservations after validation and before discarding it during settlement. A
+difference ends the fast attempt and leaves the host a second plugin host
+diagnostic, `canwu.resource.settle_tally_mismatch.v1`
 (`RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC`), beside the fallback's; a host
 counts it with `PluginHostDiagnostics::count` under the resource plugin's
 name, and any count above 0 is an engine fault. Its comparisons catch what
-the running count's do, in the words quoted above. See the section "The
-reservation tally" of the [resource operation undo log
-proposal](proposals/resource-operation-undo-log.md).
+the running count's do, in the words quoted above. Since 0.35.0 a boundary
+that changes nothing compares them too, and a fast attempt that fails earlier
+compares its tally and its running byte count before the fallback drops
+them. See the section "The reservation tally" of the [resource operation
+undo log proposal](proposals/resource-operation-undo-log.md).
 
 No packet a host application or a holder can send fails a resource boundary.
 Room is measured on the result: a refused operation needs room for its
@@ -1752,9 +1760,12 @@ admits only nominal output. The evidence must be the current exact
 domain-record version of its record. The holder, lifecycle, ratio, and kind
 rules run before the evidence record is resolved, so a rejection does not
 reveal whether another record exists. The resource credit and output
-acknowledgement settle exactly the scaled quantities. The production plugin
-declares the administrative domain-record read to resolve that evidence; a
-nominal completion omits both fields from its serialized form.
+acknowledgement settle exactly the scaled quantities. Since 0.35.0 cancelling a
+running execution also completes its resource participant, so the holder's
+open lease, units, locks, and report reservation are freed; the execution
+joins the archive list once that completion is acknowledged. The production
+plugin declares the administrative domain-record read to resolve that evidence;
+a nominal completion omits both fields from its serialized form.
 
 A seal keeps every record's current version but drops an earlier version's
 body, and its receipt unless a live dependency declares it, while exact replay
@@ -2464,7 +2475,10 @@ ledger boundary by boundary from the journal, recomputes every
 and the budget, and compares the result with the saved ledger. Evidence
 that cites a record at its initial-scenario version resolves through an
 index of `(reference, version)` built once per scenario and shared by the
-runtime, its forks, and snapshot validation. See the
+runtime, its forks, and snapshot validation. Since 0.35.0 a checkpoint, a
+seal, and a restore use the same index to look up each current record that no
+boundary changed, and search the whole scenario only where the index finds
+nothing, which is normally just before a refusal. See the
 [knowledge ledger cost and authentication proposal](proposals/knowledge-ledger-cost-and-authentication.md)
 and [fiscal observers at scale](proposals/fiscal-observers-at-scale.md).
 
@@ -2787,8 +2801,9 @@ ingress with the current version of an evidence record of a declared kind.
 Operation keys are unique per holder, or per evidence kind for incidents, and
 each has one durable outcome.
 
-The phase-7 system `movement_lifecycle_apply_v1` applies admitted operations
-and incidents in admission order, runs one allocation pass per pool, applies
+The phase-7 system `movement_lifecycle_apply_v1` retires ended capacity
+pools that no kept booking names, applies admitted operations and incidents
+in admission order, runs one allocation pass per pool, applies
 due legs from the internal `movement_leg_due_v1` ingress, and retires closed
 executions; phase 8 validates the candidate runtime, and phase 13 publishes
 `canwu.movement/movement_report` knowledge. `DelayLeg` holds the current
@@ -2828,8 +2843,15 @@ what is kept at once, not what an execution books over its life. Reports are hol
 the current execution, a delayed remote observer sees coarse progress as of its
 delay, holders without a grant see nothing, and reports go only to living
 person holders. A closed execution retires once final reports are out, and at
-most 365 days after it closed; `MovementLimitsV1` bounds orders, pools,
-kept bookings, outcomes, and reports with per-owner and per-holder quotas. The plugin never
+most 365 days after it closed. A capacity pool retires at the first lifecycle
+settlement more than 7 days after its window ended, before that boundary's
+operations, unless a kept booking names it; a pool held longer by a booking
+goes at the next settlement after the booking closes. Its identity is never
+used again (`MovementState::retired_pools`): a later offer of it is a
+`Conflict`, and a booking request or a revocation on it `NotFound`.
+`MovementLimitsV1` bounds the orders, pools, kept bookings, and outcomes kept
+at once, with per-owner and per-holder quotas, and the reports published per
+boundary. The plugin never
 draws randomness.
 
 A movement's first leg may start mid-connection (since 0.29.0, downstream gap
@@ -2963,7 +2985,11 @@ plugin's records and streams and comes from committed evidence, so a live run
 and its compact restore answer alike. A plugin that delegates to another must
 forward `validate_activation_in` as well, as `KnowledgeReservedPlugin` does;
 a wrapper that forwards only `validate_activation` drops the inner plugin's
-context checks without an error.
+context checks without an error. Since 0.35.0 the context also answers
+`check_cancelled`, which fails with `RestoreCancelled` once the host has asked
+the restore that activates the plugin to stop. A plugin that reads many
+records calls it every few thousand of them and returns its error;
+`canwu-fiscal` does.
 
 The runtime enforces declared reads for core collections, plugin components,
 and reservation results. It rejects every component write that is undeclared or
@@ -3390,12 +3416,12 @@ unsealed run, a run sealed at any cuts, and a run restored from an earlier
 continuation checkpoint write byte-identical checkpoints at the same cut.
 `CompactedCanwu::from_continuation_checkpoint_verified` compares the
 recomputed hash with the one the host stored, then checks formats, shape,
-state, the keyed draws' values against the root seed and that none has
-retired, the identity (every
-state root and the checkpoint hash recomputed from the built runtime), and
-that the closure derived from the restored state equals the carried one,
-before it rehydrates the plugins. Restore yields a `CompactedCanwu`; a
-continuation runtime settles, seals, forks, and checkpoints as the
+and state, and that every keyed draw has the value its root seed gives and
+that none has retired. It builds the runtime, rehydrates the plugins, and then
+checks the identity (every state root and the checkpoint hash recomputed from
+the built runtime) and that the checkpoint derived from the restored run has
+the carried hash, which covers the closure. Restore yields a `CompactedCanwu`;
+a continuation runtime settles, seals, forks, and checkpoints as the
 uninterrupted run does, with equal receipts and hashes, but cannot produce a
 full snapshot, a replay journal, a checkpoint journal, or a paged checkpoint
 (`HistoryUnavailable`). What restore cannot verify without history (the
@@ -3403,6 +3429,24 @@ carried evidence records, the pending set, the keyed entries' evidence, the
 settled cut) is bound only by the host-stored hash, so the checkpoint is
 ground truth for the host alone. See the
 [continuation checkpoint proposal](proposals/continuation-checkpoint.md).
+
+Since 0.35.0 a host can stop such a restore.
+`CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable`
+takes an `AtomicBool` that the host sets from another thread, for example
+when its player leaves the load screen. The restore checks it throughout,
+does no further work once a check sees it, frees on the calling thread what
+it had built, and returns `RestoreCancelled`. Nothing is restored, and the
+same checkpoint restores later, once the host has cleared the flag, which the
+restore never does. Damage alone never causes the code: it is returned
+only when a check saw the flag. A host passes the JSON
+exactly as `ContinuationCheckpoint::to_json` wrote it. Text in another form
+(indented, reordered, or with white space after its end) still restores, but
+through a slower general path that uses more memory and checks the flag only
+between its steps. On 0.34.0 the longest of these steps took about 2.7
+seconds for a checkpoint of about 200 MB. Nothing tells the host which path its
+text took. An extension whose activation check does not call `check_cancelled`
+runs that check to its end. See the
+[restore cancel proposal](proposals/checkpoint-restore-cancel.md).
 
 Since 0.26.0 a host whose saves are continuation checkpoints, and which
 therefore reads no segment, releases its evidence instead of sealing it:

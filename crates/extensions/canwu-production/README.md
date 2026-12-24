@@ -76,6 +76,57 @@ caller-authored completion flag. Callers submit capacity allocations as
 `Reserved`; the Phase 7 lifecycle writer alone transitions them to `Consumed`
 when the execution starts.
 
+Cancelling a work order whose execution runs (`CancelWorkOrder`, alone or in a
+batch) ends the resource side of the completion lease too, since 0.35.0:
+
+- Production schedules `CompleteExternalParticipant`. It frees the holder's
+  open lease, its units, its locks, and its report reservation. The
+  acknowledgement that comes back releases the production lease, and only
+  then does the execution join the archive list (`archive_due_index`).
+- No output is credited. The holder's reserved report is published as after a
+  finished execution, from an observation head at or after the completion. It
+  contains what the holder's report grant allows and does not say that the
+  work was cancelled. A grant without a head gives the report up.
+- The host application sends nothing. A `CompleteExternalParticipant` it still
+  sends after the cancel changes nothing: the lease closes once.
+- Production must have been told of the consumption
+  (`AcknowledgeParticipantConsumed`) by the boundary in which the participant
+  completes. Otherwise it refuses the completion with an event: the resource
+  side is free, but the production lease stays `Activated`, and the execution
+  can't be archived.
+- Only the resource root's byte cap can hold the completion back. It is tried
+  again for up to 2,047 minutes and then skipped with a
+  `RESOURCE_INGRESS_SKIPPED_EVENT` (`root_limit`). The lease then stays open
+  until the host application sends one `CompleteExternalParticipant` with the
+  lease's acquisition and operation key, once the root has room. A packet the
+  host sends isn't tried again: if there is still no room, it is skipped with
+  the same event and must be sent once more.
+- A production root carried into a new run (`into_initial_record`) lists only
+  ended executions whose lease is released. For any other, the host
+  application sends one `CompleteExternalParticipant` while the carried
+  resource participant is `Consumed`, or, if it is already `Completed`, one
+  `AcknowledgeParticipantCompleted` through
+  `enqueue_production_completion_operation`. A record carried without
+  `into_initial_record` isn't supported.
+
+A host application never sends `CompleteExternalParticipant` for work that has
+not ended:
+
+- Before the participant is consumed, it is recorded as rejected and uses up
+  the one operation key of that step. The completion production sends later
+  then settles nothing, and the participant stays open for the rest of the run.
+- While an execution or facility project still runs, a save taken before that
+  work ends can't be restored, not even later. When the work ends without a
+  cancel, the production lease stays open until the host sends one
+  `AcknowledgeParticipantCompleted`.
+
+When the root already lists as many ended records for the archive as
+`max_archive_due` allows, a cancel still applies, but production refuses the
+acknowledgement with an event and the production lease stays open. After an
+archive commit has made room, the host application sends one
+`AcknowledgeParticipantCompleted`. The same holds for an execution that ends
+without a cancel.
+
 `CompleteExecution` may record a realized output ratio in thousandths of the
 nominal output. Phase 7 floor-scales every output settlement quantity by
 `realized_output_per_mille` and stores the ratio and its exact
@@ -368,7 +419,11 @@ package-owned archive protocol:
   `project_archive_due_index`, or `residue_archive_candidates()` holds
   records; a batch that selects nothing else archives only that receipt.
 - An execution or project archives the outcomes of its own operations and of
-  the completion lease it bound, and the decision receipts they cite.
+  the completion lease it bound, and the decision receipts they cite. An
+  outcome recorded after its end belongs to it too (since 0.35.0): a rejected
+  cancel in a batch, say, or an abort of its released lease. The record's
+  `terminal_at` stays the end of the work, so such an outcome's `settled_at`
+  may be later.
   Everything else leaves as a residue (`ProductionResidueArchiveRecordV1`)
   once the records it names are gone: a work order that ended without an
   execution, a completion lease released or expired without binding one once

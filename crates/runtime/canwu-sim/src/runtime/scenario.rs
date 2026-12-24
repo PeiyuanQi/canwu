@@ -3,7 +3,7 @@ use super::{
     EstimateRange, FieldSchema, Government, GovernmentId, KnowledgeSnapshot, KnowledgeSource,
     LetterStatus, MapPoint, Person, PersonId, Route, RouteId, SchemaRegistry, SimDuration, SimTime,
     Territory, TerritoryId, TypeSchema, WorldSnapshot, core_world_entity_exists, invalid_snapshot,
-    records,
+    records, restore_cancel::RestoreCancel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,24 +113,98 @@ pub(super) fn canonicalize_scenario(scenario: &mut Scenario) {
         .sort_by(|left, right| left.reference.cmp(&right.reference));
 }
 
-pub(super) fn validate_scenario(scenario: &Scenario) -> Result<(), CanwuError> {
+/// Whether [`canonicalize_scenario`] would leave `scenario` equal to itself,
+/// answered without copying it. A position that is not a number equals
+/// nothing, so a scenario holding one is not canonical.
+pub(super) fn scenario_is_canonical(scenario: &Scenario) -> bool {
+    let world = &scenario.world;
+    let entities_are_canonical = if scenario.entities.is_empty() {
+        legacy_entities(world).is_empty()
+    } else {
+        scenario.entities.is_sorted_by(|left, right| left < right)
+    };
+    entities_are_canonical
+        && world.people.is_sorted_by_key(|value| value.id)
+        && world.governments.is_sorted_by_key(|value| value.id)
+        && world.territories.is_sorted_by_key(|value| value.id)
+        && world.routes.is_sorted_by_key(|value| value.id)
+        && world.armies.is_sorted_by_key(|value| value.id)
+        && world.letters.is_sorted_by_key(|value| value.id)
+        && !world
+            .territories
+            .iter()
+            .any(|value| value.position.x.is_nan() || value.position.y.is_nan())
+        && scenario
+            .domain_records
+            .is_sorted_by(|left, right| left.reference <= right.reference)
+}
+
+/// A scenario as identity hashes write it: an entity registry that only
+/// repeats the compatibility world is left out. It borrows the scenario, and
+/// its JSON is that of a [`Scenario`] whose registry was cleared.
+#[derive(Serialize)]
+pub(super) struct CommittedScenario<'a> {
+    start_time: SimTime,
+    #[serde(skip_serializing_if = "<[EntityRef]>::is_empty")]
+    entities: &'a [EntityRef],
+    world: &'a WorldSnapshot,
+    knowledge: &'a KnowledgeSnapshot,
+    #[serde(skip_serializing_if = "<[DomainRecord]>::is_empty")]
+    domain_records: &'a [DomainRecord],
+}
+
+impl<'a> CommittedScenario<'a> {
+    pub(super) fn of(scenario: &'a Scenario) -> Self {
+        // Every field is named, so a new one cannot be left out of the hash.
+        let Scenario {
+            start_time,
+            entities,
+            world,
+            knowledge,
+            domain_records,
+        } = scenario;
+        let entities: &[EntityRef] = if *entities == legacy_entities(world) {
+            &[]
+        } else {
+            entities.as_slice()
+        };
+        Self {
+            start_time: *start_time,
+            entities,
+            world,
+            knowledge,
+            domain_records,
+        }
+    }
+}
+
+pub(super) fn validate_scenario(
+    scenario: &Scenario,
+    cancel: &RestoreCancel<'_>,
+) -> Result<(), CanwuError> {
     if !scenario.knowledge.records.is_empty() {
         return Err(CanwuError::new(
             ErrorCode::InvalidKnowledgeRecord,
             "scenario authors cannot preselect generic knowledge IDs, times, or origins",
         ));
     }
-    validate_scenario_state(scenario)
+    validate_scenario_state(scenario, cancel)
 }
 
-pub(super) fn validate_scenario_state(scenario: &Scenario) -> Result<(), CanwuError> {
-    validate_scenario_state_parts(&ScenarioStateParts {
-        start_time: scenario.start_time,
-        entities: &scenario.entities,
-        world: &scenario.world,
-        knowledge: &scenario.knowledge,
-        domain_records: &scenario.domain_records,
-    })
+fn validate_scenario_state(
+    scenario: &Scenario,
+    cancel: &RestoreCancel<'_>,
+) -> Result<(), CanwuError> {
+    validate_scenario_state_parts(
+        &ScenarioStateParts {
+            start_time: scenario.start_time,
+            entities: &scenario.entities,
+            world: &scenario.world,
+            knowledge: &scenario.knowledge,
+            domain_records: &scenario.domain_records,
+        },
+        cancel,
+    )
 }
 
 /// The parts of a scenario its state validation reads, borrowed, so that a
@@ -146,7 +220,9 @@ pub(super) struct ScenarioStateParts<'a> {
 /// [`validate_scenario_state`] of borrowed parts.
 pub(super) fn validate_scenario_state_parts(
     scenario: &ScenarioStateParts<'_>,
+    cancel: &RestoreCancel<'_>,
 ) -> Result<(), CanwuError> {
+    let mut pace = cancel.pace();
     validate_entities(scenario.entities)?;
     validate_unique_ids(&scenario.world.people, |value| value.id, "person")?;
     validate_unique_ids(&scenario.world.governments, |value| value.id, "government")?;
@@ -166,6 +242,7 @@ pub(super) fn validate_scenario_state_parts(
     }
 
     for person in &scenario.world.people {
+        pace.tick()?;
         if scenario.world.government(person.government).is_none()
             || scenario.world.territory(person.current_location).is_none()
         {
@@ -294,11 +371,17 @@ pub(super) fn validate_scenario_state_parts(
             ));
         }
     }
-    records::validate_initial_records(scenario.domain_records, scenario.start_time, &|entity| {
-        scenario.entities.binary_search(entity).is_ok()
-            || core_world_entity_exists(scenario.world, entity)
-    })?;
+    records::validate_initial_records(
+        scenario.domain_records,
+        scenario.start_time,
+        &|entity| {
+            scenario.entities.binary_search(entity).is_ok()
+                || core_world_entity_exists(scenario.world, entity)
+        },
+        cancel,
+    )?;
     for (actor_id, actor) in &scenario.knowledge.actors {
+        pace.tick()?;
         if actor.actor != *actor_id || scenario.world.person(*actor_id).is_none() {
             return Err(CanwuError::new(
                 ErrorCode::InvalidSnapshot,

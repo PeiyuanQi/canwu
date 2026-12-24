@@ -3,6 +3,7 @@ use super::page_store::{
     decode_binary_page, encode_patricia_branch, encode_patricia_leaf, page_id_hex,
     record_value_chunk_count, value_chunk_page_bytes, value_chunk_page_id,
 };
+use super::restore_cancel::{Pace, RestoreCancel};
 use super::{
     CanwuError, ErrorCode, MAX_PAGED_RECORD_BYTES, MAX_STATE_DELTA_PAGES, PagedRestoreBudget,
     PayloadSchema, STATE_PAGE_VALUE_CHUNK_BYTES, StateKey, StatePageBlob, StatePageProvider,
@@ -110,8 +111,18 @@ impl PersistentDomainRecordStore {
     pub fn from_records(
         records: BTreeMap<DomainRecordRef, DomainRecord>,
     ) -> Result<Self, CanwuError> {
+        Self::from_records_watched(records, &RestoreCancel::never())
+    }
+
+    /// [`Self::from_records`], checking `cancel` as it goes.
+    pub(crate) fn from_records_watched(
+        records: BTreeMap<DomainRecordRef, DomainRecord>,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<Self, CanwuError> {
         let mut store = Self::empty();
+        let mut pace = cancel.pace();
         for (reference, record) in &records {
+            pace.tick()?;
             store.primary.insert(reference, record)?;
             store.add_indexes(record)?;
         }
@@ -127,6 +138,7 @@ impl PersistentDomainRecordStore {
                     .collect(),
             ));
             for (reference, record) in chunk {
+                pace.tick()?;
                 store
                     .records
                     .insert(Arc::clone(reference), Arc::clone(record));
@@ -200,6 +212,28 @@ impl PersistentDomainRecordStore {
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
             _ => false,
         }
+    }
+
+    /// [`Self::commitment_root`], checking `cancel` while it hashes the
+    /// nodes. A caller that cannot cancel walks no node twice.
+    pub(crate) fn commitment_root_watched(
+        &self,
+        cancel: &RestoreCancel<'_>,
+    ) -> Result<String, CanwuError> {
+        if cancel.can_stop() {
+            let mut pace = cancel.pace();
+            for tree in [
+                &self.primary,
+                &self.reverse_references,
+                &self.successor_of,
+                &self.predecessors_of,
+            ] {
+                if let Some(root) = &tree.root {
+                    root.hash_watched(&mut pace)?;
+                }
+            }
+        }
+        self.commitment_root()
     }
 
     pub(crate) fn commitment_root(&self) -> Result<String, CanwuError> {
@@ -1292,6 +1326,22 @@ impl PatriciaNode {
                 CompactHash(hasher.finish())
             }),
         }
+    }
+
+    /// Computes and keeps the hash of every node below this one and its own,
+    /// children first as [`Self::hash`] does, counting each on `pace`.
+    fn hash_watched(&self, pace: &mut Pace<'_>) -> Result<(), CanwuError> {
+        let (Self::Leaf { hash, .. } | Self::Branch { hash, .. }) = self;
+        if hash.get().is_some() {
+            return Ok(());
+        }
+        if let Self::Branch { left, right, .. } = self {
+            left.hash_watched(pace)?;
+            right.hash_watched(pace)?;
+        }
+        pace.tick()?;
+        self.hash();
+        Ok(())
     }
 
     fn sample_key_hash(&self) -> CompactHash {
@@ -2665,6 +2715,70 @@ impl DomainRecordRead for BTreeMap<DomainRecordRef, DomainRecord> {
     }
 }
 
+/// Records indexed in place, so that a check reads a scenario's or a
+/// snapshot's own list instead of a copy of it.
+#[derive(Default)]
+pub(crate) struct BorrowedRecords<'a>(BTreeMap<&'a DomainRecordRef, &'a DomainRecord>);
+
+impl<'a> BorrowedRecords<'a> {
+    /// Indexes `records`; of two with one reference the later one stays, as
+    /// in a map of copies.
+    pub(crate) fn of(records: &'a [DomainRecord]) -> Self {
+        Self(
+            records
+                .iter()
+                .map(|record| (&record.reference, record))
+                .collect(),
+        )
+    }
+}
+
+impl DomainRecordRead for BorrowedRecords<'_> {
+    fn get(&self, reference: &DomainRecordRef) -> Option<&DomainRecord> {
+        self.0.get(reference).copied()
+    }
+
+    fn get_shared(&self, reference: &DomainRecordRef) -> Option<Arc<DomainRecord>> {
+        self.0
+            .get(reference)
+            .map(|record| Arc::new(DomainRecord::clone(record)))
+    }
+
+    fn iter(&self) -> Box<dyn Iterator<Item = (&DomainRecordRef, &DomainRecord)> + '_> {
+        Box::new(
+            self.0
+                .iter()
+                .map(|(reference, record)| (*reference, *record)),
+        )
+    }
+
+    fn range_from(
+        &self,
+        lower: DomainRecordRef,
+        excluded: bool,
+    ) -> Box<dyn Iterator<Item = (&DomainRecordRef, &DomainRecord)> + '_> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let lower = if excluded {
+            Excluded(lower)
+        } else {
+            Included(lower)
+        };
+        Box::new(
+            self.0
+                .range::<DomainRecordRef, _>((lower, Unbounded))
+                .map(|(reference, record)| (*reference, *record)),
+        )
+    }
+
+    fn last_of_kind(&self, kind: &DomainRecordKind) -> Option<(&DomainRecordRef, &DomainRecord)> {
+        self.0
+            .range::<DomainRecordRef, _>(..first_reference_after_kind(kind))
+            .next_back()
+            .map(|(reference, record)| (*reference, *record))
+            .filter(|(reference, _)| &reference.kind == kind)
+    }
+}
+
 impl DomainRecordRead for DomainRecordOverlay {
     fn get(&self, reference: &DomainRecordRef) -> Option<&DomainRecord> {
         BTreeMap::get(self, reference).map(Arc::as_ref)
@@ -2798,25 +2912,26 @@ pub(crate) fn validate_initial_records(
     records: &[DomainRecord],
     now: SimTime,
     core_exists: &dyn Fn(&EntityRef) -> bool,
+    cancel: &RestoreCancel<'_>,
 ) -> Result<(), CanwuError> {
-    let mut store = BTreeMap::new();
+    let mut store = BorrowedRecords::default();
+    let mut pace = cancel.pace();
     for record in records {
+        pace.tick()?;
         validate_record_shape(record, now)?;
-        if store
-            .insert(record.reference.clone(), record.clone())
-            .is_some()
-        {
+        if store.0.insert(&record.reference, record).is_some() {
             return Err(CanwuError::new(
                 ErrorCode::DuplicateDomainRecord,
                 format!("domain record {} is duplicated", record.reference),
             ));
         }
     }
-    for record in store.values().filter(|record| !record.is_deleted()) {
+    for record in store.0.values().filter(|record| !record.is_deleted()) {
+        pace.tick()?;
         validate_reference_targets_basic(record, &store, core_exists)?;
         validate_successor(record, &store)?;
     }
-    validate_successor_graph(&store)?;
+    validate_successor_graph(&store, cancel)?;
     Ok(())
 }
 
@@ -2825,8 +2940,11 @@ pub(crate) fn validate_record_store(
     schemas: &DomainRecordSchemas,
     now: SimTime,
     core_exists: &dyn Fn(&EntityRef) -> bool,
+    cancel: &RestoreCancel<'_>,
 ) -> Result<(), CanwuError> {
+    let mut pace = cancel.pace();
     for (reference, record) in records.iter() {
+        pace.tick()?;
         if reference != &record.reference {
             return invalid_record("domain record map key disagrees with its stable reference");
         }
@@ -2850,7 +2968,7 @@ pub(crate) fn validate_record_store(
         validate_record_references(record, schema, records, core_exists)?;
         validate_successor(record, records)?;
     }
-    validate_successor_graph(records)?;
+    validate_successor_graph(records, cancel)?;
     Ok(())
 }
 
@@ -2860,8 +2978,14 @@ pub(crate) fn validate_records_for_owner(
     owner: &str,
     now: SimTime,
     core_exists: &dyn Fn(&EntityRef) -> bool,
+    cancel: &RestoreCancel<'_>,
 ) -> Result<(), CanwuError> {
-    for (_, record) in records.iter().filter(|(_, record)| record.owner == owner) {
+    let mut pace = cancel.pace();
+    for (_, record) in records.iter() {
+        pace.tick()?;
+        if record.owner != owner {
+            continue;
+        }
         validate_record_shape(record, now)?;
         let Some((schema_owner, schema)) = schemas.get(&record.reference.kind) else {
             return invalid_record(format!(
@@ -2879,7 +3003,7 @@ pub(crate) fn validate_records_for_owner(
         validate_record_references(record, schema, records, core_exists)?;
         validate_successor(record, records)?;
     }
-    validate_successor_graph(records)?;
+    validate_successor_graph(records, cancel)?;
     Ok(())
 }
 
@@ -2899,7 +3023,7 @@ pub(crate) fn apply_mutation_bundle(
     let mut next = records.clone();
     let (changes, _) =
         apply_mutation_bundle_in_place(records, &mut next, schemas, now, core_exists, requests)?;
-    validate_record_store(&next, schemas, now, core_exists)?;
+    validate_record_store(&next, schemas, now, core_exists, &RestoreCancel::never())?;
     release_watermarked_markers(records, &mut next, schemas, &changes);
     Ok((next, changes))
 }
@@ -3529,7 +3653,7 @@ fn validate_reference_target(
 
 fn validate_reference_targets_basic(
     record: &DomainRecord,
-    records: &BTreeMap<DomainRecordRef, DomainRecord>,
+    records: &impl DomainRecordRead,
     core_exists: &dyn Fn(&EntityRef) -> bool,
 ) -> Result<(), CanwuError> {
     for reference in &record.references {
@@ -3611,9 +3735,14 @@ fn validate_new_successor(
     Ok(())
 }
 
-fn validate_successor_graph(records: &impl DomainRecordRead) -> Result<(), CanwuError> {
+fn validate_successor_graph(
+    records: &impl DomainRecordRead,
+    cancel: &RestoreCancel<'_>,
+) -> Result<(), CanwuError> {
     let mut complete = BTreeSet::new();
+    let mut pace = cancel.pace();
     for (start, _) in records.iter() {
+        pace.tick()?;
         if complete.contains(start) {
             continue;
         }

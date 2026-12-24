@@ -38,17 +38,14 @@ pub const MOVEMENT_INCIDENT_INGRESS: &str = "movement_incident_v1";
 pub const MOVEMENT_LEG_DUE_INGRESS: &str = "movement_leg_due_v1";
 /// Plugin-scheduled wake that publishes delayed remote reports.
 pub const MOVEMENT_REPORT_WAKE_INGRESS: &str = "movement_report_wake_v1";
-/// BLAKE3 of `canwu-movement plugin semantic hash 0.29.0: a plan's first leg
-/// may start at a point on its connection, refused at its far end, beyond it,
-/// or on a later leg with its own code; a movement stands at that point from
-/// installation; a reroute leaves from where the movement stands, a point on
-/// a connection included, and once it has stood on a connection a node-start
-/// reroute moves it to that node; a hold of a leg under way freezes it at its
-/// present point until the hold ends and delays its arrival by the minutes
-/// held, on every leg` (one line, one space after each comma, colon and
-/// semicolon).
+/// BLAKE3 of `canwu-movement plugin semantic hash 0.35.0: a capacity pool that
+/// no kept booking names leaves the runtime at the first lifecycle settlement
+/// more than the outcome retention after its window ended, before that
+/// boundary's operations; its identity stays reserved for the life of the run,
+/// and an offer of a retired identity is a conflict, decided before the pool
+/// limit` (one line, one space after each comma, colon and semicolon).
 pub const MOVEMENT_SEMANTIC_HASH: &str =
-    "e9a010dbb723fd69e5ed15ffefacd84924b3e108d485193da3d4204bd4bf18b8";
+    "7515760763bd6c01b93912c26e54ca418ef5fa0467dd9716d0ed462e8a287ba0";
 
 /// BLAKE3 of `canwu-movement movement_report knowledge schema 0.29.0:
 /// MovementReportV1 origin and last_known_endpoint and
@@ -441,7 +438,10 @@ fn settle_movement_lifecycle(
         .filter_map(|order| order.pending_due.clone().map(|due| (order.execution, due)))
         .collect::<BTreeMap<_, _>>();
     let reader = ViewEvidence(view);
-    let mut changed = false;
+    // Once per settlement, and first: a pool whose last booking closes in
+    // this boundary leaves in the next one. An offer always finds that room,
+    // since it settles in the boundary after its command's own.
+    let mut changed = state.retire_pools(context.at);
     let mut scheduled = Vec::new();
     let mut dues = Vec::new();
     let mut events = Vec::new();

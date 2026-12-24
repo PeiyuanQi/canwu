@@ -4,8 +4,8 @@
 //! per-operation path of 0.32.0 (a whole validation after every operation,
 //! no record moved aside between packets, no requester index), on the path
 //! every build takes, and on the fallback forced on valid input (the
-//! per-operation path with the index, which a failed fast attempt takes);
-//! the first and the last are reachable only through this crate's test
+//! per-operation path a failed fast attempt takes, with no index either,
+//! G-146); the first and the last are reachable only through this crate's test
 //! switch. They require byte-identical boundaries, events, and states: on
 //! the canonical limits, on tight ones that refuse operations mid-boundary
 //! for the hot outcome budget (`ArchiveBacklog`) and for the byte cap
@@ -218,6 +218,10 @@ fn assert_never_fell_back(old: &Trace, new: &Trace) {
             trace.tally_mismatches, 0,
             "valid input never finds the reservation tally off (G-145)"
         );
+        assert_eq!(
+            trace.index_mismatches, 0,
+            "valid input never finds the requester index off (G-146)"
+        );
     }
 }
 
@@ -350,11 +354,12 @@ struct Trace {
     /// The run's own reservation tally mismatches (G-145), from its host
     /// diagnostics; not compared between paths.
     tally_mismatches: u64,
+    /// The same for its requester index mismatches (G-146).
+    index_mismatches: u64,
     /// Requester index reads, in the scenario's boundary that settles the
     /// day-2 cancels and the pass behind them, for a requester a demand of
     /// which left the index earlier in that boundary; not compared between
-    /// paths (the old path keeps no index, the forced fallback moves
-    /// nothing aside).
+    /// paths (neither the old path nor the forced fallback keeps an index).
     index_reads_after_forget: u64,
 }
 
@@ -404,6 +409,10 @@ impl Trace {
         self.tally_mismatches = diagnostics.count(
             crate::PLUGIN_NAME,
             crate::settle::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
+        );
+        self.index_mismatches = diagnostics.count(
+            crate::PLUGIN_NAME,
+            crate::RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC,
         );
         self.fallbacks = resource_settle_fallbacks(diagnostics);
         self
@@ -2604,9 +2613,9 @@ fn the_stale_count_bug_a_whole_root_copy_put_back_after_a_count() {
     );
     // A count first counted from the whole root while the copy is held is
     // dropped when the copy comes back, and counted again.
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     let before = assert_count(&mut state, "a new boundary's count");
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     state.undo.hold_copy();
     let copy = state.clone();
     write(&mut state, "second:0");
@@ -2802,7 +2811,7 @@ fn settled_as(result: &Result<crate::OperationSettlement, crate::ResourceError>)
 fn the_reservation_tally_is_never_state_and_the_slow_path_never_reads_it() {
     use crate::settle::OperationChecks;
     let (_, mut state) = lease_reads(SettlePath::Fast);
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     let bytes = serde_json::to_vec(&state).expect("the root encodes");
     let digest = crate::canonical_digest("g145:test:root", &state).expect("the root digests");
     // Built: the encoding, the digest and equality are the root's.
@@ -2825,9 +2834,9 @@ fn the_reservation_tally_is_never_state_and_the_slow_path_never_reads_it() {
     let clone = state.clone();
     assert!(clone.undo.tally.is_none(), "a clone has no tally");
     assert_eq!(clone, state, "the tally is never compared");
-    // The slow paths never read it, nor the requester index for the
-    // remainder (CM Design, fix round 1): a spoiled tally and a poisoned
-    // index change nothing there.
+    // The slow paths never read it, nor the requester index (CM Design,
+    // fix round 1, and G-146): a spoiled tally and an index without a
+    // demand change nothing there.
     let later = days(400);
     for checks in [OperationChecks::Named, OperationChecks::Full] {
         let mut spoiled = state.clone();
@@ -2840,6 +2849,7 @@ fn the_reservation_tally_is_never_state_and_the_slow_path_never_reads_it() {
             .expect("the tally is kept")
             .poison();
         spoiled.settling.checks = checks;
+        spoiled.settling.requesters = Some(std::collections::BTreeMap::new());
         let mut plain = state.clone();
         plain.settling.checks = checks;
         let request = ResourceAllocationRequestV1 {
@@ -2964,7 +2974,7 @@ fn a_tally_or_count_dropped_with_a_stale_value_fails_the_boundary_end() {
     use crate::settle::OperationChecks;
     use crate::settle::switch::with_missed_note;
     let (_, mut state) = lease_reads(SettlePath::Fast);
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     let id = reserve_one(&mut state);
     // An output batch's candidate whose tally went stale, abandoned.
     assert!(state.sync_reserved_tally().expect("the tally builds"));
@@ -2992,7 +3002,7 @@ fn a_tally_or_count_dropped_with_a_stale_value_fails_the_boundary_end() {
         "{reported}"
     );
     // The next boundary starts afresh.
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     assert_eq!(state.compare_reserved_tally().expect("reads"), None);
     // A count counted from the whole root while a copy is held, and the
     // tally, both gone stale, put back with the copy: both are dropped.
@@ -3064,6 +3074,565 @@ fn a_count_difference_that_ends_the_attempt_still_counts_the_tally_difference() 
     });
 }
 
+/// What [`failed_boundary`] left.
+#[derive(Debug)]
+struct FailedBoundary {
+    settled: bool,
+    tally_mismatches: u64,
+    index_mismatches: u64,
+    fallback_count: u64,
+    fallbacks: Vec<ResourceSettleFallback>,
+}
+
+/// Settles the broken boundary's passes as a release build settles them,
+/// with `fault` armed for the second; with `missed_note`, the first
+/// reservation they write misses its note, so that the boundary's tally is
+/// wrong from the first pass on (its running count is not: the first pass
+/// counts it from the whole root after that write); with `gap`, the
+/// boundary's requester index misses that demand (G-146).
+fn failed_boundary(missed_note: bool, gap: Option<&str>, fault: Fault) -> FailedBoundary {
+    use crate::settle::switch::{with_index_gap, with_missed_note, with_release_compares};
+    with_path(SettlePath::Fast, || {
+        let mut fx = run();
+        fx.settle_at(days(1));
+        queue_broken(&mut fx, BROKEN.len());
+        let mut settle = || {
+            let mut settle = || with_release_compares(|| fx.try_settle_at(days(1)).is_ok());
+            match gap {
+                Some(name) => with_index_gap(demand_id(name), settle),
+                None => settle(),
+            }
+        };
+        let settled = with_release_checks(true, || {
+            with_fault(key("g142:fault:second"), fault, || {
+                if missed_note {
+                    with_missed_note(&mut settle)
+                } else {
+                    settle()
+                }
+            })
+        });
+        let diagnostics = fx.run.plugin_host_diagnostics();
+        let counted = |name| diagnostics.count(crate::PLUGIN_NAME, name);
+        FailedBoundary {
+            settled,
+            tally_mismatches: counted(crate::RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC),
+            index_mismatches: counted(crate::RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC),
+            fallback_count: resource_settle_fallback_count(diagnostics),
+            fallbacks: resource_settle_fallbacks(diagnostics),
+        }
+    })
+}
+
+/// G-147 (CM Design): a fast attempt that fails for another reason, before
+/// the end of its boundary compares anything, with a wrong tally still
+/// held. The fallback drops the tally with the attempt's root, and the
+/// tally is compared first: its counter reads exactly 1. A running count
+/// that is wrong as well is named in the fallback's record after what ended
+/// the attempt, and one that is right is not named. Before the fix the
+/// counter read 0.
+#[test]
+fn a_wrong_tally_is_counted_when_the_attempt_fails_for_another_reason() {
+    use crate::settle::switch::with_running_bytes_shifted;
+    let fail = || failed_boundary(true, None, Fault::DanglingDirtyDemand);
+    for wrong_count in [false, true] {
+        let failed = if wrong_count {
+            with_running_bytes_shifted(fail)
+        } else {
+            fail()
+        };
+        assert!(!failed.settled, "the broken invariant fails the boundary");
+        assert_eq!(
+            (
+                failed.fallback_count,
+                failed.tally_mismatches,
+                failed.index_mismatches
+            ),
+            (1, 1, 0),
+            "one fallback, one tally mismatch, a right index: {failed:?}"
+        );
+        let attempt = &failed.fallbacks[0].fast_attempt;
+        let reason = attempt.find("dirty indexes differ from hot state");
+        let count = attempt.find("G-144: the running byte count");
+        assert!(
+            reason.is_some() && !attempt.contains("G-145"),
+            "the other reason ended the attempt: {attempt}"
+        );
+        assert_eq!(count.is_some(), wrong_count, "the count: {attempt}");
+        assert!(count.is_none() || reason < count, "in order: {attempt}");
+    }
+}
+
+/// G-147 (CM Design): an attempt that fails in the middle of an operation
+/// leaves the root half written, with the operation's reservations and its
+/// archive candidate. Before its outcome is recorded the root does not
+/// encode, so only the tally is compared; right after, it does, and the
+/// running count is compared as well. A tally and a count that are right
+/// about that root report no difference, so the counter never reads a fault
+/// that is not there.
+#[test]
+fn an_attempt_that_fails_in_the_middle_of_an_operation_reports_no_difference() {
+    for fault in [Fault::StopsMidway, Fault::StopsRecorded] {
+        stopped_operation_reports_no_difference(fault);
+    }
+}
+
+fn stopped_operation_reports_no_difference(fault: Fault) {
+    use crate::settle::OperationChecks;
+    let recorded = fault == Fault::StopsRecorded;
+    let later = days(400);
+    let (_, start) = lease_reads(SettlePath::Fast);
+    let mut reserved = 0;
+    for (n, requester) in REQUESTERS.into_iter().enumerate() {
+        let mut state = start.clone();
+        state.begin_boundary_settling(OperationChecks::Limits);
+        assert!(state.sync_reserved_tally().expect("the tally builds"));
+        state.running_root_bytes().expect("the count counts");
+        let operation = key(&format!("g147:midway:{n}"));
+        let request = ResourceAllocationRequestV1 {
+            operation_key: operation.clone(),
+            expected_state_revision: state.state_revision,
+            at: later,
+            candidate_limit: 3,
+        };
+        let stopped = with_fault(operation.clone(), fault, || {
+            state.settle_authorized_allocation(&holder(requester), &request, later)
+        });
+        assert!(
+            stopped.is_err_and(|error| error.to_string().contains("stopped midway")),
+            "the operation fails in its middle"
+        );
+        assert!(
+            state.outcomes.contains_key(&operation) == recorded
+                && state.terminal_archive_candidates.len()
+                    > start.terminal_archive_candidates.len(),
+            "the root is half written"
+        );
+        assert!(
+            state.undo.tally.is_some() && state.undo.running.is_some(),
+            "both are still held"
+        );
+        assert_eq!(
+            state.encoded_root_bytes_by_copy().is_ok(),
+            recorded,
+            "the count is compared where the root encodes: {fault:?}"
+        );
+        reserved += usize::from(state.reservations != start.reservations);
+        assert_eq!(
+            state.compare_before_fallback(),
+            crate::undo::FallbackDifferences::default(),
+            "the pass of requester {requester}"
+        );
+    }
+    assert!(reserved > 0, "a pass wrote reservations before it stopped");
+    // The same through the plugin: one fallback, and nothing counted.
+    let failed = failed_boundary(false, None, fault);
+    assert!(!failed.settled, "the stopped operation fails the boundary");
+    assert_eq!(
+        (
+            failed.fallback_count,
+            failed.tally_mismatches,
+            failed.index_mismatches
+        ),
+        (1, 0, 0),
+        "{failed:?}"
+    );
+    let attempt = &failed.fallbacks[0].fast_attempt;
+    assert!(
+        attempt.contains("stopped midway")
+            && !attempt.contains("G-144")
+            && !attempt.contains("G-145")
+            && !attempt.contains("G-146"),
+        "the record names what ended the attempt, and no difference: {attempt}"
+    );
+}
+
+/// G-146 (CM Design's exit): on the route a release build takes, with one
+/// demand missing from the requester index, the fast attempt would choose
+/// the wrong candidates. The boundary counts one index mismatch, falls back
+/// once, and leaves the same bytes as the per-operation path. Before the
+/// fix a release build kept the wrong result and counted nothing.
+#[test]
+fn a_requester_index_that_misses_a_demand_falls_back_and_is_counted() {
+    use crate::settle::OperationChecks;
+    use crate::settle::switch::{with_index_gap, with_release_compares};
+    let missing = || demand_id("second:0");
+    // The pass alone, on a root: the index changes what it settles.
+    let request = |state: &ResourceState| ResourceAllocationRequestV1 {
+        operation_key: key("g146:pass"),
+        expected_state_revision: state.state_revision,
+        at: days(1),
+        candidate_limit: 3,
+    };
+    let settle_on = |gap: bool| {
+        let mut state = root();
+        if gap {
+            with_index_gap(missing(), || {
+                state.begin_boundary_settling(OperationChecks::Limits);
+            });
+        } else {
+            state.begin_boundary_settling(OperationChecks::Limits);
+        }
+        let request = request(&state);
+        with_release_checks(true, || {
+            with_release_compares(|| {
+                state
+                    .settle_authorized_allocation(&holder(SECOND), &request, days(1))
+                    .expect("the pass settles");
+            });
+        });
+        state
+    };
+    let (mut right, mut wrong) = (settle_on(false), settle_on(true));
+    assert_ne!(right, wrong, "the pass settles other demands");
+    assert_eq!(right.compare_requester_index(), None, "a right index");
+    let difference = wrong
+        .compare_requester_index()
+        .expect("the missing demand is a difference");
+    assert!(difference.contains(missing().as_str()), "{difference}");
+    assert_eq!(
+        wrong.compare_requester_index(),
+        None,
+        "a difference is reported once"
+    );
+    // The boundary, through the plugin.
+    let boundary = |path: SettlePath, gap: bool| {
+        with_path(path, || {
+            let mut fx = run();
+            let mut trace = Trace::default();
+            trace.settle(&mut fx, days(1));
+            let revision = fx.state().state_revision;
+            pass(&mut fx, SECOND, "g146:pass", revision, 3);
+            let mut settle = || trace.settle(&mut fx, days(1));
+            if gap {
+                with_release_checks(true, || {
+                    with_release_compares(|| with_index_gap(missing(), settle));
+                });
+            } else {
+                settle();
+            }
+            trace.finish(&fx)
+        })
+    };
+    let old = boundary(SettlePath::Old, false);
+    let fell_back = boundary(SettlePath::Fast, true);
+    assert_eq!(
+        (
+            fell_back.index_mismatches,
+            fell_back.fallback_count,
+            fell_back.tally_mismatches
+        ),
+        (1, 1, 0),
+        "one mismatch and one fallback: {:?}",
+        fell_back.fallbacks
+    );
+    let fallback = &fell_back.fallbacks[0];
+    assert!(
+        fallback.fast_attempt.contains("G-146")
+            && fallback.fast_attempt.contains(missing().as_str())
+            && fallback.failure.is_none(),
+        "the fallback names the demand and settles: {fallback:?}"
+    );
+    assert_same(&old, &fell_back);
+}
+
+/// G-146, G-147: a boundary whose only pass the byte cap refuses writes
+/// nothing, and a wrong index, a wrong tally or a wrong count may be why.
+/// Each is compared all the same: one fallback, one mismatch for the index
+/// and the tally, the count named in the record, and the skip of the
+/// per-operation path.
+#[test]
+fn a_boundary_that_changes_nothing_still_compares_its_index_tally_and_count() {
+    use crate::settle::switch::{
+        with_index_gap, with_release_compares, with_reserved_tally_shifted,
+        with_running_bytes_shifted,
+    };
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Wrong {
+        Nothing,
+        Index,
+        Tally,
+        Count,
+    }
+    // The root's size after a boundary at day 1 with the pass and without.
+    let size = |passes: bool| {
+        with_path(SettlePath::Old, || {
+            let mut fx = run();
+            fx.settle_at(days(1));
+            if passes {
+                let revision = fx.state().state_revision;
+                pass(&mut fx, SECOND, "g147:refused:pass", revision, 3);
+            }
+            fx.settle_at(days(1));
+            root_bytes(&fx)
+        })
+    };
+    let cap = cap_between(size(false), size(true));
+    let boundary = |path: SettlePath, wrong: Wrong| {
+        with_path(path, || {
+            let mut fx = run_of(root_under(tight_limits(None, Some(cap))));
+            let mut trace = Trace::default();
+            trace.settle(&mut fx, days(1));
+            let before = fx.state().state_revision;
+            pass(&mut fx, SECOND, "g147:refused:pass", before, 3);
+            let mut settle = || {
+                with_release_checks(true, || {
+                    with_release_compares(|| trace.settle(&mut fx, days(1)));
+                });
+            };
+            match wrong {
+                Wrong::Nothing => settle(),
+                Wrong::Index => with_index_gap(demand_id("custodian:0"), settle),
+                Wrong::Tally => with_reserved_tally_shifted(settle),
+                Wrong::Count => with_running_bytes_shifted(settle),
+            }
+            assert_eq!(
+                fx.state().state_revision,
+                before,
+                "the boundary writes nothing"
+            );
+            trace.finish(&fx)
+        })
+    };
+    let old = boundary(SettlePath::Old, Wrong::Nothing);
+    assert!(
+        old.skips.iter().any(|skip| skip.contains("RootLimit")),
+        "the cap refuses the pass: {:?}",
+        old.skips
+    );
+    for wrong in [Wrong::Nothing, Wrong::Index, Wrong::Tally, Wrong::Count] {
+        let new = boundary(SettlePath::Fast, wrong);
+        assert_eq!(
+            (
+                new.index_mismatches,
+                new.tally_mismatches,
+                new.fallback_count
+            ),
+            (
+                u64::from(wrong == Wrong::Index),
+                u64::from(wrong == Wrong::Tally),
+                u64::from(wrong != Wrong::Nothing)
+            ),
+            "{wrong:?}: {:?}",
+            new.fallbacks
+        );
+        assert_eq!(
+            new.fallbacks
+                .iter()
+                .any(|fallback| fallback.fast_attempt.contains("running byte count")),
+            wrong == Wrong::Count,
+            "{wrong:?}: {:?}",
+            new.fallbacks
+        );
+        assert_same(&old, &new);
+    }
+}
+
+/// G-146: a wrong index is counted once when the attempt fails before the
+/// boundary compares it (an operation stopped midway), and once when it is
+/// the index that ends an attempt whose tally is wrong as well.
+#[test]
+fn a_wrong_index_is_counted_once_whatever_ends_the_attempt() {
+    let early = failed_boundary(false, Some("custodian:0"), Fault::StopsMidway);
+    assert!(!early.settled, "the stopped operation fails the boundary");
+    assert_eq!(
+        (
+            early.fallback_count,
+            early.index_mismatches,
+            early.tally_mismatches
+        ),
+        (1, 1, 0),
+        "{early:?}"
+    );
+    assert!(
+        early.fallbacks[0].fast_attempt.contains("stopped midway")
+            && !early.fallbacks[0].fast_attempt.contains("G-146"),
+        "the operation ended the attempt: {early:?}"
+    );
+    let both = failed_boundary(true, Some("custodian:0"), Fault::DanglingDirtyDemand);
+    assert!(!both.settled, "the broken invariant fails the boundary");
+    assert_eq!(
+        (
+            both.fallback_count,
+            both.index_mismatches,
+            both.tally_mismatches
+        ),
+        (1, 1, 1),
+        "{both:?}"
+    );
+    assert!(
+        both.fallbacks[0].fast_attempt.contains("G-146"),
+        "the index ended the attempt: {both:?}"
+    );
+}
+
+/// G-146: an index that lists a demand the root does not hold, or lists one
+/// under another requester, differs as much as one that misses a demand.
+#[test]
+fn an_index_entry_that_no_demand_of_its_requester_backs_is_a_difference() {
+    use crate::settle::OperationChecks;
+    for (requester, name) in [(OUTSIDER, "outsider:none"), (OUTSIDER, "second:1")] {
+        let mut state = root();
+        state.begin_boundary_settling(OperationChecks::Limits);
+        state
+            .settling
+            .requesters
+            .as_mut()
+            .expect("the fast attempt keeps an index")
+            .entry(holder(requester))
+            .or_default()
+            .insert(demand_id(name));
+        let difference = state
+            .compare_requester_index()
+            .unwrap_or_else(|| panic!("{name} under {requester} is a difference"));
+        assert!(
+            difference.contains(demand_id(name).as_str()),
+            "{difference}"
+        );
+    }
+    // The fallback keeps no index, so it has nothing to compare.
+    let mut state = root();
+    state.begin_boundary_settling(OperationChecks::Named);
+    assert!(state.settling.requesters.is_none(), "no index");
+    assert_eq!(state.compare_requester_index(), None);
+}
+
+/// The index compare's cost at the settle bench's accepted sizes (one
+/// requester a demand), each sample with a cold cache: CM Design's exit is
+/// 0.48 ms at 512 demands and 2.0 ms at 2,048, 1 % of the accepted boundary.
+/// Then the end compares' cost on the same root with a tally and a count
+/// kept, which a boundary that changes nothing also pays since 0.35.0 when
+/// the byte cap refused an operation (G-147).
+/// It prints and asserts nothing about time. Run it by hand in a release
+/// build: `cargo test --release -p canwu-resource --lib -- --ignored
+/// --nocapture the_index_compare_costs`.
+#[test]
+#[ignore = "a measurement: run by hand in a release build"]
+fn the_index_compare_costs() {
+    use crate::settle::OperationChecks;
+    const SAMPLES: usize = 31;
+    /// Larger than a desktop's last cache level.
+    const SPILL_BYTES: usize = 256 << 20;
+    let mut spill = vec![0_u8; SPILL_BYTES];
+    for count in [512_u64, 2_048] {
+        let mut state = root();
+        state.demands = (0..count)
+            .map(|n| {
+                let demand = demand(&format!("cost:{n:06}"), 10_000 + n, 1, days(3_650));
+                (demand.id.clone(), demand)
+            })
+            .collect();
+        let mut samples: Vec<_> = (0..SAMPLES)
+            .map(|_| {
+                state.begin_boundary_settling(OperationChecks::Limits);
+                for byte in spill.iter_mut().step_by(64) {
+                    *byte = byte.wrapping_add(1);
+                }
+                let started = std::time::Instant::now();
+                let difference = std::hint::black_box(state.compare_requester_index());
+                let spent = started.elapsed();
+                assert_eq!(difference, None, "the index is right");
+                spent
+            })
+            .collect();
+        std::hint::black_box(&spill);
+        samples.sort();
+        println!(
+            "G-146: {count} demands: median {:?}, worst {:?} of {SAMPLES}",
+            samples[SAMPLES / 2],
+            samples[SAMPLES - 1]
+        );
+        let mut samples: Vec<_> = (0..SAMPLES)
+            .map(|_| {
+                state.begin_boundary_settling(OperationChecks::Limits);
+                assert!(state.sync_reserved_tally().expect("the tally builds"));
+                state.running_root_bytes().expect("the count counts");
+                for byte in spill.iter_mut().step_by(64) {
+                    *byte = byte.wrapping_add(1);
+                }
+                let started = std::time::Instant::now();
+                let (tally, compared) = std::hint::black_box(state.compare_at_boundary_end());
+                let spent = started.elapsed();
+                assert_eq!(tally, None, "the tally is right");
+                compared.expect("the count is right");
+                spent
+            })
+            .collect();
+        std::hint::black_box(&spill);
+        samples.sort();
+        println!(
+            "G-147: {count} demands, a root of {} bytes: median {:?}, worst {:?} of {SAMPLES}",
+            state
+                .encoded_root_bytes_by_copy()
+                .expect("the root encodes"),
+            samples[SAMPLES / 2],
+            samples[SAMPLES - 1]
+        );
+    }
+}
+
+/// A wrong tally with nothing else broken: the end of the boundary
+/// compares it, and the fallback does not count it again.
+#[test]
+fn a_wrong_tally_the_boundary_end_reported_is_not_counted_again_at_the_fallback() {
+    use crate::settle::OperationChecks;
+    // The boundary settles on the fallback, which debug builds refuse
+    // unless a test forced it, so the compares are made on a root.
+    let (_, mut state) = lease_reads(SettlePath::Fast);
+    state.begin_boundary_settling(OperationChecks::Limits);
+    let id = reserve_one(&mut state);
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    state.running_root_bytes().expect("the count counts");
+    crate::settle::switch::with_missed_note(|| shift_reservation(&mut state, &id, false));
+    let (tally, compared) = state.compare_at_boundary_end();
+    assert!(
+        tally.is_some() && compared.is_err(),
+        "the end of the boundary reports both: {tally:?}, {compared:?}"
+    );
+    assert_eq!(
+        state.compare_before_fallback(),
+        crate::undo::FallbackDifferences::default(),
+        "each difference is reported once"
+    );
+    // The next boundary compares both again.
+    state.begin_boundary_settling(OperationChecks::Limits);
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    state.running_root_bytes().expect("the count counts");
+    crate::settle::switch::with_missed_note(|| shift_reservation(&mut state, &id, true));
+    let differences = state.compare_before_fallback();
+    let named = |difference: &Option<String>| {
+        difference
+            .as_deref()
+            .is_some_and(|difference| difference.contains("when the fast attempt failed"))
+    };
+    assert!(
+        named(&differences.tally) && named(&differences.count) && differences.index.is_none(),
+        "{differences:?}"
+    );
+    // A difference kept when a tally was dropped earlier in the boundary is
+    // handed over the same way when the attempt then fails, and once.
+    state.begin_boundary_settling(OperationChecks::Limits);
+    assert!(state.sync_reserved_tally().expect("the tally builds"));
+    let mut candidate = state.detach_candidate();
+    crate::settle::switch::with_missed_note(|| shift_reservation(&mut candidate, &id, false));
+    state.abandon_candidate(&mut candidate);
+    let differences = state.compare_before_fallback();
+    assert!(
+        differences
+            .tally
+            .as_deref()
+            .is_some_and(|difference| difference.contains("before it was dropped"))
+            && differences.count.is_none()
+            && differences.index.is_none(),
+        "{differences:?}"
+    );
+    assert_eq!(
+        state.compare_before_fallback(),
+        crate::undo::FallbackDifferences::default(),
+        "it is handed over once"
+    );
+}
+
 /// Review r2, nit 3 and N1 (b): the tally's own drop site, a sync that
 /// overflows where a read of every reservation does not (`fill`, a
 /// test-only hook, puts the tally's sum on one account at `u64::MAX`). The
@@ -3073,7 +3642,7 @@ fn a_count_difference_that_ends_the_attempt_still_counts_the_tally_difference() 
 fn a_tally_that_overflows_where_the_reservations_read_is_a_difference() {
     use crate::settle::OperationChecks;
     let (_, mut state) = lease_reads(SettlePath::Fast);
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     let id = reserve_one(&mut state);
     let account = state.reservations[&id].account.clone();
     // At an allocation's sync.
@@ -3108,7 +3677,7 @@ fn a_tally_that_overflows_where_the_reservations_read_is_a_difference() {
     assert_eq!(tally, Some(kept), "the kept difference is handed over");
     // At the end compare's own sync (N1 (b)): the difference, not the
     // overflow.
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     assert!(state.sync_reserved_tally().expect("the tally builds"));
     state
         .undo
@@ -3332,7 +3901,7 @@ fn tally_property(
     use crate::settle::OperationChecks;
     let mut rng = SplitMix(seed);
     let mut state = base.clone();
-    state.begin_boundary_settling(OperationChecks::Limits, true);
+    state.begin_boundary_settling(OperationChecks::Limits);
     let mut day = 400_i64;
     let mut keys = 0_u64;
     let mut applied = 0_u64;
@@ -3379,7 +3948,7 @@ fn tally_property(
                 let saved = serde_json::to_vec(&state).expect("the root encodes");
                 let mut restored: ResourceState =
                     serde_json::from_slice(&saved).expect("the root decodes");
-                restored.begin_boundary_settling(OperationChecks::Limits, true);
+                restored.begin_boundary_settling(OperationChecks::Limits);
                 state = restored;
                 dropped(&state, &log);
             }
@@ -3449,7 +4018,7 @@ fn tally_property(
             _ => {
                 day += 1;
                 log.push(format!("new boundary on day {day}"));
-                state.begin_boundary_settling(OperationChecks::Limits, true);
+                state.begin_boundary_settling(OperationChecks::Limits);
             }
         }
         assert_tally(&mut state, &fail(&log));

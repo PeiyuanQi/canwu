@@ -23,6 +23,20 @@
 //! `--mode allocations`, in a build with the `allocation-counting` feature,
 //! counts allocator calls instead of timing, and reports
 //! `*_allocation_operations` where the elapsed build reports `*_ms`.
+//!
+//! In a build with the `restore-stages` feature the held-knowledge row also
+//! splits the restore of its last continuation checkpoint into stages:
+//! each one's time in the elapsed build, and its heap peak in the
+//! allocation build. `--rows restore` measures only that.
+//!
+//! `--rows restore-cancel` measures instead how long that restore goes on
+//! after its caller asks it to stop, and what the caller's flag costs a
+//! restore that nobody stops. It needs the default `restore-cancel` feature,
+//! which an engine without the cancel builds without.
+//!
+//! These restores run after the run the checkpoint was written from is
+//! dropped, as in a game that loads a save. `--run-in-memory` first measures
+//! them beside that run as well.
 
 use canwu_api::{
     BoundaryContext, BoundaryDirective, BoundaryPhase, BoundaryProposal, BoundaryReceipt,
@@ -74,6 +88,9 @@ const CENTRAL_INSTITUTIONS: usize = 3;
 const REGIONAL_OFFICES: usize = 18;
 const INSTITUTIONS_PER_PARTITION: usize = CENTRAL_INSTITUTIONS + REGIONAL_OFFICES;
 const OBSERVERS_PER_PARTITION: usize = 20;
+/// Cancelled restores of `--rows restore-cancel`, unless `--cancel-points`
+/// says otherwise.
+const CANCEL_POINTS: usize = 24;
 /// Evidence records one support packet creates.
 const EVIDENCE_PER_PACKET: usize = 1_024;
 
@@ -841,11 +858,16 @@ impl Samples {
             ("drain_boundaries_ms", &self.drains),
             ("host_ms", &self.host),
             ("audit_after_ms", &self.audit),
-            ("heap_peak_bytes", &self.heap_peak),
         ] {
             if !samples.is_empty() {
                 map.insert(key.to_owned(), summary(samples));
             }
+        }
+        if !self.heap_peak.is_empty() {
+            map.insert(
+                "heap_peak_bytes".to_owned(),
+                summary_with_max(&self.heap_peak, "max_bytes"),
+            );
         }
         if !self.settlement_handlers.is_empty() {
             map.insert(
@@ -1428,14 +1450,18 @@ fn wait_compact(run: &mut CompactedCanwu, at: SimTime) -> Fallible<()> {
 /// bodies, holder entries, and payload bytes the run holds, the bytes of its
 /// continuation checkpoint, and the month's wall time up to its seal (not
 /// these measurements or the audit after them); after the last, the time to
-/// restore that checkpoint. Held knowledge must stay flat after the second
-/// month.
+/// restore that checkpoint, once the run and its archive store are dropped,
+/// and with `run_in_memory` beside them first. Held knowledge must stay flat
+/// after the second month. With `cancel_points`, that many cancelled restores
+/// of the checkpoint follow in place of its restore stages.
 #[allow(clippy::too_many_lines)]
 fn held_over_cycles(
     base: &Canwu,
     world: &World,
     plugins: &[&dyn SimulationPlugin],
     cycles: usize,
+    cancel_points: Option<usize>,
+    run_in_memory: bool,
 ) -> Fallible<Value> {
     let mut run = base.fork().into_compacted()?;
     let store = MemoryArchiveStore::default();
@@ -1473,18 +1499,24 @@ fn held_over_cycles(
             run.advance_canonical(SimDuration::ZERO)?;
         }
         tick_compact(&mut run, day(cycle, 29)? + SimDuration::hours(12))?;
-        drop(run.seal_evidence()?);
+        let seal = run.seal_evidence()?;
         #[allow(clippy::cast_precision_loss)]
         let month_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        // Two engines that give the same hashes here wrote the same bytes.
+        let seal_hash = blake3::hash(&serde_json::to_vec(&seal)?).to_hex();
+        drop(seal);
         let ledgers = &run.knowledge().records;
         let mut payload_bytes = 0_usize;
         for body in ledgers.bodies() {
             payload_bytes += body.payload_bytes()?;
         }
         let (bodies, entries) = (ledgers.body_count(), ledgers.entry_count());
-        let (checkpoint, _) = run.continuation_checkpoint()?;
-        let checkpoint_bytes = checkpoint.to_json()?.len();
+        let (checkpoint, continuation_hash) = run.continuation_checkpoint()?;
+        let text = checkpoint.to_json()?;
         drop(checkpoint);
+        let checkpoint_bytes = text.len();
+        let checkpoint_text_hash = blake3::hash(text.as_bytes()).to_hex();
+        drop(text);
         audit_fiscal_records(&run)?;
         let row = json!({
             "cycle": cycle + 1,
@@ -1492,6 +1524,10 @@ fn held_over_cycles(
             "entries": entries,
             "payload_bytes": payload_bytes,
             "continuation_checkpoint_bytes": checkpoint_bytes,
+            "continuation_hash": continuation_hash,
+            "checkpoint_hash": run.checkpoint_hash(),
+            "checkpoint_text_blake3": checkpoint_text_hash.as_str(),
+            "seal_blake3": seal_hash.as_str(),
             "month_wall_ms": round(month_ms),
         });
         eprintln!("held after cycle {}: {row}", cycle + 1);
@@ -1500,20 +1536,975 @@ fn held_over_cycles(
     let (checkpoint, hash) = run.continuation_checkpoint()?;
     let json = checkpoint.to_json()?;
     drop(checkpoint);
-    let started = Instant::now();
-    let restored =
-        CompactedCanwu::from_continuation_checkpoint_json_verified(&json, &hash, plugins)?;
-    #[allow(clippy::cast_precision_loss)]
-    let restore_ms = started.elapsed().as_secs_f64() * 1_000.0;
-    if restored.checkpoint_hash() != run.checkpoint_hash() {
-        return Err("the restored run differs from the run it was written from".into());
+    #[cfg(not(any(feature = "restore-stages", feature = "restore-cancel")))]
+    let _ = cancel_points;
+    let expected = run.checkpoint_hash().to_owned();
+    let mut archive = blake3::Hasher::new();
+    for ((namespace, object_id), bytes) in &*store.objects.borrow() {
+        for part in [namespace.as_bytes(), object_id.as_bytes(), bytes] {
+            archive.update(&(part.len() as u64).to_le_bytes());
+            archive.update(part);
+        }
     }
-    Ok(json!({
+    let mut held = json!({
         "cycles": rows,
         "continuation_checkpoint_bytes": json.len(),
-        "continuation_restore_ms": round(restore_ms),
         "archive_store_objects": store.objects.borrow().len(),
-    }))
+        "archive_store_blake3": archive.finalize().to_hex().as_str(),
+    });
+    // The game never restores beside the run it saved, so that is measured
+    // only when it is asked for.
+    if run_in_memory {
+        held["continuation_restore_ms"] = json!(first_restore(&json, &hash, plugins, &expected)?);
+        #[cfg(feature = "restore-cancel")]
+        if let Some(points) = cancel_points {
+            let saved = restore_cancel::Saved::new(&json, &hash, plugins, &expected);
+            held["restore_cancel_run_in_memory"] = restore_cancel::cancelled(&saved, points)?;
+        }
+        #[cfg(feature = "restore-stages")]
+        if cancel_points.is_none() {
+            held["continuation_restore_stages_run_in_memory"] =
+                restore_stages::measure(&json, &hash, plugins)?;
+        }
+    }
+    // The base run the caller forked this one from stays in memory.
+    drop((run, store));
+    held["continuation_restore_run_dropped_ms"] =
+        json!(first_restore(&json, &hash, plugins, &expected)?);
+    #[cfg(feature = "restore-cancel")]
+    if let Some(points) = cancel_points {
+        let saved = restore_cancel::Saved::new(&json, &hash, plugins, &expected);
+        held["restore_cancel"] = restore_cancel::cancelled(&saved, points)?;
+        held["restore_cancel_flag_cost"] = restore_cancel::flag_cost(&saved)?;
+    }
+    #[cfg(feature = "restore-stages")]
+    if cancel_points.is_none() {
+        held["continuation_restore_stages"] = restore_stages::measure(&json, &hash, plugins)?;
+        // Decoded only now, so that no measured restore follows it.
+        held["continuation_restore_stages"]["contents"] = restore_stages::contents(&json)?;
+    }
+    Ok(held)
+}
+
+/// Restores the checkpoint once, checks that it gives the run it was written
+/// from, and returns what the restore cost, without the check: its time, or
+/// its allocator calls in allocation mode.
+fn first_restore(
+    json: &str,
+    hash: &str,
+    plugins: &[&dyn SimulationPlugin],
+    expected: &str,
+) -> Fallible<f64> {
+    let started = Meter::start();
+    let restored = CompactedCanwu::from_continuation_checkpoint_json_verified(json, hash, plugins)?;
+    let spent = started.finish();
+    if restored.checkpoint_hash() != expected {
+        return Err("the restored run differs from the run it was written from".into());
+    }
+    Ok(round(spent))
+}
+
+/// The milliseconds from one instant to a later one.
+#[cfg(any(feature = "restore-stages", feature = "restore-cancel"))]
+fn millis(from: Instant, to: Instant) -> f64 {
+    to.duration_since(from).as_secs_f64() * 1_000.0
+}
+
+/// One limit beside what was measured: `pass` or `fail`, or `undecided` with
+/// the reason when the measurement cannot tell. Also printed on a line of
+/// its own.
+#[cfg(any(feature = "restore-stages", feature = "restore-cancel"))]
+fn limit(name: &str, at_most: f64, measured: Option<f64>, undecided: Option<&str>) -> Value {
+    let verdict = match (undecided, measured) {
+        (Some(_), _) | (None, None) => "undecided",
+        (None, Some(measured)) if measured <= at_most => "pass",
+        (None, Some(_)) => "fail",
+    };
+    let mut row = json!({
+        "limit": name,
+        "at_most": at_most,
+        "measured": measured.map(round),
+        "verdict": verdict,
+    });
+    if let Some(reason) = undecided {
+        row["reason"] = json!(reason);
+    }
+    eprintln!("LIMIT {}: {row}", verdict.to_uppercase());
+    row
+}
+
+/// How the restore read the JSON, from the names of its stages: through a
+/// tree of values, which 0.34.0 always does and later engines only when the
+/// fast decode cannot answer, or fast. The names of the stages follow, so
+/// that a reader need not trust the rule.
+#[cfg(any(feature = "restore-stages", feature = "restore-cancel"))]
+fn json_decode<'a>(stages: impl Iterator<Item = &'a str>) -> Value {
+    let stages: Vec<&str> = stages.filter(|stage| stage.starts_with("json:")).collect();
+    let path = if stages.is_empty() {
+        "unknown: the engine named no JSON stage"
+    } else if stages.contains(&"json: parse to a value tree") {
+        "value tree"
+    } else {
+        "fast"
+    };
+    json!({ "path": path, "stages": stages })
+}
+
+/// The restore of one continuation checkpoint, split into the stages the
+/// engine names as they end.
+#[cfg(feature = "restore-stages")]
+mod restore_stages {
+    use super::{
+        BTreeMap, CompactedCanwu, Fallible, Instant, Meter, SimulationPlugin, Value, counting,
+        json, json_decode, limit, millis, round, summary,
+    };
+    use canwu_api::{ContinuationCheckpoint, observe_restore_stages};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Restores measured with the marks, and as many without them, in the
+    /// elapsed build; the allocation build counts one, since its figures do
+    /// not vary.
+    const SAMPLES: usize = 3;
+    /// Room for every mark of one restore, so that recording one allocates
+    /// nothing the heap figures would count.
+    const MARKS: usize = 1_024;
+    /// The most heap one restore may hold (CM Design, 2026-12-24): 2.5 GB,
+    /// read as decimal gigabytes, the stricter reading.
+    const HEAP_LIMIT_BYTES: f64 = 2_500_000_000.0;
+    /// The most time the median restore may take, in percent of 0.34.0's.
+    const TIME_LIMIT_PERCENT: f64 = 65.0;
+
+    /// The end of one stage.
+    pub(super) struct Mark {
+        stage: &'static str,
+        plugin: String,
+        at: Instant,
+        /// The heap held when the stage ended and the most it reached during
+        /// the stage, both above the start of the restore.
+        heap: (i64, i64),
+    }
+
+    #[cfg(feature = "restore-cancel")]
+    impl Mark {
+        /// The stage with the plugin it worked for, and when it ended.
+        pub(super) fn named(self) -> (String, Instant) {
+            let name = if self.plugin.is_empty() {
+                self.stage.to_owned()
+            } else {
+                format!("{} [{}]", self.stage, self.plugin)
+            };
+            (name, self.at)
+        }
+    }
+
+    /// The heap held now and its peak since the last call, both above the
+    /// start of the measurement; zero in an elapsed build.
+    fn take_heap() -> (i64, i64) {
+        #[cfg(feature = "allocation-counting")]
+        {
+            return super::HEAP.with(|heap| {
+                let (live, peak) = heap.get();
+                heap.set((live, live));
+                (live, peak)
+            });
+        }
+        #[allow(unreachable_code)]
+        (0, 0)
+    }
+
+    /// Runs `run` and returns the stages that ended during it, also when it
+    /// restored nothing.
+    pub(super) fn recorded<T>(run: impl FnOnce() -> T) -> (T, Vec<Mark>) {
+        let marks: Rc<RefCell<Vec<Mark>>> = Rc::new(RefCell::new(Vec::with_capacity(MARKS)));
+        let recorder = Rc::clone(&marks);
+        let result = observe_restore_stages(
+            move |stage, plugin| {
+                let at = Instant::now();
+                let heap = take_heap();
+                recorder.borrow_mut().push(Mark {
+                    stage,
+                    plugin: plugin.to_owned(),
+                    at,
+                    heap,
+                });
+            },
+            run,
+        );
+        let marks = marks.take();
+        (result, marks)
+    }
+
+    /// One observed restore: when it started and ended, its marks, and the
+    /// time to free the run it built.
+    fn observed(
+        json: &str,
+        hash: &str,
+        plugins: &[&dyn SimulationPlugin],
+    ) -> Fallible<(Instant, Instant, Vec<Mark>, f64)> {
+        let ((started, ended, heap, restored), mut marks) = recorded(|| {
+            let meter = Meter::start();
+            let started = Instant::now();
+            let restored =
+                CompactedCanwu::from_continuation_checkpoint_json_verified(json, hash, plugins);
+            let ended = Instant::now();
+            let heap = take_heap();
+            // Stops counting; the calls themselves are not reported.
+            let _ = meter.finish();
+            (started, ended, heap, restored)
+        });
+        let restored = restored?;
+        let freeing = Instant::now();
+        drop(restored);
+        let freed = millis(freeing, Instant::now());
+        marks.push(Mark {
+            stage: "after the last mark",
+            plugin: String::new(),
+            at: ended,
+            heap,
+        });
+        Ok((started, ended, marks, freed))
+    }
+
+    /// The time of one restore nobody observes.
+    fn unobserved(json: &str, hash: &str, plugins: &[&dyn SimulationPlugin]) -> Fallible<f64> {
+        let started = Instant::now();
+        let restored =
+            CompactedCanwu::from_continuation_checkpoint_json_verified(json, hash, plugins)?;
+        let spent = millis(started, Instant::now());
+        drop(restored);
+        Ok(spent)
+    }
+
+    /// What the checkpoint holds, so that a reader can tell whether it
+    /// resembles a save of a real campaign.
+    pub(super) fn contents(json: &str) -> Fallible<Value> {
+        let checkpoint = ContinuationCheckpoint::from_json(json)?;
+        let mut kinds: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        let mut largest = (0, String::new());
+        for record in &checkpoint.state.domain_records {
+            let bytes = serde_json::to_vec(record)?.len();
+            let kind = &record.reference.kind;
+            let entry = kinds
+                .entry(format!("{}/{}", kind.namespace, kind.name))
+                .or_default();
+            entry.0 += 1;
+            entry.1 += bytes;
+            entry.2 = entry.2.max(bytes);
+            if bytes > largest.0 {
+                largest = (bytes, record.reference.to_string());
+            }
+        }
+        let initial = checkpoint.state.initial_scenario.as_ref();
+        Ok(json!({
+            "checkpoint_json_bytes": json.len(),
+            "state_json_bytes": serde_json::to_vec(&checkpoint.state)?.len(),
+            "initial_scenario_json_bytes": serde_json::to_vec(&initial)?.len(),
+            "knowledge_json_bytes": serde_json::to_vec(&checkpoint.state.knowledge)?.len(),
+            "domain_records": checkpoint.state.domain_records.len(),
+            "domain_record_json_bytes": kinds.values().map(|(_, bytes, _)| bytes).sum::<usize>(),
+            "largest_record": { "json_bytes": largest.0, "record": largest.1 },
+            "per_kind": kinds
+                .into_iter()
+                .map(|(kind, (count, bytes, largest))| {
+                    (kind, json!({
+                        "records": count,
+                        "json_bytes": bytes,
+                        "largest_json_bytes": largest,
+                    }))
+                })
+                .collect::<serde_json::Map<_, _>>(),
+        }))
+    }
+
+    /// Every stage in order, and the longest one: a cancel that is checked
+    /// only where a stage ends waits at most that long, plus the time to free
+    /// what the restore had built. In an elapsed build as many restores
+    /// without the marks alternate with the marked ones, so that a reader can
+    /// tell what the marks cost from what the rest of the memory does.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub(super) fn measure(
+        json: &str,
+        hash: &str,
+        plugins: &[&dyn SimulationPlugin],
+    ) -> Fallible<Value> {
+        let samples = if counting() { 1 } else { SAMPLES };
+        let mut wall = Vec::new();
+        let mut unmarked = Vec::new();
+        let mut in_order = Vec::new();
+        let mut freed = Vec::new();
+        let mut unnamed = Vec::new();
+        let mut times: Vec<Vec<f64>> = Vec::new();
+        let mut names: Vec<(&'static str, String, (i64, i64))> = Vec::new();
+        for sample in 0..samples {
+            // Which comes first alternates.
+            let unmarked_first = sample % 2 == 0;
+            if !counting() && unmarked_first {
+                let spent = unobserved(json, hash, plugins)?;
+                unmarked.push(spent);
+                in_order.push(json!({ "marked": false, "ms": round(spent) }));
+            }
+            let (started, ended, marks, free) = observed(json, hash, plugins)?;
+            let total = millis(started, ended);
+            wall.push(total);
+            in_order.push(json!({ "marked": true, "ms": round(total) }));
+            freed.push(free);
+            if sample == 0 {
+                names = marks
+                    .iter()
+                    .map(|mark| (mark.stage, mark.plugin.clone(), mark.heap))
+                    .collect();
+                times = vec![Vec::new(); marks.len()];
+            } else if names.len() != marks.len()
+                || names
+                    .iter()
+                    .zip(&marks)
+                    .any(|(name, mark)| name.0 != mark.stage || name.1 != mark.plugin)
+            {
+                return Err("two restores of one checkpoint named different stages".into());
+            }
+            let mut from = started;
+            for (index, mark) in marks.iter().enumerate() {
+                let spent = millis(from, mark.at);
+                times[index].push(spent);
+                if index + 1 == marks.len() {
+                    unnamed.push(spent / total);
+                }
+                from = mark.at;
+            }
+            if !counting() && !unmarked_first {
+                let spent = unobserved(json, hash, plugins)?;
+                unmarked.push(spent);
+                in_order.push(json!({ "marked": false, "ms": round(spent) }));
+            }
+        }
+        let mut stages = Vec::new();
+        let mut longest = (0.0_f64, 0_usize);
+        for (index, (stage, plugin, (live, peak))) in names.iter().enumerate() {
+            let mut row = json!({ "stage": stage });
+            if !plugin.is_empty() {
+                row["plugin"] = json!(plugin);
+            }
+            if counting() {
+                row["heap_peak_bytes"] = json!(peak);
+                row["heap_held_at_end_bytes"] = json!(live);
+            } else {
+                let worst = times[index].iter().copied().fold(0.0, f64::max);
+                if worst > longest.0 {
+                    longest = (worst, index);
+                }
+                row["ms"] = summary(&times[index]);
+            }
+            stages.push(row);
+        }
+        let mut report = json!({
+            "samples": samples,
+            "stages": stages,
+            "json_decode": json_decode(names.iter().map(|(stage, _, _)| *stage)),
+        });
+        if counting() {
+            // The JSON text is the caller's and was held before the count.
+            let peak = names.iter().map(|(_, _, (_, peak))| *peak).max();
+            report["heap_peak_bytes"] = json!(peak);
+            report["limits"] = json!([limit(
+                "heap peak of one restore above its start, bytes",
+                HEAP_LIMIT_BYTES,
+                peak.map(|peak| peak as f64),
+                None,
+            )]);
+        } else {
+            report["restore_ms"] = summary(&wall);
+            report["unmarked_restore_ms"] = summary(&unmarked);
+            report["restores_in_order"] = json!(in_order);
+            report["free_the_restored_run_ms"] = summary(&freed);
+            report["named_share_of_the_restore"] =
+                json!(round(1.0 - unnamed.iter().copied().fold(0.0, f64::max)));
+            report["longest_stage"] = json!({
+                "stage": names[longest.1].0,
+                "plugin": names[longest.1].1,
+                "worst_ms": round(longest.0),
+            });
+            report["limits"] = json!([limit(
+                "median unmarked restore, percent of 0.34.0's",
+                TIME_LIMIT_PERCENT,
+                None,
+                Some("compare unmarked_restore_ms with a 0.34.0 build's from the same session"),
+            )]);
+        }
+        eprintln!("restore stages: {report}");
+        Ok(report)
+    }
+}
+
+/// How long a continuation restore goes on after its caller asks it to stop,
+/// and what the caller's flag costs a restore that nobody stops.
+#[cfg(feature = "restore-cancel")]
+mod restore_cancel {
+    use super::{
+        AtomicBool, CanwuError, CompactedCanwu, Fallible, Instant, Ordering, SimulationPlugin,
+        Value, json, json_decode, limit, millis, round, summary,
+    };
+    use canwu_api::ErrorCode;
+    use std::hint::black_box;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Uncancelled restores that tell how long one takes.
+    const REFERENCES: usize = 3;
+    /// Restores with a flag, each beside one without. Even, so that either
+    /// comes first equally often.
+    const PAIRS: usize = 8;
+    /// The two-sided 95 % point of Student's t with `PAIRS - 1` degrees of
+    /// freedom.
+    const T_95: f64 = 2.365;
+    /// The most a restore may work on after its flag is set, and the most it
+    /// may take to return with its memory freed, on the Windows development
+    /// machine (CM Design, 2026-12-24).
+    const WORK_LIMIT_MS: f64 = 1_000.0;
+    const RETURN_LIMIT_MS: f64 = 2_000.0;
+    /// The most the flag may slow a restore that nobody stops.
+    const COST_LIMIT_PERCENT: f64 = 1.0;
+    /// A flag set this late is never set: longer than any restore.
+    const NEVER: Duration = Duration::from_secs(86_400);
+    /// The stage the engine names each time a check sees the flag: what
+    /// follows the last one is freeing.
+    const SEEN: &str = "cancelled: a check saw the flag";
+
+    /// One saved checkpoint, and the checkpoint hash of the run it holds.
+    pub(super) struct Saved<'a> {
+        json: &'a str,
+        hash: &'a str,
+        plugins: &'a [&'a dyn SimulationPlugin],
+        expected: &'a str,
+    }
+
+    impl<'a> Saved<'a> {
+        pub(super) const fn new(
+            json: &'a str,
+            hash: &'a str,
+            plugins: &'a [&'a dyn SimulationPlugin],
+            expected: &'a str,
+        ) -> Self {
+            Self {
+                json,
+                hash,
+                plugins,
+                expected,
+            }
+        }
+
+        fn restore(&self) -> Result<CompactedCanwu, CanwuError> {
+            CompactedCanwu::from_continuation_checkpoint_json_verified(
+                self.json,
+                self.hash,
+                self.plugins,
+            )
+        }
+
+        fn restore_cancellable(&self, flag: &AtomicBool) -> Result<CompactedCanwu, CanwuError> {
+            CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable(
+                self.json,
+                self.hash,
+                self.plugins,
+                flag,
+            )
+        }
+    }
+
+    /// Runs `run` and returns the stages that ended during it, in a build
+    /// whose engine names them.
+    #[cfg(feature = "restore-stages")]
+    fn marked<T>(run: impl FnOnce() -> T) -> (T, Vec<(String, Instant)>) {
+        let (result, marks) = super::restore_stages::recorded(run);
+        let marks = marks
+            .into_iter()
+            .map(super::restore_stages::Mark::named)
+            .collect();
+        (result, marks)
+    }
+
+    /// Without the `restore-stages` feature the engine names no stage.
+    #[cfg(not(feature = "restore-stages"))]
+    fn marked<T>(run: impl FnOnce() -> T) -> (T, Vec<(String, Instant)>) {
+        (run(), Vec::new())
+    }
+
+    /// One restore whose flag a second thread sets.
+    struct Attempt {
+        started: Instant,
+        /// When the flag was set, unless the restore had returned by then.
+        set: Option<Instant>,
+        returned: Instant,
+        result: Result<CompactedCanwu, CanwuError>,
+        marks: Vec<(String, Instant)>,
+    }
+
+    /// Restores on this thread while a second thread sleeps until `after` the
+    /// start and then sets the flag. The restore stays here because a plugin
+    /// need not be shareable between threads.
+    fn attempt(saved: &Saved<'_>, after: Duration) -> Fallible<Attempt> {
+        let cell = AtomicBool::new(false);
+        let flag = &cell;
+        let (finish, finished) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let ((result, returned), marks, set) = thread::scope(|scope| {
+            let setter = scope.spawn(move || {
+                let wait = after.saturating_sub(started.elapsed());
+                match finished.recv_timeout(wait) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Read before the store, so that no part of the wait
+                        // is left out.
+                        let set = Instant::now();
+                        flag.store(true, Ordering::Release);
+                        Some(set)
+                    }
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                }
+            });
+            let (outcome, marks) = marked(|| {
+                let result = saved.restore_cancellable(flag);
+                (result, Instant::now())
+            });
+            // An error means that the thread has set the flag and ended.
+            let _ = finish.send(());
+            (outcome, marks, setter.join())
+        });
+        let set = set.map_err(|_| "the thread that sets the flag panicked")?;
+        Ok(Attempt {
+            started,
+            set: set.filter(|set| *set < returned),
+            returned,
+            result,
+            marks,
+        })
+    }
+
+    /// A restore nobody stops: its time, the time to free the run it built,
+    /// and the stages it named.
+    fn reference(saved: &Saved<'_>) -> Fallible<(f64, f64, Vec<String>)> {
+        let attempt = attempt(saved, NEVER)?;
+        let restored = attempt.result?;
+        if restored.checkpoint_hash() != saved.expected {
+            return Err("a restore with an unset flag gave a different run".into());
+        }
+        let freeing = Instant::now();
+        drop(restored);
+        let freed = millis(freeing, Instant::now());
+        let names = attempt.marks.into_iter().map(|(name, _)| name).collect();
+        Ok((millis(attempt.started, attempt.returned), freed, names))
+    }
+
+    /// A restore cancelled at one point.
+    struct Point {
+        row: Value,
+        outcome: &'static str,
+        /// None when the restore had returned before its flag was set.
+        wait: Option<Wait>,
+    }
+
+    /// What followed the flag of one restore, in milliseconds.
+    #[derive(Clone, Copy)]
+    struct Wait {
+        /// When the flag was set, after the start.
+        set: f64,
+        /// From the flag to the end of all work but freeing: to the last
+        /// check that saw the flag, when the engine marks it, and to the
+        /// return of a restore that finished all the same.
+        work: Option<f64>,
+        /// From the flag to the return, with everything freed.
+        returned: f64,
+    }
+
+    /// Cancels one restore `after` its start and tells what followed. An
+    /// unexpected result is reported and does not end the profile.
+    fn point(
+        saved: &Saved<'_>,
+        after: Duration,
+        reference_ms: f64,
+        names: &[String],
+    ) -> Fallible<Point> {
+        let Attempt {
+            started,
+            set,
+            returned,
+            result,
+            marks,
+        } = attempt(saved, after)?;
+        let mut row = json!({
+            "planned_ms": round(after.as_secs_f64() * 1_000.0),
+            "start_to_return_ms": round(millis(started, returned)),
+            "error_code": null,
+        });
+        let outcome = match &result {
+            Err(error) => {
+                row["error_code"] = json!(error.code);
+                if set.is_some() && error.code == ErrorCode::RestoreCancelled {
+                    "cancelled"
+                } else {
+                    row["error"] = json!(error.to_string());
+                    "failed"
+                }
+            }
+            Ok(restored) if restored.checkpoint_hash() != saved.expected => {
+                row["error"] = json!("the restore gave a different run");
+                "failed"
+            }
+            Ok(_) if set.is_some() => "completed_after_the_flag",
+            Ok(_) => "finished_before_the_flag",
+        };
+        drop(result);
+        row["outcome"] = json!(outcome);
+        let Some(set) = set else {
+            return Ok(Point {
+                row,
+                outcome,
+                wait: None,
+            });
+        };
+        let seen = marks
+            .iter()
+            .rfind(|(name, _)| name.starts_with(SEEN))
+            .map(|(_, at)| *at);
+        let wait = Wait {
+            set: millis(started, set),
+            work: if outcome == "completed_after_the_flag" {
+                Some(millis(set, returned))
+            } else {
+                seen.map(|seen| millis(set, seen))
+            },
+            returned: millis(set, returned),
+        };
+        row["flag_set_at_ms"] = json!(round(wait.set));
+        row["share_of_a_restore"] = json!(round(wait.set / reference_ms));
+        row["flag_to_last_work_ms"] = json!(wait.work.map(round));
+        row["flag_to_return_ms"] = json!(round(wait.returned));
+        if !names.is_empty() {
+            let ended = marks.iter().filter(|(_, at)| *at <= set).count();
+            row["during_stage"] = json!(names.get(ended));
+        }
+        // A stage that ended after the flag was set tells where the restore
+        // was, also when no mark says that a check saw the flag.
+        if let Some((name, at)) = marks
+            .iter()
+            .rfind(|(name, at)| *at > set && !name.starts_with(SEEN))
+        {
+            row["last_stage_end_after_the_flag"] =
+                json!({ "stage": name, "flag_to_mark_ms": round(millis(set, *at)) });
+        }
+        Ok(Point {
+            row,
+            outcome,
+            wait: Some(wait),
+        })
+    }
+
+    /// The longest a cancel can take between the points of `waits`, which
+    /// are ordered by when the flag was set.
+    ///
+    /// The slowest point is only a lower bound, since a stretch without a
+    /// check can fall between two points. But a restore whose flag is set
+    /// between two points stops no later than one whose flag is set at the
+    /// second: no cancel in between takes longer than the second one's time
+    /// and the distance between them. After the last point it waits at most
+    /// for the end of the restore, and `at_the_end` more. This holds as far
+    /// as two restores take the same time, and more points lower it.
+    fn upper_bound(waits: &[(f64, f64)], reference_ms: f64, at_the_end: f64) -> f64 {
+        let mut bound = 0.0_f64;
+        let mut before = 0.0_f64;
+        for (set, waited) in waits {
+            bound = bound.max(set - before + waited);
+            before = *set;
+        }
+        bound.max(reference_ms - before + at_the_end)
+    }
+
+    /// The verdict on one limit of a cancel. It passes only if `bound`, the
+    /// longest any cancel can take, is within it, and fails if a point was
+    /// over it. Otherwise the points cannot tell: they lay `apart` from each
+    /// other, and what lies between two of them was not seen.
+    fn cancel_limit(
+        what: &str,
+        at_most: f64,
+        slowest: Option<f64>,
+        bound: Option<f64>,
+        unsure: Option<&str>,
+        (apart, reference_ms): (f64, f64),
+    ) -> Value {
+        let name = format!(
+            "{what}, ms (the most any cancel can take; points up to {} ms apart)",
+            round(apart)
+        );
+        if slowest.is_some_and(|slowest| slowest > at_most) {
+            return limit(&name, at_most, slowest, None);
+        }
+        let too_far = bound.filter(|bound| *bound > at_most).map(|bound| {
+            let room = at_most - (bound - apart);
+            let more = if room > 0.0 {
+                format!("about {:.0} points could settle it", (reference_ms / room).ceil())
+            } else {
+                "closer points cannot settle it".to_owned()
+            };
+            format!(
+                "no point was over it (slowest {} ms), but a cancel between two points could be; {more}",
+                round(slowest.unwrap_or_default())
+            )
+        });
+        limit(&name, at_most, bound, unsure.or(too_far.as_deref()))
+    }
+
+    /// One restore cancelled at each of `points` points, at the middle of as
+    /// many equal parts of an uncancelled restore's time.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub(super) fn cancelled(saved: &Saved<'_>, points: usize) -> Fallible<Value> {
+        let mut references = Vec::new();
+        let mut frees = Vec::new();
+        let mut names = Vec::new();
+        for _ in 0..REFERENCES {
+            let (spent, freed, stages) = reference(saved)?;
+            eprintln!("restore with an unset flag: {} ms", round(spent));
+            references.push(spent);
+            frees.push(freed);
+            names = stages;
+        }
+        let mut sorted = references.clone();
+        sorted.sort_by(f64::total_cmp);
+        let reference_ms = sorted[REFERENCES / 2];
+        let mut rows = Vec::new();
+        let mut outcomes: Vec<&'static str> = Vec::new();
+        // The points whose flag was set in time.
+        let mut waits: Vec<Wait> = Vec::new();
+        for index in 0..points {
+            let at = reference_ms * (index as f64 + 0.5) / points as f64;
+            let after = Duration::from_secs_f64(at / 1_000.0);
+            let point = point(saved, after, reference_ms, &names)?;
+            eprintln!("cancel point {}: {}", index + 1, point.row);
+            waits.extend(point.wait.filter(|_| point.outcome != "failed"));
+            outcomes.push(point.outcome);
+            rows.push(point.row);
+        }
+        waits.sort_by(|left, right| left.set.total_cmp(&right.set));
+        let count = |outcome: &str| outcomes.iter().filter(|one| **one == outcome).count();
+        let returns: Vec<(f64, f64)> = waits.iter().map(|wait| (wait.set, wait.returned)).collect();
+        // Known only when every point's is: one that is missing may be the
+        // slowest.
+        let works: Option<Vec<(f64, f64)>> = waits
+            .iter()
+            .map(|wait| wait.work.map(|work| (wait.set, work)))
+            .collect();
+        let slowest =
+            |waits: &[(f64, f64)]| waits.iter().map(|(_, waited)| *waited).reduce(f64::max);
+        let unsure = if count("failed") > 0 {
+            Some("a restore failed or gave a different run: see the points")
+        } else if count("cancelled") == 0 {
+            Some("no restore was cancelled")
+        } else {
+            None
+        };
+        let slowest_work = works.as_deref().and_then(slowest);
+        let slowest_return = slowest(&returns);
+        let unmarked = "the engine marked no check that saw the flag";
+        // The widest gap between two points, or between one and either end.
+        let sets: Vec<(f64, f64)> = waits.iter().map(|wait| (wait.set, 0.0)).collect();
+        let apart = upper_bound(&sets, reference_ms, 0.0);
+        // The slowest freeing seen, of a whole run or after a cancel, which
+        // can hold more than the finished run does. An earlier flag can stop
+        // where more is held, so the return is bounded by the longest work
+        // and this, and not by the points' own returns.
+        let slowest_free = waits
+            .iter()
+            .filter_map(|wait| wait.work.map(|work| wait.returned - work))
+            .chain(frees.iter().copied())
+            .fold(0.0, f64::max);
+        let work_bound = works
+            .as_ref()
+            .map(|works| upper_bound(works, reference_ms, 0.0));
+        let return_bound = work_bound.map(|bound| bound + slowest_free);
+        let unsure = unsure.or(works.is_none().then_some(unmarked));
+        let work_times: Option<Vec<f64>> = works
+            .as_ref()
+            .map(|works| works.iter().map(|(_, work)| *work).collect());
+        let return_times: Vec<f64> = returns.iter().map(|(_, waited)| *waited).collect();
+        let report = json!({
+            "uncancelled_restore_ms": summary(&references),
+            "uncancelled_restores_in_order_ms":
+                references.iter().copied().map(round).collect::<Vec<_>>(),
+            "free_the_restored_run_ms": summary(&frees),
+            "json_decode": json_decode(names.iter().map(String::as_str)),
+            "points_planned": points,
+            "distance_between_points_ms": round(reference_ms / points as f64),
+            "widest_gap_between_points_ms": round(apart),
+            "slowest_freeing_ms": round(slowest_free),
+            "cancelled": count("cancelled"),
+            "completed_after_the_flag": count("completed_after_the_flag"),
+            "finished_before_the_flag": count("finished_before_the_flag"),
+            "failed": count("failed"),
+            "flag_to_last_work_ms": work_times.map(|times| summary(&times)),
+            "flag_to_return_ms": summary(&return_times),
+            "upper_bound_between_the_points": {
+                "flag_to_last_work_ms": work_bound.map(round),
+                "flag_to_return_ms": return_bound.map(round),
+            },
+            "limits": [
+                cancel_limit(
+                    "from the flag to the last work",
+                    WORK_LIMIT_MS,
+                    slowest_work,
+                    work_bound,
+                    unsure,
+                    (apart, reference_ms),
+                ),
+                cancel_limit(
+                    "from the flag to the return with everything freed",
+                    RETURN_LIMIT_MS,
+                    slowest_return,
+                    return_bound,
+                    unsure,
+                    (apart, reference_ms),
+                ),
+            ],
+            "points": rows,
+        });
+        eprintln!("restore cancel: {report}");
+        Ok(report)
+    }
+
+    /// The time of one restore, which must give the saved run.
+    fn timed(
+        saved: &Saved<'_>,
+        restore: impl FnOnce() -> Result<CompactedCanwu, CanwuError>,
+    ) -> Fallible<f64> {
+        let started = Instant::now();
+        let restored = restore()?;
+        let spent = millis(started, Instant::now());
+        if restored.checkpoint_hash() != saved.expected {
+            return Err("an uncancelled restore gave a different run".into());
+        }
+        Ok(spent)
+    }
+
+    /// How often a restore checks its flag while it decodes `json`: before
+    /// each array element, key, and value, and once at each end. The checks
+    /// of all other stages are some thousands and are left out.
+    fn checks_while_decoding(json: &str) -> u64 {
+        let (mut fields, mut commas, mut arrays, mut objects) = (0_u64, 0_u64, 0_u64, 0_u64);
+        let mut empty = 0_u64;
+        let (mut in_string, mut escaped) = (false, false);
+        let mut before = 0_u8;
+        for byte in json.bytes() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b':' => fields += 1,
+                    b',' => commas += 1,
+                    b'[' => arrays += 1,
+                    b'{' => objects += 1,
+                    b']' | b'}' if matches!(before, b'[' | b'{') => empty += 1,
+                    _ => {}
+                }
+            }
+            before = byte;
+        }
+        // One comma fewer than members in every array and object that has any.
+        let members = commas + arrays + objects - empty;
+        let elements = members - fields;
+        elements + arrays + 2 * fields + objects
+    }
+
+    /// What one check costs, in nanoseconds: the two flags it reads. What
+    /// wrapping the decoder costs beside them is not in it.
+    fn one_check_ns() -> f64 {
+        const CHECKS: u32 = 50_000_000;
+        let (seen, flag) = (AtomicBool::new(false), AtomicBool::new(false));
+        let started = Instant::now();
+        for _ in 0..CHECKS {
+            if black_box(&seen).load(Ordering::Relaxed) || black_box(&flag).load(Ordering::Relaxed)
+            {
+                break;
+            }
+        }
+        started.elapsed().as_secs_f64() * 1e9 / f64::from(CHECKS)
+    }
+
+    /// Restores with a flag nobody sets beside restores without one, and how
+    /// much slower the flag makes them, in percent, with the mean's interval.
+    /// Both run the same engine and both check, so this cannot judge what the
+    /// checks cost: the limit stays undecided, beside an estimate.
+    #[allow(clippy::cast_precision_loss)]
+    pub(super) fn flag_cost(saved: &Saved<'_>) -> Fallible<Value> {
+        let unset = AtomicBool::new(false);
+        let mut without = Vec::new();
+        let mut with = Vec::new();
+        let mut in_order = Vec::new();
+        for pair in 0..PAIRS {
+            let flag_first = pair % 2 == 1;
+            for flagged in [flag_first, !flag_first] {
+                let spent = if flagged {
+                    timed(saved, || saved.restore_cancellable(&unset))?
+                } else {
+                    timed(saved, || saved.restore())?
+                };
+                let row = json!({ "flag": flagged, "ms": round(spent) });
+                eprintln!("uncancelled restore: {row}");
+                in_order.push(row);
+                if flagged {
+                    with.push(spent);
+                } else {
+                    without.push(spent);
+                }
+            }
+        }
+        let slower: Vec<f64> = without
+            .iter()
+            .zip(&with)
+            .map(|(without, with)| (with / without - 1.0) * 100.0)
+            .collect();
+        let pairs = PAIRS as f64;
+        let mean = slower.iter().sum::<f64>() / pairs;
+        let variance = slower
+            .iter()
+            .map(|percent| (percent - mean).powi(2))
+            .sum::<f64>()
+            / (pairs - 1.0);
+        let margin = T_95 * (variance / pairs).sqrt();
+        let checks = checks_while_decoding(saved.json) as f64;
+        let check_ns = one_check_ns();
+        let restore_ms = without.iter().sum::<f64>() / pairs;
+        let estimate = checks * check_ns / 1e6 / restore_ms * 100.0;
+        let undecided = format!(
+            "both sides run the checks, so their cost is not measured; estimated {estimate:.3} %: \
+             {checks:.0} checks of {check_ns:.2} ns"
+        );
+        let report = json!({
+            "without_flag_ms": summary(&without),
+            "with_flag_ms": summary(&with),
+            "restores_in_order": in_order,
+            "slower_percent_per_pair": slower.iter().copied().map(round).collect::<Vec<_>>(),
+            "slower_percent_mean": round(mean),
+            "slower_percent_95_interval": [round(mean - margin), round(mean + margin)],
+            "estimated_cost_of_the_checks": {
+                "checks_while_decoding": checks,
+                "one_check_ns": round(check_ns),
+                "percent_of_a_restore": round(estimate),
+            },
+            "limits": [limit(
+                "slowdown of an uncancelled restore by its checks, percent",
+                COST_LIMIT_PERCENT,
+                None,
+                Some(&undecided),
+            )],
+        });
+        eprintln!("flag cost: {report}");
+        Ok(report)
+    }
 }
 
 /// What the run's last boundary published: record bodies, holder entries,
@@ -1626,6 +2617,14 @@ struct Options {
     /// boundaries, the spread due day, and the due instant, on a run whose
     /// every scope is assessed without measuring the bursts.
     interval_rows_only: bool,
+    /// Only the held-knowledge row and the restore of its last checkpoint
+    /// (`--rows restore`).
+    restore_rows_only: bool,
+    /// How many points to cancel the restore of that checkpoint at, in place
+    /// of measuring its stages (`--rows restore-cancel`).
+    cancel_points: Option<usize>,
+    /// Restore that checkpoint also beside the run it was written from.
+    run_in_memory: bool,
     seed: u64,
     machine: String,
     recorded_on: String,
@@ -1640,11 +2639,16 @@ fn options() -> Fallible<Options> {
         interval: false,
         held_cycles: 0,
         interval_rows_only: false,
+        restore_rows_only: false,
+        cancel_points: None,
+        run_in_memory: false,
         seed: 0xF15C_0016,
         machine: "unspecified".to_owned(),
         recorded_on: "unspecified".to_owned(),
         output: None,
     };
+    let mut restore_cancel = false;
+    let mut cancel_points = None;
     let mut arguments = env::args().skip(1);
     while let Some(flag) = arguments.next() {
         let mut value = || {
@@ -1670,12 +2674,20 @@ fn options() -> Fallible<Options> {
             }
             "--held-cycles" => options.held_cycles = value()?.parse()?,
             "--rows" => {
-                options.interval_rows_only = match value()?.as_str() {
-                    "all" => false,
-                    "interval" => true,
+                (
+                    options.interval_rows_only,
+                    options.restore_rows_only,
+                    restore_cancel,
+                ) = match value()?.as_str() {
+                    "all" => (false, false, false),
+                    "interval" => (true, false, false),
+                    "restore" => (false, true, false),
+                    "restore-cancel" => (false, true, true),
                     other => return Err(format!("unsupported rows {other}").into()),
                 };
             }
+            "--run-in-memory" => options.run_in_memory = true,
+            "--cancel-points" => cancel_points = Some(value()?.parse::<usize>()?),
             "--cadence" => {
                 options.interval = match value()?.as_str() {
                     "on-change" => false,
@@ -1691,13 +2703,23 @@ fn options() -> Fallible<Options> {
                 println!(
                     "fiscal-world-profile [--mode elapsed|allocations] [--preset smoke|world] \
                      [--courts scope|institution] [--cadence on-change|interval] \
-                     [--held-cycles N] [--rows all|interval] [--seed N] [--machine LABEL] \
+                     [--held-cycles N] [--rows all|interval|restore|restore-cancel] \
+                     [--cancel-points N] [--run-in-memory] [--seed N] [--machine LABEL] \
                      [--recorded-on DATE] [--output PATH]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}").into()),
         }
+    }
+    if cancel_points.is_some() && !restore_cancel {
+        return Err("--cancel-points needs --rows restore-cancel".into());
+    }
+    if cancel_points == Some(0) {
+        return Err("--cancel-points needs at least one point".into());
+    }
+    if restore_cancel {
+        options.cancel_points = Some(cancel_points.unwrap_or(CANCEL_POINTS));
     }
     Ok(options)
 }
@@ -1713,6 +2735,18 @@ fn main() -> Fallible<()> {
     }
     if options.interval_rows_only && (!options.interval || options.held_cycles > 0) {
         return Err("--rows interval needs --cadence interval and no --held-cycles".into());
+    }
+    if options.restore_rows_only && options.held_cycles == 0 {
+        return Err("--rows restore and --rows restore-cancel need --held-cycles".into());
+    }
+    if options.cancel_points.is_some() && !cfg!(feature = "restore-cancel") {
+        return Err("--rows restore-cancel requires --features restore-cancel".into());
+    }
+    if options.run_in_memory && options.held_cycles == 0 {
+        return Err("--run-in-memory needs --held-cycles".into());
+    }
+    if options.cancel_points.is_some() && options.count_allocations {
+        return Err("--rows restore-cancel measures time and needs --mode elapsed".into());
     }
     COUNT_ALLOCATIONS.store(options.count_allocations, Ordering::Relaxed);
     let preset = preset(&options.preset)?;
@@ -1741,6 +2775,33 @@ fn main() -> Fallible<()> {
     let sizes_initial = record_sizes(&base)?;
     let initial_reports = publish_initial_reports(&mut base)?;
     let base = base;
+    if options.restore_rows_only {
+        let held = held_over_cycles(
+            &base,
+            &world,
+            &plugins,
+            options.held_cycles,
+            options.cancel_points,
+            options.run_in_memory,
+        )?;
+        let mut report = json!({
+            "profile": "fiscal-world",
+            "preset": preset.name,
+            "rows": if options.cancel_points.is_some() { "restore-cancel" } else { "restore" },
+            "metric": if options.count_allocations { "allocation_operations" } else { "elapsed_ms" },
+            "machine": options.machine,
+            "recorded_on": options.recorded_on,
+            "seed": options.seed,
+            "dimensions": {
+                "partitions": preset.partitions,
+                "scopes": preset.scopes,
+                "observers": preset.partitions * OBSERVERS_PER_PARTITION,
+                "courts": options.courts,
+            },
+            "held_knowledge": held,
+        });
+        return write_report(&options, &mut report);
+    }
     let idle_initial = idle(&base, preset.idle_samples)?;
 
     // Assessing bursts on scopes in a seeded order, spread over every
@@ -1880,6 +2941,8 @@ fn main() -> Fallible<()> {
             &world,
             &plugins,
             options.held_cycles,
+            None,
+            options.run_in_memory,
         )?)
     } else {
         None
@@ -1962,7 +3025,15 @@ fn write_report(options: &Options, report: &mut Value) -> Fallible<()> {
     Ok(())
 }
 
+/// The spread of samples in milliseconds, or in allocator calls. With few
+/// samples `p95` is not the slowest one (of three it is the median), so
+/// `max_ms` names that one.
 fn summary(samples: &[f64]) -> Value {
+    summary_with_max(samples, "max_ms")
+}
+
+/// [`summary`] with the key of its largest sample, which carries the unit.
+fn summary_with_max(samples: &[f64], max: &str) -> Value {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
     let pick = |numerator: usize, denominator: usize| {
@@ -1975,6 +3046,7 @@ fn summary(samples: &[f64]) -> Value {
         "median": round(pick(1, 2)),
         "p95": round(pick(19, 20)),
         "min": round(pick(0, 1)),
+        max: round(pick(1, 1)),
     })
 }
 

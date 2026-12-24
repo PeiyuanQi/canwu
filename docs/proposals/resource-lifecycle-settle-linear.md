@@ -73,7 +73,8 @@ fallback ruling of 2026-12-18):
   The fallback settles the boundary again from its start state (a new work on
   the live root the view holds; nothing of the fast attempt reaches it),
   validates each operation in full, moves nothing aside, and keeps the
-  requester index. A failure names the first operation that broke an
+  requester index (up to 0.34.0; since G-146, in 0.35.0, it keeps none and
+  scans the demands, `resource-operation-undo-log.md`). A failure names the first operation that broke an
   invariant: `resource operation `<key>` broke a resource invariant: …`. Only
   this pass names operations. Its result is the boundary's. It reads the view
   and the admitted packets only, so a replay falls back the same way.

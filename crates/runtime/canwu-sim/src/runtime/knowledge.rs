@@ -1,4 +1,5 @@
 use super::records::{DomainRecordClass, DomainRecordSchemas};
+use super::restore_cancel::RestoreCancel;
 use super::{
     CanwuError, ErrorCode, PayloadSchema, PersistentDomainRecordStore, RuntimeCurrentState,
     SimulationSnapshot, canonical_text, component_key, is_canonical_hash,
@@ -722,9 +723,10 @@ pub(crate) fn validate_relation_lists(
 }
 
 /// Validates the committed generic ledger of a snapshot or continuation
-/// checkpoint and returns its highest body ID. Each body's shape is checked
-/// once, however many holders hold it; each holder is checked once; each
-/// entry's relations must be valid lists naming entries of the same holder
+/// checkpoint and returns its highest body ID and the record store it built
+/// from the snapshot's records to check holders against. Each body's shape is
+/// checked once, however many holders hold it; each holder is checked once;
+/// each entry's relations must be valid lists naming entries of the same holder
 /// and kind. An entry of a schema whose retention is
 /// [`KnowledgeRetention::RetireWhenSuperseded`] cannot still supersede
 /// anything: the commit that published it retired its targets and dropped
@@ -733,7 +735,9 @@ pub(crate) fn validate_snapshot_records(
     snapshot: &SimulationSnapshot,
     schemas: &KnowledgeSchemas,
     record_schemas: &DomainRecordSchemas,
-) -> Result<u64, CanwuError> {
+    cancel: &RestoreCancel<'_>,
+) -> Result<(u64, PersistentDomainRecordStore), CanwuError> {
+    let mut pace = cancel.pace();
     let current = RuntimeCurrentState {
         entities: snapshot.entities.iter().cloned().collect(),
         people: snapshot
@@ -801,14 +805,20 @@ pub(crate) fn validate_snapshot_records(
                 )
             })
             .collect(),
-        domain_records: PersistentDomainRecordStore::from_records(
-            snapshot
+        domain_records: {
+            super::restore_stages::ended("knowledge check: copy the state");
+            let records = snapshot
                 .domain_records
                 .iter()
-                .cloned()
-                .map(|record| (record.reference.clone(), record))
-                .collect(),
-        )?,
+                .map(|record| {
+                    pace.tick()?;
+                    Ok((record.reference.clone(), record.clone()))
+                })
+                .collect::<Result<BTreeMap<_, _>, CanwuError>>()?;
+            let store = PersistentDomainRecordStore::from_records_watched(records, cancel)?;
+            super::restore_stages::ended("knowledge check: build the record store");
+            store
+        },
         decisions: snapshot.decisions.clone(),
         root_seed: snapshot.root_seed,
         authority_root_seed: snapshot.authority_root_seed,
@@ -822,6 +832,7 @@ pub(crate) fn validate_snapshot_records(
     let ledgers = &snapshot.knowledge.records;
     let mut max_id = 0_u64;
     for body in ledgers.bodies() {
+        pace.tick()?;
         if body.learned_at > snapshot.now {
             return Err(invalid_knowledge(
                 "knowledge records cannot be learned after the snapshot time",
@@ -846,6 +857,7 @@ pub(crate) fn validate_snapshot_records(
     for (holder, ledger) in ledgers {
         validate_historical_holder(holder, &current, record_schemas)?;
         for (entry, body) in ledger.entries() {
+            pace.tick()?;
             validate_relation_lists(&entry.supersedes, &entry.contradicts)?;
             if entry
                 .supersedes
@@ -871,7 +883,8 @@ pub(crate) fn validate_snapshot_records(
             }
         }
     }
-    Ok(max_id)
+    super::restore_stages::ended("knowledge check: validate the ledger");
+    Ok((max_id, current.domain_records))
 }
 
 /// The payload bytes of a stored body, measured as a publication of it was

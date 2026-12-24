@@ -849,6 +849,24 @@ pub(crate) struct OperationUndo {
     /// How the running count differed from the split copy's when it was
     /// dropped in the middle of the boundary, if it did (N1).
     pub(crate) dropped_count_mismatch: Option<String>,
+    /// Whether the end of the boundary compared the count and the tally
+    /// already, and handed their differences over
+    /// ([`ResourceState::compare_at_boundary_end`]): the fallback then has
+    /// nothing left to compare (G-147).
+    pub(crate) compared_at_end: bool,
+}
+
+/// How the running count, the reservation tally, and the requester index of
+/// a failed fast attempt differed when the fallback dropped them with the
+/// attempt's root (G-146, G-147).
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct FallbackDifferences {
+    /// The reservation tally's, which the caller counts.
+    pub(crate) tally: Option<String>,
+    /// The running byte count's, which the fallback's record names.
+    pub(crate) count: Option<String>,
+    /// The requester index's, which the caller counts (G-146).
+    pub(crate) index: Option<String>,
 }
 
 /// Applies `$body` to every key-level log of an [`OperationUndo`].
@@ -1392,6 +1410,60 @@ impl ResourceState {
             };
             self.undo.dropped_count_mismatch =
                 difference.map(|difference| format!("{difference}, before it was dropped"));
+        }
+    }
+
+    /// Before the fallback settles the boundary again (G-147): the failed
+    /// fast attempt's root is dropped whole, and its tally, its running
+    /// count, and its requester index (G-146) with it, so all are compared
+    /// while the root they read is at hand, whatever ended the attempt. The
+    /// index is compared unless the boundary compared it already. Of the
+    /// other two, the difference an earlier drop of the boundary kept
+    /// ([`Self::compare_before_drop`]) comes first, and nothing is returned
+    /// when the end of the boundary compared both already and handed their
+    /// differences over. So each is reported once.
+    ///
+    /// An operation that failed may have left the root half written. The
+    /// tally is compared with a read of the same reservations either way.
+    /// The running count is compared with the split copy's when both count;
+    /// one that fails where the copy counts is a difference
+    /// ([`Self::running_root_bytes`]), and nothing is reported when the copy
+    /// does not count, since a half-written root need not encode. A demand
+    /// enters and leaves the root and the index together, so the index of a
+    /// half-written root is compared as any other.
+    pub(crate) fn compare_before_fallback(&mut self) -> FallbackDifferences {
+        let index = self.compare_requester_index();
+        if self.undo.compared_at_end {
+            return FallbackDifferences {
+                index,
+                ..FallbackDifferences::default()
+            };
+        }
+        if self.undo.dropped_tally_mismatch.is_none()
+            && let Ok(Some(difference)) = self.reserved_tally_difference()
+        {
+            self.undo.dropped_tally_mismatch =
+                Some(format!("{difference}, when the fast attempt failed"));
+        }
+        if self.undo.dropped_count_mismatch.is_none()
+            && self.undo.running.is_some()
+            && let Ok(running) = self.running_root_bytes()
+            && let Ok(reference) = self.encoded_root_bytes_by_copy()
+        {
+            // A unit test may shift the count by a byte, as at the end of
+            // the boundary.
+            #[cfg(test)]
+            let running = running + usize::from(crate::settle::switch::running_bytes_shifted());
+            if running != reference {
+                self.undo.dropped_count_mismatch = Some(format!(
+                    "G-144: the running byte count ({running}) differs from the encoded root's ({reference}), when the fast attempt failed"
+                ));
+            }
+        }
+        FallbackDifferences {
+            tally: self.undo.dropped_tally_mismatch.take(),
+            count: self.undo.dropped_count_mismatch.take(),
+            index,
         }
     }
 

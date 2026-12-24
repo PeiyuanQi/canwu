@@ -1,3 +1,6 @@
+use super::hashing::canonical_hash_watched;
+use super::restore_cancel::RestoreCancel;
+use super::scenario::{CommittedScenario, scenario_is_canonical};
 use super::{
     CanwuError, ErrorCode, RunConfiguration, RunConfigurationSnapshot, Scenario, canonical_hash,
     is_canonical_hash, policy,
@@ -57,7 +60,8 @@ impl ArtifactManifest {
         version: impl Into<String>,
         scenario: &Scenario,
     ) -> Result<Self, CanwuError> {
-        Self::new(namespace, name, version, scenario_semantic_hash(scenario)?)
+        let semantic_hash = scenario_semantic_hash(scenario, &RestoreCancel::never())?;
+        Self::new(namespace, name, version, semantic_hash)
     }
 
     pub fn for_run_configuration(
@@ -143,6 +147,7 @@ pub(crate) fn canonicalize(manifest: &mut RunManifest) {
 pub(crate) fn validate(
     manifest: &RunManifest,
     scenario: Option<&Scenario>,
+    cancel: &RestoreCancel<'_>,
 ) -> Result<(), CanwuError> {
     match manifest {
         RunManifest::Declared {
@@ -166,7 +171,7 @@ pub(crate) fn validate(
             validate_artifact_list(localization_contracts, "localization contract")?;
             validate_artifact_list(sources, "source")?;
             if let Some(scenario) = scenario
-                && scenario_manifest.semantic_hash != scenario_semantic_hash(scenario)?
+                && scenario_manifest.semantic_hash != scenario_semantic_hash(scenario, cancel)?
             {
                 return invalid_manifest(
                     "scenario manifest hash does not match the admitted scenario",
@@ -221,7 +226,19 @@ pub(crate) fn validate_run_configuration(
     }
 }
 
-fn scenario_semantic_hash(scenario: &Scenario) -> Result<String, CanwuError> {
+/// A canonical scenario is hashed as it stands; another one is copied and
+/// ordered first.
+fn scenario_semantic_hash(
+    scenario: &Scenario,
+    cancel: &RestoreCancel<'_>,
+) -> Result<String, CanwuError> {
+    if scenario_is_canonical(scenario) {
+        return canonical_hash_watched(
+            "canwu.scenario.v1",
+            &CommittedScenario::of(scenario),
+            cancel,
+        );
+    }
     let mut canonical = scenario.clone();
     canonical.entities.sort();
     canonical.entities.dedup();
@@ -236,7 +253,7 @@ fn scenario_semantic_hash(scenario: &Scenario) -> Result<String, CanwuError> {
     canonical
         .domain_records
         .sort_by(|left, right| left.reference.cmp(&right.reference));
-    canonical_hash("canwu.scenario.v1", &canonical)
+    canonical_hash_watched("canwu.scenario.v1", &canonical, cancel)
 }
 
 fn default_run_configuration_manifest() -> Result<ArtifactManifest, CanwuError> {

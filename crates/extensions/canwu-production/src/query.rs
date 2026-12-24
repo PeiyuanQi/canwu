@@ -4,6 +4,7 @@ use crate::model::{
     ProductionObservationWitnessV1, ProductionRuntimeRecord, ProductionState, WorkOrderLifecycle,
     invalid,
 };
+use crate::residue::work_order_ended;
 use canwu_api::{
     Canwu, CanwuError, Command, DecisionAction, DecisionContext, DecisionOption,
     DecisionTicketDraft, DecisionTicketId, DomainRecordVersionRef, EntityRef, ErrorCode,
@@ -391,7 +392,7 @@ fn validate_execution_restore<H: canwu_api::CanwuRun + ?Sized>(
         .participant(&execution.completion_certificate.acquisition)
     {
         participant.clone()
-    } else if execution.lifecycle == WorkOrderLifecycle::Settled {
+    } else if work_order_ended(execution.lifecycle) {
         let archived = exact_resource_archive_record(
             resource_state,
             resource_archive,
@@ -418,13 +419,14 @@ fn validate_execution_restore<H: canwu_api::CanwuRun + ?Sized>(
     if participant.certificate.as_ref() != Some(&execution.completion_certificate)
         || resource_grant.id != execution.resource_completion_grant
         || resource_grant.acquisition != execution.completion_certificate.acquisition
-        || match execution.lifecycle {
-            WorkOrderLifecycle::Settled => !matches!(
-                resource_grant.state,
-                canwu_resource::CompletionGrantStateV1::Consumed
-                    | canwu_resource::CompletionGrantStateV1::Completed
-            ),
-            _ => resource_grant.state != canwu_resource::CompletionGrantStateV1::Consumed,
+        // The participant of an ended execution, settled or cancelled,
+        // completes in a later boundary than the execution ends in.
+        || match resource_grant.state {
+            canwu_resource::CompletionGrantStateV1::Consumed => false,
+            canwu_resource::CompletionGrantStateV1::Completed => {
+                !work_order_ended(execution.lifecycle)
+            }
+            _ => true,
         }
     {
         return Err(invalid(

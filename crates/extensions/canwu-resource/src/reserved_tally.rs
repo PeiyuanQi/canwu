@@ -27,9 +27,12 @@
 //! **Its checks.** Debug builds compare it with a read of every reservation
 //! at every allocation pass and after every operation of the fast path.
 //! Every build compares the two once per boundary, after the end
-//! validation, and just before every drop in the middle of the boundary (a
-//! whole-root replacement, or a tally that fails where the read does not;
-//! review r1, N1), whose difference the end of the boundary reports first.
+//! validation (or without one, when the boundary changed nothing), and just
+//! before every drop in the middle of the boundary (a whole-root
+//! replacement, or a tally that fails where the read does not; review r1,
+//! N1), whose difference the end of the boundary reports first.
+//! When the attempt fails before that end, they are compared just before the
+//! fallback drops its root (G-147).
 //! A difference fails the fast attempt, so the boundary settles again on
 //! the fallback, which records it, and the difference is counted in the
 //! plugin's host diagnostics
@@ -330,7 +333,8 @@ impl ResourceState {
     /// the count's error first, then the tally's. The tally is compared even
     /// when the count differs, so that its difference is counted whichever
     /// error ends the attempt, and a difference kept at a drop is handed
-    /// over here once, not again when the attempt fails (review r2, N1).
+    /// over here once, not again when the attempt fails (review r2, N1;
+    /// [`Self::compare_before_fallback`], G-147).
     pub(crate) fn compare_at_boundary_end(
         &mut self,
     ) -> (Option<String>, Result<(), ResourceError>) {
@@ -340,6 +344,7 @@ impl ResourceState {
             Err(error) => (None, Err(error)),
         };
         self.undo.dropped_tally_mismatch = None;
+        self.undo.compared_at_end = true;
         (difference, counted.and(tallied))
     }
 

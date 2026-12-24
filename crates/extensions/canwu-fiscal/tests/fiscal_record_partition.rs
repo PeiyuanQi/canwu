@@ -15,7 +15,7 @@
 
 mod support;
 
-use canwu_api::{DomainRecord, DomainReferenceTarget, EntityRef, SimDuration};
+use canwu_api::{DomainRecord, DomainRecordRef, DomainReferenceTarget, EntityRef, SimDuration};
 use canwu_fiscal::{
     FiscalDirectoryBucket, FiscalIndexPage, FiscalJurisdiction, FiscalObserver,
     FiscalObserverBinding, FiscalOffice, FiscalReportCadence, FiscalScopeLedger, FiscalState,
@@ -315,6 +315,139 @@ fn a_directory_or_index_that_does_not_match_the_state_is_refused() {
     assert!(message.contains("differs from the partition"), "{message}");
 }
 
+fn unused_bucket_id(records: &[DomainRecord]) -> String {
+    (0..4_096)
+        .map(|bucket| format!("dir.{bucket:03x}"))
+        .find(|id| !records.iter().any(|record| &record.reference.id == id))
+        .expect("a bucket not in use")
+}
+
+/// The audit refuses a record that differs from the partition, one outside
+/// it, and one that is missing. Of several faults it names the first record
+/// at fault in the order given, and a missing record only when no record is
+/// at fault, the least by reference. Of two records with one reference the
+/// first is the partition's; the second is accepted only when it is empty.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn the_audit_refuses_each_fault_and_names_the_first() {
+    let records = scenario(|_| {}).domain_records;
+    let without = |records: &[DomainRecord], left_out: &[&DomainRecordRef]| {
+        records
+            .iter()
+            .filter(|record| !left_out.contains(&&record.reference))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let bucket = records
+        .iter()
+        .position(|record| {
+            record.reference.kind.name == "directory"
+                && record.payload["bindings"].get(TREASURY_AUTHORITY).is_some()
+        })
+        .expect("the bucket of the treasury's authority");
+    let held = records[bucket].clone();
+    let mut changed = records.clone();
+    changed[bucket].payload["bindings"]["authority.ghost"] =
+        serde_json::json!(fiscal_office_key(&treasury()));
+    let root = records
+        .iter()
+        .position(|record| record.reference == of_kind(&records, "root")[0].reference)
+        .expect("the root record");
+    let mut unreferenced = records.clone();
+    assert!(!unreferenced[root].references.is_empty());
+    unreferenced[root].references.clear();
+    let mut stray = held.clone();
+    stray.reference.id = unused_bucket_id(&records);
+    let mut emptied = held.clone();
+    emptied.payload = serde_json::to_value(FiscalDirectoryBucket::default()).expect("payload");
+    let mut pages: Vec<DomainRecordRef> = of_kind(&records, "index")
+        .into_iter()
+        .map(|record| record.reference.clone())
+        .collect();
+    pages.sort();
+
+    let differs = format!(
+        "fiscal record {} differs from the partition",
+        held.reference
+    );
+    let outside = |record: &DomainRecord| {
+        format!(
+            "fiscal record {} is not part of the state's partition",
+            record.reference
+        )
+    };
+    let missing = |page: &DomainRecordRef| format!("fiscal record {page} is missing");
+    let joined = |parts: [&[DomainRecord]; 2]| parts.concat();
+    let one = std::slice::from_ref::<DomainRecord>;
+    let cases = [
+        ("no fault", records.clone(), None),
+        ("a changed record", changed.clone(), Some(differs.clone())),
+        (
+            "a record whose references differ",
+            unreferenced,
+            Some(format!(
+                "fiscal record {} differs from the partition",
+                records[root].reference
+            )),
+        ),
+        (
+            "a record outside",
+            joined([&records, one(&stray)]),
+            Some(outside(&stray)),
+        ),
+        (
+            "a missing record",
+            without(&records, &[&pages[1]]),
+            Some(missing(&pages[1])),
+        ),
+        (
+            "two missing records",
+            without(&records, &[&pages[0], &pages[1]]),
+            Some(missing(&pages[0])),
+        ),
+        (
+            "a missing record and a changed one",
+            without(&changed, &[&pages[0]]),
+            Some(differs.clone()),
+        ),
+        (
+            "a changed record before one outside",
+            joined([&changed, one(&stray)]),
+            Some(differs.clone()),
+        ),
+        (
+            "a record outside before a changed one",
+            joined([one(&stray), &changed]),
+            Some(outside(&stray)),
+        ),
+        (
+            "a record given twice",
+            joined([&records, one(&held)]),
+            Some(outside(&held)),
+        ),
+        (
+            "an empty record after its own",
+            joined([&records, one(&emptied)]),
+            None,
+        ),
+        (
+            "an empty record before its own",
+            joined([one(&emptied), &records]),
+            Some(differs),
+        ),
+    ];
+    for (label, records, expected) in cases {
+        let refused = audit_fiscal_record_set(fiscal(&records))
+            .err()
+            .map(|error| error.message);
+        match (&refused, &expected) {
+            (None, None) => {}
+            (Some(message), Some(start)) if message.starts_with(start.as_str()) => {}
+            _ => panic!("{label}: {refused:?} instead of {expected:?}"),
+        }
+    }
+}
+
 #[test]
 fn an_empty_directory_bucket_left_over_is_accepted() {
     let fixture = Fixture::new();
@@ -325,15 +458,7 @@ fn an_empty_directory_bucket_left_over_is_accepted() {
         .find(|record| record.reference.kind.name == "directory")
         .expect("a bucket")
         .clone();
-    leftover.reference.id = (0..4_096)
-        .map(|bucket| format!("dir.{bucket:03x}"))
-        .find(|id| {
-            !scenario
-                .domain_records
-                .iter()
-                .any(|record| &record.reference.id == id)
-        })
-        .expect("a bucket not in use");
+    leftover.reference.id = unused_bucket_id(&scenario.domain_records);
     leftover.payload = serde_json::to_value(FiscalDirectoryBucket::default()).expect("payload");
     scenario.domain_records.push(leftover);
     let canwu = fixture

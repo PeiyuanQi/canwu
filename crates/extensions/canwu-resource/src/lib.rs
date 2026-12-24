@@ -55,8 +55,9 @@ pub use query::*;
 pub use root::*;
 pub use runtime::*;
 pub use settle::{
-    RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC, RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC,
-    ResourceSettleFallback, resource_settle_fallback_count, resource_settle_fallbacks,
+    RESOURCE_SETTLE_FALLBACK_DIAGNOSTIC, RESOURCE_SETTLE_INDEX_MISMATCH_DIAGNOSTIC,
+    RESOURCE_SETTLE_TALLY_MISMATCH_DIAGNOSTIC, ResourceSettleFallback,
+    resource_settle_fallback_count, resource_settle_fallbacks,
 };
 pub use skip::*;
 

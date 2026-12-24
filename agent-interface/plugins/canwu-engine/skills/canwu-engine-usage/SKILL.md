@@ -236,6 +236,18 @@ with a machine-validated payload and declared core/component access.
   them. Since 0.23.0 the verified restore is also what protects a rebound
   seat: a continuation's authoritative state hash does not cover the seat
   binding in force, only its checkpoint and continuation hashes do.
+- Since 0.35.0 a host can stop the restore of a large continuation
+  checkpoint. `CompactedCanwu::from_continuation_checkpoint_json_verified_cancellable(json,
+  &continuation_hash, &[&plugin, ...], &cancel)` takes an `AtomicBool`; set
+  it to `true` from another thread, and once a check of the restore sees it
+  the call returns `ErrorCode::RestoreCancelled` with nothing restored. A
+  flag set just as the restore ends may still give the restored run, so
+  handle both results. Set it back to
+  `false` before the next restore, pass the JSON exactly as
+  `ContinuationCheckpoint::to_json` wrote it, and restore on a thread the
+  host can wait for: the call returns some time after its work stops. A
+  damaged checkpoint keeps its own error unless a check saw the flag. Never
+  enable the `restore-stages` feature in an application; it is a measuring aid.
 - Check technology state after a continuation restore, or on a sealed run,
   with `canwu_technology::validate_technology_runtime_on(&run)` (0.23.0, on
   `Canwu` or `CompactedCanwu`); it reads no journal entry before the run's
