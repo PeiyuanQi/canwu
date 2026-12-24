@@ -1,2 +1,10 @@
 allowBuilds:
   esbuild: true
+
+# svgo 4.1.0, the latest release, still asks for css-what 7 and css-select 6,
+# whose fixes exist only in the next major versions. Astro loads svgo for its
+# SVG optimizer, which this site does not turn on. Remove both lines once an
+# svgo release asks for css-what 8.
+overrides:
+  "svgo@4>css-select": ^7.0.0
+  "svgo@4>css-what": ^8.1.0
